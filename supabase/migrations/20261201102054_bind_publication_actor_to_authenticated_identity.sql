@@ -2,7 +2,7 @@ DO $migration$
 DECLARE
   v_definition text;
   v_anchor text := '  -- 2. Acquire row-level exclusive lock to serialize concurrent publication requests';
-  v_replacement text := E'  -- Authenticated callers cannot choose or spoof the publication actor.\\n  IF auth.role() = ''authenticated'' THEN\\n    p_actor_id := auth.uid();\\n  END IF;\\n\\n' || '  -- 2. Acquire row-level exclusive lock to serialize concurrent publication requests';
+  v_replacement text := E'  -- Authenticated callers cannot choose or spoof the publication actor.\n  IF auth.role() = ''authenticated'' THEN\n    p_actor_id := auth.uid();\n  END IF;\n\n' || '  -- 2. Acquire row-level exclusive lock to serialize concurrent publication requests';
 BEGIN
   SELECT pg_get_functiondef(
     'public.publish_story_atomic(uuid,uuid,integer)'::regprocedure
