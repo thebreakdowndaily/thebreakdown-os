@@ -235,12 +235,14 @@ export function getServiceClient(): SupabaseClient<TypedDatabase> {
   }
   if (adminClient) return adminClient;
   const { url } = getConfig();
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || 'dummy-admin-key';
-  
-  if (process.env.NODE_ENV !== 'production' && !process.env.SUPABASE_SERVICE_ROLE_KEY) {
-    console.warn('SUPABASE_SERVICE_ROLE_KEY is missing. Using mock values.');
+  const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+  if (!key || key.trim().length === 0) {
+    throw new Error(
+      'SUPABASE_SERVICE_ROLE_KEY is required for privileged server-side database operations.'
+    );
   }
-  
+
   adminClient = createClient<TypedDatabase>(url, key);
   return adminClient;
 }
