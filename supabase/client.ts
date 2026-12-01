@@ -8,6 +8,114 @@ type AddRelationships<T> = {
   [K in keyof T]: T[K] & { Relationships: [] }
 }
 
+type EditorialJson = string | number | boolean | null | { [key: string]: EditorialJson | undefined } | EditorialJson[];
+
+type EditorialClaimTable = {
+  Row: {
+    id: string;
+    claim: string;
+    data: string;
+    source_text: string;
+    status: 'verified' | 'strong' | 'moderate' | 'unverified' | 'disputed';
+    confidence: number;
+    explanation: string;
+    created_at: string;
+    updated_at: string;
+    version: number;
+    counter_arguments: EditorialJson;
+  };
+  Insert: {
+    id?: string;
+    claim: string;
+    data?: string;
+    source_text?: string;
+    status?: 'verified' | 'strong' | 'moderate' | 'unverified' | 'disputed';
+    confidence?: number;
+    explanation?: string;
+    created_at?: string;
+    updated_at?: string;
+    version?: number;
+    counter_arguments?: EditorialJson;
+  };
+  Update: {
+    id?: string;
+    claim?: string;
+    data?: string;
+    source_text?: string;
+    status?: 'verified' | 'strong' | 'moderate' | 'unverified' | 'disputed';
+    confidence?: number;
+    explanation?: string;
+    created_at?: string;
+    updated_at?: string;
+    version?: number;
+    counter_arguments?: EditorialJson;
+  };
+  Relationships: [];
+};
+
+type EditorialSourceTable = {
+  Row: {
+    id: string;
+    title: string;
+    url: string;
+    type: string;
+    tier: 't1' | 't2' | 't3' | 't4' | 't5';
+    description: string;
+    publisher: string;
+    published_at: string | null;
+    accessed_at: string;
+    metadata: EditorialJson | null;
+    created_at: string;
+    updated_at: string;
+    archive_hash: string | null;
+    trust_score: number;
+  };
+  Insert: {
+    id?: string;
+    title: string;
+    url: string;
+    type?: string;
+    tier?: 't1' | 't2' | 't3' | 't4' | 't5';
+    description?: string;
+    publisher?: string;
+    published_at?: string | null;
+    accessed_at?: string;
+    metadata?: EditorialJson | null;
+    created_at?: string;
+    updated_at?: string;
+    archive_hash?: string | null;
+    trust_score?: number;
+  };
+  Update: {
+    id?: string;
+    title?: string;
+    url?: string;
+    type?: string;
+    tier?: 't1' | 't2' | 't3' | 't4' | 't5';
+    description?: string;
+    publisher?: string;
+    published_at?: string | null;
+    accessed_at?: string;
+    metadata?: EditorialJson | null;
+    created_at?: string;
+    updated_at?: string;
+    archive_hash?: string | null;
+    trust_score?: number;
+  };
+  Relationships: [];
+};
+
+type EditorialSchema = {
+  Tables: {
+    claims: EditorialClaimTable;
+    sources: EditorialSourceTable;
+  };
+  Views: Record<string, never>;
+  Functions: Record<string, never>;
+  Enums: Record<string, never>;
+  CompositeTypes: Record<string, never>;
+};
+
 export type TypedDatabase = {
   public: {
     Tables: AddRelationships<Database['public']['Tables']>;
