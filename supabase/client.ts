@@ -117,6 +117,7 @@ type EditorialSchema = {
 };
 
 export type TypedDatabase = {
+  editorial: EditorialSchema;
   public: {
     Tables: AddRelationships<Database['public']['Tables']>;
     Views: Record<string, never>;
