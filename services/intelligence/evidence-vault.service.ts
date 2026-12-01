@@ -266,8 +266,13 @@ export class EvidenceVaultService {
     } else {
       const url =
         process.env.STAGING_DATABASE_URL ||
-        process.env.DATABASE_URL ||
-        'postgresql://postgres:Ntn%40supabase403@db.lvfovvidtowadmnggzzf.supabase.co:5432/postgres';
+        process.env.DATABASE_URL;
+
+      if (!url) {
+        throw new Error(
+          'EvidenceVaultService requires STAGING_DATABASE_URL or DATABASE_URL; embedded database credentials are not permitted.'
+        );
+      }
 
       // Safety check: protect production against accidental test runs
       if (process.env.NODE_ENV !== 'production' && url.includes('mskyhaunnlwtwvsqcmav') && !process.env.ALLOW_PROD_VAULT) {
@@ -278,7 +283,7 @@ export class EvidenceVaultService {
       if (!PgClientClass) {
         this.db = { query: async () => ({ rows: [] }) };
       } else {
-        const client = new PgClientClass({ connectionString: url, ssl: { rejectUnauthorized: false } });
+        const client = new PgClientClass({ connectionString: url, ssl: { rejectUnauthorized: true } });
         client.connect().catch((err: any) => {
           console.error('[EvidenceVaultService] Database connection error:', err);
         });
