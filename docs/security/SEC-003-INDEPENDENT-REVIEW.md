@@ -42,6 +42,12 @@
   - `increment_rate_limit(...)` has `acl = {postgres=X/postgres,service_role=X/postgres}`.
   - `is_admin()`, `is_editor()`, `is_staff()` are `SECURITY INVOKER` with `authenticated, service_role` only.
   - `current_app_role()` remains `SECURITY DEFINER` with `authenticated, service_role` only (producing an intentional `authenticated_security_definer_function_executable` notice in staging to avoid `user_roles` RLS recursion).
+- **Staging `search_path` comparison (function-by-function):**
+  - `increment_rate_limit`: `public, pg_temp` (already has `pg_temp` last; `pg_catalog` is implicit rather than explicit first).
+  - `current_app_role`, `is_admin`, `is_editor`, `is_staff`: `public, auth, pg_temp` (already have `pg_temp` last; `pg_catalog` is implicit rather than explicit first).
+  - `archive_story_version`: `search_path=""` (uses `pg_catalog.row_to_json(OLD)`).
+  - `rls_auto_enable`: `search_path=pg_catalog` (omits `pg_temp`, though all internal references are `pg_catalog` / schema-qualified).
+  - **Do NOT apply PR #171's numeric migration `034` to staging** (`lvfovvidtowadmnggzzf` already has SEC-003-equivalent ACL/RLS hardening and already records numeric `034_database_publication_authorization`). Any `search_path` alignment on staging requires a separate staging integration decision.
   - **Crucial RLS difference:** All 59 role-helper RLS policies in staging target `{authenticated}`; **57 of 59** in production target `{public}`.
 
 ---
@@ -163,7 +169,7 @@ Migration `034_sec003_rpc_authorization_hardening.sql` replaces dynamic discover
   - Based on the known primary-checkout inventory (`feature/ce-live-001-acceptance`, uncommitted) and Issue #164 comments, `034`–`051` are already used by local work-in-progress migrations (`034_evidence_checkpoints_ledger.sql`, ..., `046_staging_security_containment_reconciliation.sql`, `048_publication_integrity_and_corrections_closure.sql`, `050_security_and_publication_boundary_hardening.sql`, `051_authorization_v4_context_closure.sql`), while staging (`lvfovvidtowadmnggzzf`) applied `20261205122623_034_harden_security_definer_and_trigger_search_paths`.
   - **Recommended migration order:**
     1. If SEC-003 is applied to production **before** the `034`–`051` feature/publication chain lands on `main`, apply `034_sec003_rpc_authorization_hardening.sql` (and renumber the incoming `034_evidence_checkpoints_ledger.sql`..`051` chain, or fold SEC-003 into the `034`–`051` sequence).
-    2. If the `034`–`051` chain lands on `main` first, fold any remaining delta (e.g., removing `pg_temp` from `search_path` and explicit 57-policy fail-closed allowlist) into a new sequential migration (`052_*`) rather than colliding with `034_evidence_checkpoints_ledger.sql`.
+    2. If the `034`–`051` chain lands on `main` first, fold any remaining delta (e.g., placing `pg_catalog` first and `pg_temp` explicitly last in `search_path`, and the explicit 57-policy fail-closed allowlist) into a new sequential migration (`052_*`) rather than colliding with `034_evidence_checkpoints_ledger.sql`.
 
 ---
 
@@ -175,8 +181,9 @@ Migration `034_sec003_rpc_authorization_hardening.sql` replaces dynamic discover
 | `npm run check:type` | **`PASS`** | `tsc --noEmit` exited `0` (0 errors). |
 | `npm run check:lint` | **`PASS`** | `eslint app components providers styles hooks types features` exited `0` (0 errors, 511 pre-existing warnings). |
 | `npm run test:security` | **`PASS`** | Exited `0`: `verify-migrations.ts` **34/34** passed + `auth-regression.test.ts`, `auth-redirect.test.ts`, `rls.test.ts`, `api-security.test.ts`, `intel-auth.test.ts` all passed. |
-| `npm run test:migration` | **`PASS`** | `verify-migrations.ts` **34/34** passed; `tests/security/database-enforcement.test.ts` **34 passed, 0 failed** (exited `0`): RLS table config, story isolation, User A/B bookmarks, reporter/owner delete boundaries, `anon` `permission denied` on `current_app_role()`/`is_staff()`/`is_editor()`/`is_admin()`, `user_metadata` spoofing resistance, suspended-user fail-closed, and hardened `search_path` without `pg_temp`. |
+| `npm run test:migration` | **`PASS`** | `verify-migrations.ts` **34/34** passed; `tests/security/database-enforcement.test.ts` **34 passed, 0 failed** (exited `0`): RLS table config, story isolation, User A/B bookmarks, reporter/owner delete boundaries, `anon` `permission denied` on `current_app_role()`/`is_staff()`/`is_editor()`/`is_admin()`, `user_metadata` spoofing resistance, suspended-user fail-closed, and hardened `search_path` with `pg_temp` explicitly last. |
 
+- **`pg_temp` Search-Path Reproduction Note:** In disposable `EmbeddedPostgres`, omitting `pg_temp` (`SET search_path TO 'pg_catalog', 'public'`) allowed a session `pg_temp` table to shadow an unqualified relation (`SHADOWED`), whereas placing `pg_temp` explicitly last (`SET search_path TO 'pg_catalog', 'public', 'pg_temp'`) prevented that relation shadowing (`REAL`). Schema-qualified references (`SET search_path TO ''` with `public.`/`pg_catalog.`) do not rely on unqualified relation lookup. (An initial exploratory run of an out-of-repo scratch script `repro-pgtemp.ts` exited `1` with `MODULE_NOT_FOUND` for `embedded-postgres` because `NODE_PATH` was unset; setting `NODE_PATH` resolved it on rerun with `exit 0`.)
 - **Vercel Deployment Verification (commit `32329030f2fa36468f0c374b3e289c4516383d9e`):** Confirmed `environment: Preview` (`id: 8320595878`, `creator: vercel[bot]`, status `success` — `Deployment has completed`). Not a production deployment.
 
 ---

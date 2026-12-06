@@ -25,7 +25,7 @@
 | **Production (`mskyhaunnlwtwvsqcmav`)** | `001`–`033` | **Unpatched:** `increment_rate_limit` (`PUBLIC` `EXECUTE` = `true`, `CONFIRMED EXPOSURE`); `archive_story_version`/`rls_auto_enable` (`PUBLIC` `EXECUTE` = `true`); `current_app_role`/`is_admin`/`is_editor`/`is_staff` (`SECURITY DEFINER`, `anon` `EXECUTE` = `true`, 57 `{public}` RLS policies). |
 | **Staging (`lvfovvidtowadmnggzzf`)** | `001`, `030`–`036`, `037_*`, `20261201*` (14 hotfixes), `038_*`, `039_*`, `20261205122623` (`034_harden_security_definer_and_trigger_search_paths`) | **Hardened:** `0` `anon` `EXECUTE` on all 7 functions; `is_admin`/`is_editor`/`is_staff` are `SECURITY INVOKER`; `increment_rate_limit` is `service_role`-only; 59/59 role-helper policies target `{authenticated}`. |
 | **GitHub `origin/main`** | `001`–`033` committed | Matches production baseline (`033` is latest). |
-| **PR #171 (`security/sec-003-independent-review`)** | `001`–`033` + `034_sec003_rpc_authorization_hardening.sql` | Hardens all 7 functions + explicit 57-policy `{public}`->`{authenticated}` fail-closed allowlist + `pg_temp` removed from `search_path`. |
+| **PR #171 (`security/sec-003-independent-review`)** | `001`–`033` + `034_sec003_rpc_authorization_hardening.sql` | Hardens all 7 functions + explicit 57-policy `{public}`->`{authenticated}` fail-closed allowlist + `pg_temp` explicitly last in `search_path`. |
 | **Local Dirty Checkout (`feature/ce-live-001-acceptance`)** | `001`–`033` + uncommitted `034`, `035`, `037`–`051` (17 files; `036` absent) | Overlaps SEC-003 in `043`, `046`, `048`, `050` (not committed or pushed). |
 
 ---
@@ -60,7 +60,7 @@
 - **Already applied in Staging (`lvfovvidtowadmnggzzf`):** `20261201102802` (`increment_rate_limit`), `20261201102941` / `20261201105336` / `20261205122623` (`archive_story_version`, `rls_auto_enable`), `20261201133457` & `20261201133605` (`current_app_role`, `is_admin`, `is_editor`, `is_staff`), plus `{authenticated}` policy scoping.
 - **Unique to PR #171 (`034_sec003_rpc_authorization_hardening.sql`):**
   1. Explicit 57-policy fail-closed allowlist (instead of dynamic loop).
-  2. Tightens `search_path` on `increment_rate_limit`, `current_app_role`, `is_admin`, `is_editor`, `is_staff` by removing `pg_temp`.
+  2. Places `pg_catalog` first and `pg_temp` explicitly last in `search_path` on all 7 functions (`pg_catalog, pg_temp` for `archive_story_version`/`rls_auto_enable`; `pg_catalog, public, pg_temp` for `increment_rate_limit`; `pg_catalog, public, auth, pg_temp` for `current_app_role`/`is_admin`/`is_editor`/`is_staff`). Note that staging already has `pg_temp` last on `increment_rate_limit`, `current_app_role`, `is_admin`, `is_editor`, and `is_staff`, while `archive_story_version` uses `""` and `rls_auto_enable` uses `pg_catalog`.
   3. Targets production's exact `033` baseline without pulling in the 17 uncommitted feature/publication migrations.
 
 ---
@@ -96,15 +96,14 @@
   - `npm run check:lint`: **`PASS`** (exit 0; 0 errors, 511 warnings)
   - `npm run test:security`: **`PASS`** (`verify-migrations.ts` **34/34** + 5 suites, exit 0)
   - `npm run test:migration`: **`PASS`** (`verify-migrations.ts` **34/34** + `database-enforcement.test.ts` **34 passed, 0 failed**, exit 0)
-- **Remote CI on `9639ecdbdeb3fd82f509ce85a035f2a3e62efec0` (PR #171):**
-  - `1. Validate & Test (CI)` (`47607807713`): **`PASS`**
-  - `Continuous Integration & Release Gates` (`47607802217`): **`PASS`**
-  - `verify` (`47607807715`): **`PASS`**
-  - `Gitleaks` & `osv-scan` (`47607808072`): **`PASS`**
-  - `Vercel` & `Vercel Preview Comments`: **`PASS`** (Preview deployment `id: 8320595878` on `32329030`; Canceled by Ignored Build Step on `9639ecdb`)
-  - `2. Verify Staging Deployment Health`, `3. Verify Production Edge Health & Canary Gate`, `OSV — scheduled/current dependency inventory`: **`SKIPPED`**
-  - `Continuous Integration & Release Gates` (`47607807723`, job `145950320722`): **`FAIL`** at `8. Production Next.js Build Verification` (`next/font` Google Fonts loader `TypeError: Cannot read properties of null (reading '1')` — external font-fetch flake; sibling run `47607802217` on the same commit passed).
+- **Remote CI on `24017f39ef8aacfcddfe02a5e7dd7d143701a67e` (PR #171):**
+  - `Security Scans` (`47609139396`): `Gitleaks` (**`PASS`**), `osv-scan` (**`PASS`**), `OSV — scheduled/current dependency inventory` (**`SKIPPED`**)
+  - `Audit Framework Verification` (`47609139194`, `verify`): **`PASS`**
+  - `Vercel` (`6A5ciAAF5N1v9jpnyJMWpPBtQvR8`) & `Vercel Preview Comments`: **`PASS`**
+  - `CI Pipeline` (`Continuous Integration & Release Gates`, `47609136278` & `47609139196`): **`IN PROGRESS`**
+  - `POP-1.0 Production Infrastructure Pipeline` (`1. Validate & Test (CI)`, `47609139184`): **`IN PROGRESS`**
 - **Unrun:** Live staging/production RPC mutation tests (prohibited).
+- **Exploratory script note:** An initial exploratory run of out-of-repo scratch script `repro-pgtemp.ts` failed with `MODULE_NOT_FOUND` for `embedded-postgres` (`NODE_PATH` unset) and succeeded (`exit 0`) on rerun with `NODE_PATH` set.
 
 ---
 

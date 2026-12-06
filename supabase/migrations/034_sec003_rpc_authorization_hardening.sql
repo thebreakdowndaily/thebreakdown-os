@@ -7,7 +7,7 @@
 --   2. Revoke PUBLIC, anon, and authenticated EXECUTE on trigger/event-trigger
 --      functions (archive_story_version, rls_auto_enable) and pin search_path.
 --   3. Restrict increment_rate_limit(text, integer, integer) EXECUTE to service_role
---      only and remove pg_temp from search_path.
+--      only and place pg_catalog first with pg_temp explicitly last in search_path.
 --   4. Convert is_admin(), is_editor(), is_staff() to SECURITY INVOKER, revoke
 --      PUBLIC/anon on all four role helpers (including current_app_role()), and
 --      grant EXECUTE to authenticated and service_role.
