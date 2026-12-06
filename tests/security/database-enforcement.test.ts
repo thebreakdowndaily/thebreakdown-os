@@ -98,6 +98,18 @@ const BOOTSTRAP_SQL = `
   );
   ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
   GRANT ALL ON ALL TABLES IN SCHEMA storage TO anon, authenticated, service_role;
+
+  -- Supabase-managed rls_auto_enable() platform stub matching production DDL
+  CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+  RETURNS event_trigger
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path TO 'pg_catalog'
+  AS $fn$
+  BEGIN
+    RETURN;
+  END;
+  $fn$;
 `;
 
 async function actAs(client: Client, role: 'anon' | 'authenticated' | 'service_role', claims: Record<string, unknown> = {}) {
@@ -341,18 +353,20 @@ async function runDirectDatabaseTests() {
     // ─────────────────────────────────────────────────────────────────
     console.log('\n5. SECURITY DEFINER Functions & Privilege Escalation Resistance');
 
-    // Test A: Anonymous caller
-    await client.query('BEGIN');
-    await actAs(client, 'anon', {});
-    const anonRoleRes = await client.query('SELECT public.current_app_role() as role');
-    assert(anonRoleRes.rows[0].role === 'guest', 'current_app_role() returns "guest" for anonymous');
-
-    const anonStaffRes = await client.query('SELECT public.is_staff() as is_staff');
-    assert(anonStaffRes.rows[0].is_staff === false, 'is_staff() returns false for anonymous');
-
-    const anonAdminRes = await client.query('SELECT public.is_admin() as is_admin');
-    assert(anonAdminRes.rows[0].is_admin === false, 'is_admin() returns false for anonymous');
-    await client.query('ROLLBACK');
+    // Test A: Anonymous caller is denied direct execution of role-helper RPCs (SEC-003)
+    for (const fn of ['current_app_role()', 'is_staff()', 'is_editor()', 'is_admin()']) {
+      await client.query('BEGIN');
+      await actAs(client, 'anon', {});
+      let denied = false;
+      try {
+        await client.query(`SELECT public.${fn}`);
+      } catch (err: unknown) {
+        const msg = err instanceof Error ? err.message : String(err);
+        denied = msg.includes('permission denied');
+      }
+      await client.query('ROLLBACK');
+      assert(denied, `Anonymous caller is denied direct EXECUTE on ${fn}`);
+    }
 
     // Test B: Malicious client attempts user_metadata spoofing
     const attackerId = '55555555-5555-5555-5555-555555555555';
@@ -398,7 +412,7 @@ async function runDirectDatabaseTests() {
     assert(suspendedAdminRes.rows[0].is_admin === false, 'Suspended user is NOT admin');
     await client.query('ROLLBACK');
 
-    // Test D: Search path immutability
+    // Test D: Search path immutability (trusted schemas first, pg_temp explicitly last)
     const searchPathRes = await client.query(`
       SELECT proname, proconfig 
       FROM pg_proc 
@@ -406,7 +420,7 @@ async function runDirectDatabaseTests() {
     `);
     for (const r of searchPathRes.rows) {
       const configStr = (r.proconfig || []).join(', ');
-      assert(configStr.includes('search_path=public, auth, pg_temp'), `${r.proname}() has immutable search_path`);
+      assert(configStr.includes('search_path=pg_catalog, public, auth, pg_temp'), `${r.proname}() has hardened search_path with pg_temp last`);
     }
 
     // ─────────────────────────────────────────────────────────────────
