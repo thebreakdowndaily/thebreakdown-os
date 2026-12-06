@@ -351,6 +351,27 @@ async function main() {
     const ddlRls = await client.query(`SELECT relrowsecurity FROM pg_class WHERE oid = 'public.sec003_ddl_rls_test'::regclass`);
     assert(ddlRls.rows[0]?.relrowsecurity === true, 'Event trigger ensure_rls -> rls_auto_enable() auto-enables RLS on CREATE TABLE after EXECUTE revoke');
 
+    // 5b. Publisher-worker compatibility (migrations 030 & 031)
+    const schedStoryId = 'cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+    const schedId = 'dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+    await client.query(`INSERT INTO public.stories (id, slug, title, status, is_test_artifact, version) VALUES ($1, 'sched-story', 'Scheduled Story', 'draft', false, 1)`, [schedStoryId]);
+    await client.query(`INSERT INTO public.editorial_schedule (id, story_id, slot_date, slot_position, priority, category, status, validated_at) VALUES ($1, $2, CURRENT_DATE, 1, 1, 'news', 'validated', now())`, [schedId, schedStoryId]);
+
+    await expectError(client, 'anon', 'SELECT * FROM public.fn_claim_due_schedule_entry()', 'Anon denied on fn_claim_due_schedule_entry');
+    await expectError(client, 'authenticated', `SELECT public.fn_publish_story_with_audit('${schedStoryId}')`, 'Authenticated denied on fn_publish_story_with_audit', { sub: ownerId });
+
+    await client.query('BEGIN');
+    await client.query('SET LOCAL role publisher_worker');
+    const claimed = await client.query('SELECT * FROM public.fn_claim_due_schedule_entry()');
+    assert(claimed.rows[0]?.claimed_story_id === schedStoryId, 'publisher_worker can call fn_claim_due_schedule_entry() after migration 034');
+    await client.query(`SELECT public.fn_publish_story_with_audit($1)`, [schedStoryId]);
+    await client.query('COMMIT');
+
+    const pubCheck = await client.query(`SELECT status FROM public.stories WHERE id = $1`, [schedStoryId]);
+    const gateCheck = await client.query(`SELECT count(*)::int AS cnt FROM public.publication_gate_log WHERE story_id = $1`, [schedStoryId]);
+    const pwArchCheck = await client.query(`SELECT count(*)::int AS cnt FROM audit.story_versions WHERE story_id = $1`, [schedStoryId]);
+    assert(pubCheck.rows[0]?.status === 'published' && gateCheck.rows[0]?.cnt === 1 && pwArchCheck.rows[0]?.cnt === 1, 'publisher_worker fn_publish_story_with_audit() publishes story, logs gate, and triggers archive_story_version()');
+
     // 6. Search-path hardening: pg_temp.user_roles shadowing cannot hijack current_app_role()
     await client.query('BEGIN');
     await client.query('CREATE TEMP TABLE user_roles (user_id uuid, role text, status text)');
