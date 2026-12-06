@@ -11,8 +11,8 @@
 
 ## 1. Executive Summary
 
-- **SEC-003 Remediation Status:** Ready for human merge review. All 5 local verification suites pass (`sec-003-rpc-authorization.test.ts`: **54/54**, `database-enforcement.test.ts`: **34/34**, `verify-migrations.ts`: **34/34**, `check:type`: **0 errors**, `check:lint`: **0 errors**).
-- **Remote CI Status on `9639ecdbdeb3fd82f509ce85a035f2a3e62efec0`:** `1. Validate & Test (CI)` (**PASS**), `Continuous Integration & Release Gates` run `47607802217` (**PASS**), `verify` (**PASS**), `Gitleaks` (**PASS**), `osv-scan` (**PASS**), `Vercel` (**PASS**), `Vercel Preview Comments` (**PASS**). One duplicate `Continuous Integration & Release Gates` run (`47607807723`) failed at `8. Production Next.js Build Verification` due to a transient `next/font` Google Fonts loader `TypeError` (`Cannot read properties of null (reading '1')`), while the sibling run `47607802217` on the exact same commit passed.
+- **SEC-003 Remediation Status:** Local verification passes across all 5 suites (`sec-003-rpc-authorization.test.ts`: **54/54**, `database-enforcement.test.ts`: **34/34**, `verify-migrations.ts`: **34/34**, `check:type`: **0 errors**, `check:lint`: **0 errors**). **Not yet merge-ready:** awaiting completion of all remote CI checks on the pushed head and human migration-order approval.
+- **Remote CI Status (as of commit `8b798cc96647d2b7d12ba3e6eccd5dfb606189fa`):** `POP-1.0 Production Infrastructure Pipeline` (`47609567311`: `1. Validate & Test (CI)` **`PASS`**, staging/prod deploy gates **`SKIPPED`**), `CI Pipeline` (`47609564290` **`PASS`**; `47609567341` **`IN PROGRESS`**), `Audit Framework Verification` (`47609567312` **`PASS`**), `Security Scans` (`47609567616`: `Gitleaks` & `osv-scan` **`PASS`**, scheduled inventory **`SKIPPED`**), and `Vercel` / `Vercel Preview Comments` **`PASS`**. Subsequent documentation-only commits trigger fresh CI runs on the new head SHA.
 - **Publisher-Worker Compatibility:** Verified via catalog inspection and disposable `EmbeddedPostgres` execution: `034_sec003_rpc_authorization_hardening.sql` does **not** break `publisher_worker`, `fn_claim_due_schedule_entry()`, or `fn_publish_story_with_audit(uuid)`.
 - **Migration-Order Decision:** Recommend **Approach 1** (land SEC-003 as `034` on `main` and production first, then rebase/reconcile the uncommitted `034`–`051` local chain on `feature/ce-live-001-acceptance` when it is prepared for PR).
 
@@ -96,12 +96,12 @@
   - `npm run check:lint`: **`PASS`** (exit 0; 0 errors, 511 warnings)
   - `npm run test:security`: **`PASS`** (`verify-migrations.ts` **34/34** + 5 suites, exit 0)
   - `npm run test:migration`: **`PASS`** (`verify-migrations.ts` **34/34** + `database-enforcement.test.ts` **34 passed, 0 failed**, exit 0)
-- **Remote CI on `24017f39ef8aacfcddfe02a5e7dd7d143701a67e` (PR #171):**
-  - `Security Scans` (`47609139396`): `Gitleaks` (**`PASS`**), `osv-scan` (**`PASS`**), `OSV — scheduled/current dependency inventory` (**`SKIPPED`**)
-  - `Audit Framework Verification` (`47609139194`, `verify`): **`PASS`**
-  - `Vercel` (`6A5ciAAF5N1v9jpnyJMWpPBtQvR8`) & `Vercel Preview Comments`: **`PASS`**
-  - `CI Pipeline` (`Continuous Integration & Release Gates`, `47609136278` & `47609139196`): **`IN PROGRESS`**
-  - `POP-1.0 Production Infrastructure Pipeline` (`1. Validate & Test (CI)`, `47609139184`): **`IN PROGRESS`**
+- **Remote CI on `8b798cc96647d2b7d12ba3e6eccd5dfb606189fa` (PR #171, prior to this doc-reconciliation commit):**
+  - `POP-1.0 Production Infrastructure Pipeline` (`47609567311`): `1. Validate & Test (CI)` (**`PASS`**), `2. Verify Staging Deployment Health` (**`SKIPPED`**), `3. Verify Production Edge Health & Canary Gate` (**`SKIPPED`**)
+  - `CI Pipeline` (`47609564290`): **`PASS`**; (`47609567341`): **`IN PROGRESS`**
+  - `Audit Framework Verification` (`47609567312`, `verify`): **`PASS`**
+  - `Security Scans` (`47609567616`): `Gitleaks` (**`PASS`**), `osv-scan` (**`PASS`**), `OSV — scheduled/current dependency inventory` (**`SKIPPED`**)
+  - `Vercel` (`C1SdcdXefYGWy8MMhXtJR9qMQ8Bh`) & `Vercel Preview Comments`: **`PASS`**
 - **Unrun:** Live staging/production RPC mutation tests (prohibited).
 - **Exploratory script note:** An initial exploratory run of out-of-repo scratch script `repro-pgtemp.ts` failed with `MODULE_NOT_FOUND` for `embedded-postgres` (`NODE_PATH` unset) and succeeded (`exit 0`) on rerun with `NODE_PATH` set.
 
