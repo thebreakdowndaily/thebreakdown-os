@@ -15,8 +15,10 @@
 DO $sec003$
 DECLARE
   v_expected_count INT;
+  v_drift_count INT;
   v_found_count INT;
   v_missing TEXT;
+  v_drifted TEXT;
   v_unexpected TEXT;
   v_missing_fns TEXT;
   v_pol RECORD;
@@ -119,6 +121,21 @@ BEGIN
 
   IF v_expected_count > 0 THEN
     RAISE EXCEPTION 'SEC-003 fail-closed: expected allowlisted policies missing: %', v_missing;
+  END IF;
+
+  -- Fail closed if any allowlisted policy has drifted from expected {public} role scope
+  SELECT count(*),
+         string_agg(p.schemaname || '.' || p.tablename || '.' || p.policyname || ' (roles=' || p.roles::text || ')', ', ')
+    INTO v_drift_count, v_drifted
+    FROM _sec003_policy_allowlist a
+    JOIN pg_policies p
+      ON p.schemaname = a.schemaname
+     AND p.tablename = a.tablename
+     AND p.policyname = a.policyname
+   WHERE p.roles IS DISTINCT FROM ARRAY['public']::name[];
+
+  IF v_drift_count > 0 THEN
+    RAISE EXCEPTION 'SEC-003 fail-closed: allowlisted policies drifted from expected {public} role scope: %', v_drifted;
   END IF;
 
   -- Fail closed if any unexpected {public} policy references role helpers

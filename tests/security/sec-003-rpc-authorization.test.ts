@@ -214,11 +214,56 @@ async function main() {
     await client.query('ROLLBACK');
     assert(preflightAborted, 'Migration 034 preflight aborts fail-closed when a required function is missing');
 
+    // Negative preflight tests for policy allowlist: missing policy, {anon} drift, {public,authenticated} drift
+    const policyPreflightCases: Array<{ label: string; setupSql: string; expectedErr: string }> = [
+      {
+        label: 'missing allowlisted policy',
+        setupSql: 'DROP POLICY staff_read_all_stories ON public.stories',
+        expectedErr: 'SEC-003 fail-closed: expected allowlisted policies missing: public.stories.staff_read_all_stories',
+      },
+      {
+        label: 'allowlisted policy drifted to {anon}',
+        setupSql: 'ALTER POLICY staff_read_all_stories ON public.stories TO anon',
+        expectedErr: 'SEC-003 fail-closed: allowlisted policies drifted from expected {public} role scope: public.stories.staff_read_all_stories (roles={anon})',
+      },
+      {
+        label: 'allowlisted policy drifted to {anon,authenticated}',
+        setupSql: 'ALTER POLICY staff_read_all_stories ON public.stories TO anon, authenticated',
+        expectedErr: 'SEC-003 fail-closed: allowlisted policies drifted from expected {public} role scope: public.stories.staff_read_all_stories (roles={anon,authenticated})',
+      },
+    ];
+
+    for (const tc of policyPreflightCases) {
+      await client.query('BEGIN');
+      await client.query(tc.setupSql);
+      let errMsg = '';
+      try {
+        await client.query(mig034);
+      } catch (err: unknown) {
+        errMsg = err instanceof Error ? err.message : String(err);
+      }
+      await client.query('ROLLBACK');
+      assert(errMsg.includes(tc.expectedErr), `Migration 034 preflight aborts fail-closed on ${tc.label} (${errMsg})`);
+
+      // Verify failed preflight left no partial changes
+      const noPartialRes = await client.query(`
+        SELECT has_function_privilege('anon', 'public.increment_rate_limit(text,integer,integer)'::regprocedure, 'EXECUTE') AS rl_anon,
+               (SELECT prosecdef FROM pg_proc WHERE oid = 'public.is_admin()'::regprocedure) AS admin_secdef,
+               (SELECT roles::text FROM pg_policies WHERE schemaname = 'public' AND tablename = 'stories' AND policyname = 'staff_read_all_stories') AS pol_roles;
+      `);
+      assert(
+        noPartialRes.rows[0].rl_anon === true &&
+          noPartialRes.rows[0].admin_secdef === true &&
+          noPartialRes.rows[0].pol_roles === '{public}',
+        `Failed preflight (${tc.label}) left zero partial changes`
+      );
+    }
+
     // Apply proposed migration 034 (explicit 57-policy allowlist + fail-closed checks)
     await client.query(mig034);
     assert(true, 'Applied 034_sec003_rpc_authorization_hardening.sql cleanly');
 
-    // 1. Verify 0 {public} role-helper policies remain
+    // 1. Verify all 57 allowlisted policies converted to {authenticated}, 0 {public} role-helper policies remain, and 2 pre-existing {authenticated} policies unchanged
     const remPubRes = await client.query(`
       SELECT count(*)::int AS cnt
       FROM pg_policies
@@ -230,6 +275,22 @@ async function main() {
         );
     `);
     assert(remPubRes.rows[0].cnt === 0, 'Zero {public} role-helper policies remain after migration 034');
+
+    const authPolRes = await client.query(`
+      SELECT count(*)::int AS total_auth,
+             count(*) FILTER (WHERE tablename IN ('api_keys', 'rate_limit_buckets') AND policyname IN ('api_keys_admin_all', 'rate_limit_admin_all'))::int AS pre_existing_auth
+      FROM pg_policies
+      WHERE schemaname IN ('public', 'identity', 'editorial', 'audit', 'newsroom')
+        AND roles = ARRAY['authenticated']::name[]
+        AND (
+          COALESCE(qual, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\\s*\\('
+          OR COALESCE(with_check, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\\s*\\('
+        );
+    `);
+    assert(
+      authPolRes.rows[0].total_auth === 59 && authPolRes.rows[0].pre_existing_auth === 2,
+      'All 57 allowlisted policies converted to {authenticated} and 2 pre-existing {authenticated} policies remain unchanged'
+    );
 
     // 2. Verify catalog ACLs: zero PUBLIC or anon EXECUTE on all 7 functions
     const aclRes = await client.query(`
@@ -452,7 +513,7 @@ async function main() {
     }
 
     console.log(`\nSummary: ${passed} passed, ${failed} failed`);
-    process.exitCode = failed > 0 ? 1 : 0;
+    if (failed > 0) process.exit(1);
   } finally {
     if (client) await client.end().catch(() => {});
     await pg.stop().catch(() => {});
