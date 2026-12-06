@@ -4,10 +4,10 @@
  * Uses disposable EmbeddedPostgres across production baseline migrations (001..033)
  * and proposed migration 034_sec003_rpc_authorization_hardening.sql to verify:
  * 1. Pre-remediation exposure on public.increment_rate_limit(text, integer, integer).
- * 2. Post-remediation denial of anon & PUBLIC EXECUTE on all 7 functions.
- * 3. Non-breakage of anonymous public story reads after {public} -> authenticated policy scoping.
- * 4. Authenticated role boundaries (reporter vs owner/admin) and service_role access.
- * 5. Trigger execution (trg_stories_archive -> archive_story_version) continues to work.
+ * 2. Exact 57-policy allowlist scoping (0 {public} role-helper policies remain).
+ * 3. Post-remediation denial of anon & PUBLIC EXECUTE on all 7 functions.
+ * 4. Every distinct public-read and authorization pattern across affected tables.
+ * 5. Trigger (trg_stories_archive) and event-trigger (ensure_rls -> rls_auto_enable) behavior.
  * 6. Search-path hardening resists pg_temp shadowing.
  */
 
@@ -92,29 +92,56 @@ const BOOTSTRAP_SQL = `
   ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
   GRANT ALL ON ALL TABLES IN SCHEMA storage TO anon, authenticated, service_role;
 
-  -- Supabase-managed rls_auto_enable() stub matching production DDL
+  -- Exact production public.rls_auto_enable() body and ensure_rls event trigger
   CREATE OR REPLACE FUNCTION public.rls_auto_enable()
   RETURNS event_trigger
   LANGUAGE plpgsql
   SECURITY DEFINER
   SET search_path TO 'pg_catalog'
-  AS $fn$
+  AS $function$
+  DECLARE
+    cmd record;
   BEGIN
-    RETURN;
+    FOR cmd IN
+      SELECT *
+      FROM pg_event_trigger_ddl_commands()
+      WHERE command_tag IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+        AND object_type IN ('table','partitioned table')
+    LOOP
+       IF cmd.schema_name IS NOT NULL AND cmd.schema_name IN ('public') AND cmd.schema_name NOT IN ('pg_catalog','information_schema') AND cmd.schema_name NOT LIKE 'pg_toast%' AND cmd.schema_name NOT LIKE 'pg_temp%' THEN
+        BEGIN
+          EXECUTE format('alter table if exists %s enable row level security', cmd.object_identity);
+          RAISE LOG 'rls_auto_enable: enabled RLS on %', cmd.object_identity;
+        EXCEPTION
+          WHEN OTHERS THEN
+            RAISE LOG 'rls_auto_enable: failed to enable RLS on %', cmd.object_identity;
+        END;
+       ELSE
+          RAISE LOG 'rls_auto_enable: skip % (either system schema or not in enforced list: %.)', cmd.object_identity, cmd.schema_name;
+       END IF;
+    END LOOP;
   END;
-  $fn$;
+  $function$;
+
+  CREATE EVENT TRIGGER ensure_rls
+    ON ddl_command_end
+    WHEN TAG IN ('CREATE TABLE', 'CREATE TABLE AS', 'SELECT INTO')
+    EXECUTE FUNCTION public.rls_auto_enable();
 `;
 
-async function expectDenied(client: Client, role: string, sql: string, label: string, claims: Record<string, unknown> = {}) {
+async function expectError(client: Client, role: string, sql: string, label: string, claims: Record<string, unknown> = {}) {
   await client.query('BEGIN');
   try {
     await client.query(`SET LOCAL role ${role}`);
     await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify(claims)]);
     await client.query(sql);
-    assert(false, `${label} (expected denial, succeeded)`);
+    assert(false, `${label} (expected error/denial, succeeded)`);
   } catch (err: unknown) {
     const msg = err instanceof Error ? err.message : String(err);
-    assert(msg.includes('permission denied') || msg.includes('only be called'), `${label} (${msg})`);
+    assert(
+      msg.includes('permission denied') || msg.includes('only be called') || msg.includes('row-level security'),
+      `${label} (${msg})`
+    );
   } finally {
     await client.query('ROLLBACK');
   }
@@ -155,9 +182,11 @@ async function main() {
     }
     assert(baselineFiles.length === 33, `Applied production baseline 001..033 (${baselineFiles.length} files)`);
 
-    // Grant table/sequence privileges to Supabase API roles (matching Supabase managed defaults)
+    // Grant table/sequence privileges matching Supabase managed defaults
     await client.query('GRANT ALL ON ALL TABLES IN SCHEMA public TO anon, authenticated, service_role');
     await client.query('GRANT ALL ON ALL SEQUENCES IN SCHEMA public TO anon, authenticated, service_role');
+    await client.query('GRANT USAGE ON SCHEMA identity TO anon, authenticated, service_role');
+    await client.query('GRANT ALL ON ALL TABLES IN SCHEMA identity TO anon, authenticated, service_role');
 
     // Pre-remediation: confirm anon can mutate rate_limit_buckets via increment_rate_limit
     await client.query('BEGIN');
@@ -166,15 +195,29 @@ async function main() {
     assert(preRl.rows[0]?.allowed === true && preRl.rows[0]?.current_count === 1, 'Pre-remediation: anon can execute increment_rate_limit and insert bucket');
     await client.query('COMMIT');
 
-    // Pre-remediation: confirm trigger function cannot be called directly as RPC
-    await expectDenied(client, 'anon', 'SELECT public.archive_story_version()', 'Pre-remediation: archive_story_version rejected as direct RPC');
+    // Pre-remediation: trigger/event-trigger functions rejected as direct RPCs
+    await expectError(client, 'anon', 'SELECT public.archive_story_version()', 'Pre-remediation: archive_story_version rejected as direct RPC');
+    await expectError(client, 'anon', 'SELECT public.rls_auto_enable()', 'Pre-remediation: rls_auto_enable rejected as direct RPC');
 
-    // Apply proposed migration 034
+    // Apply proposed migration 034 (explicit 57-policy allowlist + fail-closed checks)
     const mig034 = fs.readFileSync(path.join(migrationsDir, '034_sec003_rpc_authorization_hardening.sql'), 'utf8');
     await client.query(mig034);
     assert(true, 'Applied 034_sec003_rpc_authorization_hardening.sql cleanly');
 
-    // 1. Verify catalog ACLs: zero PUBLIC or anon EXECUTE on all 7 functions
+    // 1. Verify 0 {public} role-helper policies remain
+    const remPubRes = await client.query(`
+      SELECT count(*)::int AS cnt
+      FROM pg_policies
+      WHERE schemaname IN ('public', 'identity', 'editorial', 'audit', 'newsroom')
+        AND roles = ARRAY['public']::name[]
+        AND (
+          COALESCE(qual, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\\s*\\('
+          OR COALESCE(with_check, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\\s*\\('
+        );
+    `);
+    assert(remPubRes.rows[0].cnt === 0, 'Zero {public} role-helper policies remain after migration 034');
+
+    // 2. Verify catalog ACLs: zero PUBLIC or anon EXECUTE on all 7 functions
     const aclRes = await client.query(`
       SELECT p.proname, p.prosecdef,
         has_function_privilege('public', p.oid, 'EXECUTE') AS pub_exec,
@@ -197,57 +240,118 @@ async function main() {
       }
     }
 
-    // 2. Adversarial anon RPC denial tests
-    await expectDenied(client, 'anon', `SELECT * FROM public.increment_rate_limit('attacker:key', 60, 10)`, 'Post-remediation: anon denied on increment_rate_limit');
-    await expectDenied(client, 'anon', 'SELECT public.current_app_role()', 'Post-remediation: anon denied on current_app_role');
-    await expectDenied(client, 'anon', 'SELECT public.is_admin()', 'Post-remediation: anon denied on is_admin');
-    await expectDenied(client, 'anon', 'SELECT public.is_editor()', 'Post-remediation: anon denied on is_editor');
-    await expectDenied(client, 'anon', 'SELECT public.is_staff()', 'Post-remediation: anon denied on is_staff');
+    // 3. Adversarial anon RPC denial tests
+    await expectError(client, 'anon', `SELECT * FROM public.increment_rate_limit('attacker:key', 60, 10)`, 'Post-remediation: anon denied on increment_rate_limit');
+    await expectError(client, 'anon', 'SELECT public.current_app_role()', 'Post-remediation: anon denied on current_app_role');
+    await expectError(client, 'anon', 'SELECT public.is_admin()', 'Post-remediation: anon denied on is_admin');
+    await expectError(client, 'anon', 'SELECT public.is_editor()', 'Post-remediation: anon denied on is_editor');
+    await expectError(client, 'anon', 'SELECT public.is_staff()', 'Post-remediation: anon denied on is_staff');
 
-    // 3. Seed published + draft stories and verify anon can still read published stories
-    const storyId = '11111111-1111-4111-8111-111111111111';
+    // 4. Seed representative rows across all distinct table/policy patterns
+    const storyPubId = '11111111-1111-4111-8111-111111111111';
+    const storyDraftId = '11111111-1111-4111-8111-111111111112';
     const reporterId = '22222222-2222-4222-8222-222222222222';
-    const ownerId = '33333333-3333-4333-8333-333333333333';
+    const editorId = '33333333-3333-4333-8333-333333333333';
+    const ownerId = '44444444-4444-4444-8444-444444444444';
 
-    await client.query(`INSERT INTO public.stories (id, slug, title, status, is_test_artifact, version, published_at) VALUES ($1, 'pub-story', 'Published', 'published', false, 1, now())`, [storyId]);
-    await client.query(`INSERT INTO auth.users (id, email) VALUES ($1, 'rep@test.local'), ($2, 'own@test.local')`, [reporterId, ownerId]);
-    await client.query(`INSERT INTO public.user_roles (user_id, role, status) VALUES ($1, 'reporter', 'active'), ($2, 'owner', 'active')`, [reporterId, ownerId]);
+    await client.query(`INSERT INTO public.stories (id, slug, title, status, is_test_artifact, version, published_at) VALUES ($1, 'pub-story', 'Published', 'published', false, 1, now()), ($2, 'draft-story', 'Draft', 'draft', false, 1, null)`, [storyPubId, storyDraftId]);
+    await client.query(`INSERT INTO public.entities (id, slug, name, type) VALUES ('55555555-5555-4555-8555-555555555555', 'ent-1', 'Entity 1', 'person')`);
+    await client.query(`INSERT INTO public.topics (id, slug, name) VALUES ('66666666-6666-4666-8666-666666666666', 'top-1', 'Topic 1')`);
+    await client.query(`INSERT INTO public.timelines (id, slug, title) VALUES ('77777777-7777-4777-8777-777777777777', 'tl-1', 'Timeline 1')`);
+    await client.query(`INSERT INTO public.fixes (id, slug, title, status) VALUES ('88888888-8888-4888-8888-888888888888', 'fix-1', 'Fix 1', 'published')`);
+    await client.query(`INSERT INTO public.datasets (id, slug, title) VALUES ('99999999-9999-4999-8999-999999999999', 'ds-1', 'Dataset 1')`);
+    await client.query(`INSERT INTO public.media_items (id, slug, type, src) VALUES ('aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa', 'media-1', 'image', 'https://example.com/a.jpg')`);
+    await client.query(`INSERT INTO public.ai_visibility_observations (id, query, engine, observed_at) VALUES ('bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb', 'test query', 'chatgpt', now())`);
 
+    await client.query(`INSERT INTO auth.users (id, email) VALUES ($1, 'rep@test.local'), ($2, 'ed@test.local'), ($3, 'own@test.local')`, [reporterId, editorId, ownerId]);
+    await client.query(`INSERT INTO identity.users (id, email, name) VALUES ($1, 'rep@test.local', 'Rep'), ($2, 'ed@test.local', 'Ed'), ($3, 'own@test.local', 'Own')`, [reporterId, editorId, ownerId]);
+    await client.query(`INSERT INTO public.user_roles (user_id, role, status) VALUES ($1, 'reporter', 'active'), ($2, 'editor', 'active'), ($3, 'owner', 'active')`, [reporterId, editorId, ownerId]);
+
+    // 4a. Pattern A: Anonymous public-read policies continue to work; drafts and internal tables remain hidden; anon writes denied
     await client.query('BEGIN');
     await client.query('SET LOCAL role anon');
-    const anonStories = await client.query(`SELECT slug FROM public.stories`);
-    assert(anonStories.rows.length === 1 && anonStories.rows[0].slug === 'pub-story', 'Anon can still read published stories after policy scoping');
+    const sRes = await client.query(`SELECT slug FROM public.stories`);
+    const eRes = await client.query(`SELECT slug FROM public.entities`);
+    const tRes = await client.query(`SELECT slug FROM public.topics`);
+    const tlRes = await client.query(`SELECT title FROM public.timelines`);
+    const fRes = await client.query(`SELECT slug FROM public.fixes`);
+    const dRes = await client.query(`SELECT slug FROM public.datasets`);
+    const mRes = await client.query(`SELECT slug FROM public.media_items`);
+    const obsRes = await client.query(`SELECT id FROM public.ai_visibility_observations`);
+    const urRes = await client.query(`SELECT user_id FROM public.user_roles`);
+    const iuRes = await client.query(`SELECT id FROM identity.users`);
+    assert(sRes.rows.length === 1 && sRes.rows[0].slug === 'pub-story', 'Anon reads only published stories (drafts excluded)');
+    assert(eRes.rows.length === 1 && tRes.rows.length === 1 && tlRes.rows.length === 1 && fRes.rows.length === 1 && dRes.rows.length === 1 && mRes.rows.length === 1, 'Anon public-read works across entities, topics, timelines, fixes, datasets, media_items');
+    assert(obsRes.rows.length === 0 && urRes.rows.length === 0 && iuRes.rows.length === 0, 'Anon sees 0 rows on staff-only/self-only tables (ai_visibility_observations, user_roles, identity.users)');
     await client.query('COMMIT');
 
-    // 4. Authenticated reporter cannot escalate or call increment_rate_limit
-    await expectDenied(client, 'authenticated', `SELECT * FROM public.increment_rate_limit('rep:key', 60, 10)`, 'Authenticated reporter denied on increment_rate_limit', { sub: reporterId });
+    await expectError(client, 'anon', `INSERT INTO public.stories (slug, title, status) VALUES ('x', 'X', 'draft')`, 'Anon INSERT on stories denied');
+    await expectError(client, 'anon', `INSERT INTO public.entities (slug, name, type) VALUES ('x', 'X', 'person')`, 'Anon INSERT on entities denied');
+    await expectError(client, 'anon', `INSERT INTO public.datasets (slug, title) VALUES ('x', 'X')`, 'Anon INSERT on datasets denied');
+
+    // 4b. Pattern B: Authenticated reporter (staff, not editor/admin)
     await client.query('BEGIN');
     await client.query('SET LOCAL role authenticated');
     await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: reporterId, user_metadata: { role: 'owner' } })]);
-    const repCheck = await client.query('SELECT public.current_app_role() AS r, public.is_staff() AS s, public.is_editor() AS e, public.is_admin() AS a');
-    assert(repCheck.rows[0].r === 'reporter' && repCheck.rows[0].s === true && repCheck.rows[0].e === false && repCheck.rows[0].a === false, 'Authenticated reporter role boundaries preserved (cannot spoof owner)');
+    const repStories = await client.query(`SELECT slug FROM public.stories ORDER BY slug`);
+    const repObs = await client.query(`SELECT id FROM public.ai_visibility_observations`);
+    const repSelf = await client.query(`SELECT id FROM identity.users`);
+    const repRoles = await client.query(`SELECT role FROM public.user_roles`);
+    assert(repStories.rows.length === 2, 'Authenticated reporter reads all stories (including draft) via staff_read_all_stories');
+    assert(repObs.rows.length === 1, 'Authenticated reporter reads ai_visibility_observations via staff_read_geo_observations');
+    assert(repSelf.rows.length === 1 && repSelf.rows[0].id === reporterId, 'Authenticated reporter reads only own identity.users row');
+    assert(repRoles.rows.length === 1 && repRoles.rows[0].role === 'reporter', 'Authenticated reporter reads only own user_roles row');
     await client.query('COMMIT');
 
-    // 5. Authenticated owner retains admin/editor/staff capabilities
+    await expectError(client, 'authenticated', `INSERT INTO public.entities (slug, name, type) VALUES ('e2', 'E2', 'person')`, 'Authenticated reporter denied editor_insert_entities', { sub: reporterId });
+    await client.query('BEGIN');
+    await client.query('SET LOCAL role authenticated');
+    await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: reporterId })]);
+    const repDel = await client.query(`DELETE FROM public.stories WHERE id = '${storyDraftId}'`);
+    assert(repDel.rowCount === 0, 'Authenticated reporter denied admin_delete_stories (0 rows affected)');
+    await client.query('ROLLBACK');
+
+    // 4c. Pattern C: Authenticated editor (editor, not admin)
+    await client.query('BEGIN');
+    await client.query('SET LOCAL role authenticated');
+    await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: editorId })]);
+    await client.query(`INSERT INTO public.entities (slug, name, type) VALUES ('e2', 'E2', 'person')`);
+    await client.query(`UPDATE public.ai_visibility_observations SET engine = 'perplexity' WHERE id = 'bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb'`);
+    await client.query('COMMIT');
+    assert(true, 'Authenticated editor can insert entities and update ai_visibility_observations');
+    await client.query('BEGIN');
+    await client.query('SET LOCAL role authenticated');
+    await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: editorId })]);
+    const edDel = await client.query(`DELETE FROM public.entities WHERE slug = 'e2'`);
+    assert(edDel.rowCount === 0, 'Authenticated editor denied admin_delete_entities (0 rows affected)');
+    await client.query('ROLLBACK');
+
+    // 4d. Pattern D: Authenticated owner (admin)
     await client.query('BEGIN');
     await client.query('SET LOCAL role authenticated');
     await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: ownerId })]);
-    const ownCheck = await client.query('SELECT public.is_admin() AS a, public.is_editor() AS e, public.is_staff() AS s');
-    assert(ownCheck.rows[0].a === true && ownCheck.rows[0].e === true && ownCheck.rows[0].s === true, 'Authenticated owner retains admin/editor/staff access');
+    const ownUsers = await client.query(`SELECT id FROM identity.users`);
+    await client.query(`DELETE FROM public.entities WHERE slug = 'e2'`);
     await client.query('COMMIT');
+    assert(ownUsers.rows.length === 3, 'Authenticated owner reads all identity.users and deletes entities');
 
-    // 6. service_role can call increment_rate_limit and story update triggers archive_story_version
+    // 5. Trigger & Event-Trigger verification after revoking direct EXECUTE
     await client.query('BEGIN');
     await client.query('SET LOCAL role service_role');
     const srRl = await client.query(`SELECT * FROM public.increment_rate_limit('svc:key', 60, 5)`);
     assert(srRl.rows[0]?.allowed === true && srRl.rows[0]?.current_count === 1, 'service_role can execute increment_rate_limit');
-    await client.query(`UPDATE public.stories SET title = 'Published v2', version = 2 WHERE id = $1`, [storyId]);
+    await client.query(`UPDATE public.stories SET title = 'Published v2', version = 2 WHERE id = $1`, [storyPubId]);
     await client.query('COMMIT');
 
-    const archRes = await client.query(`SELECT count(*)::int AS cnt FROM audit.story_versions WHERE story_id = $1`, [storyId]);
-    assert(archRes.rows[0].cnt === 1, 'Trigger trg_stories_archive -> archive_story_version() still archives on update');
+    const archRes = await client.query(`SELECT count(*)::int AS cnt FROM audit.story_versions WHERE story_id = $1`, [storyPubId]);
+    assert(archRes.rows[0].cnt === 1, 'Trigger trg_stories_archive -> archive_story_version() archives on update after EXECUTE revoke');
 
-    // 7. Search-path hardening: pg_temp.user_roles shadowing cannot hijack current_app_role()
+    // Event-trigger DDL test: CREATE TABLE in public must have RLS enabled automatically by ensure_rls -> rls_auto_enable()
+    await client.query(`CREATE TABLE public.sec003_ddl_rls_test (id int PRIMARY KEY)`);
+    const ddlRls = await client.query(`SELECT relrowsecurity FROM pg_class WHERE oid = 'public.sec003_ddl_rls_test'::regclass`);
+    assert(ddlRls.rows[0]?.relrowsecurity === true, 'Event trigger ensure_rls -> rls_auto_enable() auto-enables RLS on CREATE TABLE after EXECUTE revoke');
+
+    // 6. Search-path hardening: pg_temp.user_roles shadowing cannot hijack current_app_role()
     await client.query('BEGIN');
     await client.query('CREATE TEMP TABLE user_roles (user_id uuid, role text, status text)');
     await client.query(`INSERT INTO pg_temp.user_roles VALUES ($1, 'owner', 'active')`, [reporterId]);

@@ -1,8 +1,9 @@
 -- Migration 034: SEC-003 RPC Authorization & Search-Path Hardening
 -- Issue: #164 (SEC-003), related #90
 -- Purpose:
---   1. Scope legacy {public} RLS policies referencing role helpers TO authenticated
---      so revoking anon EXECUTE does not break anonymous public reads.
+--   1. Fail-closed audit and explicit allowlist scoping of the 57 legacy {public}
+--      RLS policies referencing role helpers TO authenticated so revoking anon
+--      EXECUTE does not break anonymous public reads.
 --   2. Revoke PUBLIC, anon, and authenticated EXECUTE on trigger/event-trigger
 --      functions (archive_story_version, rls_auto_enable) and pin search_path.
 --   3. Restrict increment_rate_limit(text, integer, integer) EXECUTE to service_role
@@ -13,18 +14,124 @@
 
 DO $sec003$
 DECLARE
+  v_expected_count INT;
+  v_found_count INT;
+  v_missing TEXT;
+  v_unexpected TEXT;
   v_pol RECORD;
 BEGIN
-  -- 1. Scope legacy {public} policies referencing role helpers TO authenticated
+  -- 1. Explicit 57-policy allowlist verified against production (mskyhaunnlwtwvsqcmav)
+  CREATE TEMP TABLE _sec003_policy_allowlist (
+    schemaname NAME NOT NULL,
+    tablename NAME NOT NULL,
+    policyname NAME NOT NULL,
+    PRIMARY KEY (schemaname, tablename, policyname)
+  ) ON COMMIT DROP;
+
+  INSERT INTO _sec003_policy_allowlist (schemaname, tablename, policyname) VALUES
+    ('identity', 'users', 'admin_insert_user'),
+    ('identity', 'users', 'self_read_user'),
+    ('identity', 'users', 'self_update_user'),
+    ('public', 'ai_visibility_observations', 'admin_delete_geo_observations'),
+    ('public', 'ai_visibility_observations', 'editor_update_geo_observations'),
+    ('public', 'ai_visibility_observations', 'staff_insert_geo_observations'),
+    ('public', 'ai_visibility_observations', 'staff_read_geo_observations'),
+    ('public', 'dataset_dimensions', 'admin_delete_dataset_dimensions'),
+    ('public', 'dataset_dimensions', 'staff_insert_dataset_dimensions'),
+    ('public', 'dataset_dimensions', 'staff_update_dataset_dimensions'),
+    ('public', 'dataset_metrics', 'admin_delete_dataset_metrics'),
+    ('public', 'dataset_metrics', 'staff_insert_dataset_metrics'),
+    ('public', 'dataset_metrics', 'staff_update_dataset_metrics'),
+    ('public', 'dataset_observations', 'admin_delete_dataset_observations'),
+    ('public', 'dataset_observations', 'staff_insert_dataset_observations'),
+    ('public', 'dataset_observations', 'staff_update_dataset_observations'),
+    ('public', 'dataset_series', 'admin_delete_dataset_series'),
+    ('public', 'dataset_series', 'staff_insert_dataset_series'),
+    ('public', 'dataset_series', 'staff_update_dataset_series'),
+    ('public', 'dataset_versions', 'admin_delete_dataset_versions'),
+    ('public', 'dataset_versions', 'staff_insert_dataset_versions'),
+    ('public', 'dataset_versions', 'staff_update_dataset_versions'),
+    ('public', 'dataset_visualizations', 'admin_delete_dataset_visualizations'),
+    ('public', 'dataset_visualizations', 'staff_insert_dataset_visualizations'),
+    ('public', 'dataset_visualizations', 'staff_update_dataset_visualizations'),
+    ('public', 'datasets', 'admin_delete_datasets'),
+    ('public', 'datasets', 'staff_insert_datasets'),
+    ('public', 'datasets', 'staff_update_datasets'),
+    ('public', 'entities', 'admin_delete_entities'),
+    ('public', 'entities', 'editor_insert_entities'),
+    ('public', 'entities', 'editor_update_entities'),
+    ('public', 'entity_relationships', 'editor_write_entity_relationships'),
+    ('public', 'fixes', 'admin_delete_fixes'),
+    ('public', 'fixes', 'editor_insert_fixes'),
+    ('public', 'fixes', 'editor_update_fixes'),
+    ('public', 'fixes', 'staff_read_all_fixes'),
+    ('public', 'media_items', 'admin_delete_media'),
+    ('public', 'media_items', 'staff_insert_media'),
+    ('public', 'media_items', 'staff_update_media'),
+    ('public', 'stories', 'admin_delete_stories'),
+    ('public', 'stories', 'staff_insert_stories'),
+    ('public', 'stories', 'staff_read_all_stories'),
+    ('public', 'stories', 'staff_update_stories'),
+    ('public', 'story_entities', 'editor_write_story_entities'),
+    ('public', 'story_timelines', 'editor_write_story_timelines'),
+    ('public', 'story_topics', 'editor_write_story_topics'),
+    ('public', 'timelines', 'admin_delete_timelines'),
+    ('public', 'timelines', 'editor_insert_timelines'),
+    ('public', 'timelines', 'editor_update_timelines'),
+    ('public', 'topic_entities', 'editor_write_topic_entities'),
+    ('public', 'topics', 'admin_delete_topics'),
+    ('public', 'topics', 'editor_insert_topics'),
+    ('public', 'topics', 'editor_update_topics'),
+    ('public', 'user_roles', 'admin_delete_user_roles'),
+    ('public', 'user_roles', 'admin_insert_user_roles'),
+    ('public', 'user_roles', 'admin_update_user_roles'),
+    ('public', 'user_roles', 'self_select_user_roles');
+
+  -- Fail closed if any allowlisted policy is missing
+  SELECT count(*),
+         string_agg(a.schemaname || '.' || a.tablename || '.' || a.policyname, ', ')
+    INTO v_expected_count, v_missing
+    FROM _sec003_policy_allowlist a
+    LEFT JOIN pg_policies p
+      ON p.schemaname = a.schemaname
+     AND p.tablename = a.tablename
+     AND p.policyname = a.policyname
+   WHERE p.policyname IS NULL;
+
+  IF v_expected_count > 0 THEN
+    RAISE EXCEPTION 'SEC-003 fail-closed: expected allowlisted policies missing: %', v_missing;
+  END IF;
+
+  -- Fail closed if any unexpected {public} policy references role helpers
+  SELECT count(*),
+         string_agg(p.schemaname || '.' || p.tablename || '.' || p.policyname, ', ')
+    INTO v_found_count, v_unexpected
+    FROM pg_policies p
+    LEFT JOIN _sec003_policy_allowlist a
+      ON a.schemaname = p.schemaname
+     AND a.tablename = p.tablename
+     AND a.policyname = p.policyname
+   WHERE p.schemaname IN ('public', 'identity', 'editorial', 'audit', 'newsroom')
+     AND p.roles = ARRAY['public']::name[]
+     AND (
+       COALESCE(p.qual, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\s*\('
+       OR COALESCE(p.with_check, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\s*\('
+     )
+     AND a.policyname IS NULL;
+
+  IF v_found_count > 0 THEN
+    RAISE EXCEPTION 'SEC-003 fail-closed: unexpected {public} role-helper policies found: %', v_unexpected;
+  END IF;
+
+  -- Scope only the allowlisted {public} policies TO authenticated
   FOR v_pol IN
-    SELECT schemaname, tablename, policyname
-      FROM pg_policies
-     WHERE schemaname IN ('public', 'identity', 'editorial', 'audit', 'newsroom')
-       AND roles = ARRAY['public']::name[]
-       AND (
-         COALESCE(qual, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\s*\('
-         OR COALESCE(with_check, '') ~ '(is_staff|is_editor|is_admin|current_app_role)\s*\('
-       )
+    SELECT p.schemaname, p.tablename, p.policyname
+      FROM _sec003_policy_allowlist a
+      JOIN pg_policies p
+        ON p.schemaname = a.schemaname
+       AND p.tablename = a.tablename
+       AND p.policyname = a.policyname
+     WHERE p.roles = ARRAY['public']::name[]
   LOOP
     EXECUTE format(
       'ALTER POLICY %I ON %I.%I TO authenticated',
