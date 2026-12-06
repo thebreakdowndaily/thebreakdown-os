@@ -372,8 +372,23 @@ async function main() {
     const pwArchCheck = await client.query(`SELECT count(*)::int AS cnt FROM audit.story_versions WHERE story_id = $1`, [schedStoryId]);
     assert(pubCheck.rows[0]?.status === 'published' && gateCheck.rows[0]?.cnt === 1 && pwArchCheck.rows[0]?.cnt === 1, 'publisher_worker fn_publish_story_with_audit() publishes story, logs gate, and triggers archive_story_version()');
 
-    // 6. Search-path hardening: pg_temp.user_roles shadowing cannot hijack current_app_role()
+    // 6. Search-path hardening: demonstrate pg_temp omission vulnerability vs pg_temp-last protection
+    await client.query(`
+      CREATE TABLE public.sec003_sp_probe (val text);
+      INSERT INTO public.sec003_sp_probe VALUES ('REAL');
+      CREATE FUNCTION public.sec003_probe_omit() RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog', 'public' AS $$
+      DECLARE v text; BEGIN SELECT val INTO v FROM sec003_sp_probe LIMIT 1; RETURN v; END; $$;
+      CREATE FUNCTION public.sec003_probe_last() RETURNS text LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog', 'public', 'pg_temp' AS $$
+      DECLARE v text; BEGIN SELECT val INTO v FROM sec003_sp_probe LIMIT 1; RETURN v; END; $$;
+    `);
     await client.query('BEGIN');
+    await client.query('CREATE TEMP TABLE sec003_sp_probe (val text)');
+    await client.query(`INSERT INTO pg_temp.sec003_sp_probe VALUES ('SHADOWED')`);
+    const omitRes = await client.query('SELECT public.sec003_probe_omit() AS r');
+    const lastRes = await client.query('SELECT public.sec003_probe_last() AS r');
+    assert(omitRes.rows[0].r === 'SHADOWED', 'Omitting pg_temp from search_path allows pg_temp to shadow unqualified relation');
+    assert(lastRes.rows[0].r === 'REAL', 'Placing pg_temp explicitly last prevents pg_temp shadowing on unqualified relation');
+
     await client.query('CREATE TEMP TABLE user_roles (user_id uuid, role text, status text)');
     await client.query(`INSERT INTO pg_temp.user_roles VALUES ($1, 'owner', 'active')`, [reporterId]);
     await client.query('SET LOCAL role authenticated');
@@ -381,6 +396,27 @@ async function main() {
     const shadowCheck = await client.query('SELECT public.current_app_role() AS r');
     assert(shadowCheck.rows[0].r === 'reporter', 'Search-path hardening prevents pg_temp.user_roles shadowing');
     await client.query('COMMIT');
+
+    // Verify exact proconfig search_path on all 7 functions (pg_temp explicitly last)
+    const spRes = await client.query(`
+      SELECT p.proname, p.proconfig::text AS cfg
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'public'
+        AND p.proname IN ('archive_story_version','current_app_role','increment_rate_limit','is_admin','is_editor','is_staff','rls_auto_enable')
+      ORDER BY p.proname;
+    `);
+    const expectedSp: Record<string, string> = {
+      archive_story_version: 'search_path=pg_catalog, pg_temp',
+      rls_auto_enable: 'search_path=pg_catalog, pg_temp',
+      increment_rate_limit: 'search_path=pg_catalog, public, pg_temp',
+      current_app_role: 'search_path=pg_catalog, public, auth, pg_temp',
+      is_admin: 'search_path=pg_catalog, public, auth, pg_temp',
+      is_editor: 'search_path=pg_catalog, public, auth, pg_temp',
+      is_staff: 'search_path=pg_catalog, public, auth, pg_temp',
+    };
+    for (const row of spRes.rows) {
+      assert(row.cfg.includes(expectedSp[row.proname]), `${row.proname}: proconfig matches (${expectedSp[row.proname]})`);
+    }
 
     console.log(`\nSummary: ${passed} passed, ${failed} failed`);
     process.exitCode = failed > 0 ? 1 : 0;

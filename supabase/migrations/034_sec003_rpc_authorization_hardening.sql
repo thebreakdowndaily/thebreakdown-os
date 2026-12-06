@@ -148,7 +148,7 @@ BEGIN
       RETURNS trigger
       LANGUAGE plpgsql
       SECURITY DEFINER
-      SET search_path TO ''
+      SET search_path TO 'pg_catalog', 'pg_temp'
       AS $body$
       BEGIN
         INSERT INTO audit.story_versions (story_id, version, snapshot, created_by)
@@ -165,7 +165,7 @@ BEGIN
 
   -- 3. Harden public.rls_auto_enable() (event-trigger-only)
   IF to_regprocedure('public.rls_auto_enable()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.rls_auto_enable() SET search_path TO ''pg_catalog''';
+    EXECUTE 'ALTER FUNCTION public.rls_auto_enable() SET search_path TO ''pg_catalog'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM PUBLIC, anon, authenticated, service_role';
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
       EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM publisher_worker';
@@ -174,7 +174,7 @@ BEGIN
 
   -- 4. Harden public.increment_rate_limit(text, integer, integer) (service_role only)
   IF to_regprocedure('public.increment_rate_limit(text,integer,integer)') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.increment_rate_limit(text,integer,integer) SET search_path TO ''pg_catalog'', ''public''';
+    EXECUTE 'ALTER FUNCTION public.increment_rate_limit(text,integer,integer) SET search_path TO ''pg_catalog'', ''public'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM PUBLIC, anon, authenticated';
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
       EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM publisher_worker';
@@ -184,7 +184,7 @@ BEGIN
 
   -- 5. Harden public.current_app_role() (SECURITY DEFINER required to avoid user_roles RLS recursion)
   IF to_regprocedure('public.current_app_role()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.current_app_role() SET search_path TO ''pg_catalog'', ''public'', ''auth''';
+    EXECUTE 'ALTER FUNCTION public.current_app_role() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.current_app_role() FROM PUBLIC, anon';
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.current_app_role() TO authenticated, service_role';
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN
@@ -195,21 +195,21 @@ BEGIN
   -- 6. Harden public.is_admin(), public.is_editor(), public.is_staff() (SECURITY INVOKER)
   IF to_regprocedure('public.is_admin()') IS NOT NULL THEN
     EXECUTE 'ALTER FUNCTION public.is_admin() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_admin() SET search_path TO ''pg_catalog'', ''public'', ''auth''';
+    EXECUTE 'ALTER FUNCTION public.is_admin() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon';
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role';
   END IF;
 
   IF to_regprocedure('public.is_editor()') IS NOT NULL THEN
     EXECUTE 'ALTER FUNCTION public.is_editor() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_editor() SET search_path TO ''pg_catalog'', ''public'', ''auth''';
+    EXECUTE 'ALTER FUNCTION public.is_editor() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.is_editor() FROM PUBLIC, anon';
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_editor() TO authenticated, service_role';
   END IF;
 
   IF to_regprocedure('public.is_staff()') IS NOT NULL THEN
     EXECUTE 'ALTER FUNCTION public.is_staff() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_staff() SET search_path TO ''pg_catalog'', ''public'', ''auth''';
+    EXECUTE 'ALTER FUNCTION public.is_staff() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
     EXECUTE 'REVOKE ALL ON FUNCTION public.is_staff() FROM PUBLIC, anon';
     EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_staff() TO authenticated, service_role';
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN

@@ -400,7 +400,7 @@ async function runDirectDatabaseTests() {
     assert(suspendedAdminRes.rows[0].is_admin === false, 'Suspended user is NOT admin');
     await client.query('ROLLBACK');
 
-    // Test D: Search path immutability (hardened without pg_temp)
+    // Test D: Search path immutability (trusted schemas first, pg_temp explicitly last)
     const searchPathRes = await client.query(`
       SELECT proname, proconfig 
       FROM pg_proc 
@@ -408,7 +408,7 @@ async function runDirectDatabaseTests() {
     `);
     for (const r of searchPathRes.rows) {
       const configStr = (r.proconfig || []).join(', ');
-      assert(configStr.includes('search_path=pg_catalog, public, auth') && !configStr.includes('pg_temp'), `${r.proname}() has hardened immutable search_path without pg_temp`);
+      assert(configStr.includes('search_path=pg_catalog, public, auth, pg_temp'), `${r.proname}() has hardened search_path with pg_temp last`);
     }
 
     // ─────────────────────────────────────────────────────────────────

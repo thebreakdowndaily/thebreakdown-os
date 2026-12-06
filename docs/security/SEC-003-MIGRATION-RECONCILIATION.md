@@ -11,7 +11,7 @@
 
 ## 1. Executive Summary
 
-- **SEC-003 Remediation Status:** Ready for human migration-order approval. All 5 local verification suites pass (`sec-003-rpc-authorization.test.ts`: **45/45**, `database-enforcement.test.ts`: **34/34**, `verify-migrations.ts`: **34/34**, `check:type`: **0 errors**, `check:lint`: **0 errors**).
+- **SEC-003 Remediation Status:** Ready for human merge review. All 5 local verification suites pass (`sec-003-rpc-authorization.test.ts`: **54/54**, `database-enforcement.test.ts`: **34/34**, `verify-migrations.ts`: **34/34**, `check:type`: **0 errors**, `check:lint`: **0 errors**).
 - **Remote CI Status on `9639ecdbdeb3fd82f509ce85a035f2a3e62efec0`:** `1. Validate & Test (CI)` (**PASS**), `Continuous Integration & Release Gates` run `47607802217` (**PASS**), `verify` (**PASS**), `Gitleaks` (**PASS**), `osv-scan` (**PASS**), `Vercel` (**PASS**), `Vercel Preview Comments` (**PASS**). One duplicate `Continuous Integration & Release Gates` run (`47607807723`) failed at `8. Production Next.js Build Verification` due to a transient `next/font` Google Fonts loader `TypeError` (`Cannot read properties of null (reading '1')`), while the sibling run `47607802217` on the exact same commit passed.
 - **Publisher-Worker Compatibility:** Verified via catalog inspection and disposable `EmbeddedPostgres` execution: `034_sec003_rpc_authorization_hardening.sql` does **not** break `publisher_worker`, `fn_claim_due_schedule_entry()`, or `fn_publish_story_with_audit(uuid)`.
 - **Migration-Order Decision:** Recommend **Approach 1** (land SEC-003 as `034` on `main` and production first, then rebase/reconcile the uncommitted `034`–`051` local chain on `feature/ce-live-001-acceptance` when it is prepared for PR).
@@ -80,7 +80,7 @@
 
 | Approach | Advantages | Risks | Required Changes | Prod / Staging Implications |
 | :--- | :--- | :--- | :--- | :--- |
-| **1. Merge SEC-003 as `034` first, then shift uncommitted `034`–`051` (Recommended)** | Closes `CONFIRMED EXPOSURE` (`increment_rate_limit`) on prod immediately; zero dependency on `034`–`051`; clean rollback/forward-fix. | Uncommitted `034`–`051` on `feature/ce-live-001-acceptance` must be renumbered (`035`+) when PR'd. | Update `database-enforcement.test.ts` (done in PR #171); when `034`–`051` is later PR'd, shift filenames + drop redundant SEC-003 blocks in `043`/`046`/`048`. | **Prod:** Apply `034` cleanly after `033`. **Staging:** Already equivalent (apply `034` as no-op/search_path tighten or record in `schema_migrations`). |
+| **1. Merge SEC-003 as `034` first for Production, then shift uncommitted `034`–`051` (Recommended)** | Closes `CONFIRMED EXPOSURE` (`increment_rate_limit`) on prod immediately; zero dependency on `034`–`051`; clean rollback/forward-fix. | Uncommitted `034`–`051` on `feature/ce-live-001-acceptance` must be renumbered (`035`+) when PR'd. | Update `database-enforcement.test.ts` (done in PR #171); when `034`–`051` is later PR'd, shift filenames + drop redundant SEC-003 blocks in `043`/`046`/`048`. | **Prod:** Apply `034` cleanly after `033`. **Staging:** **Do NOT apply PR #171's numeric `034` to staging** — staging already has SEC-003-equivalent ACL/RLS hardening (`20261201*` + `20261205122623`) and already records numeric `034_database_publication_authorization`. Any `pg_temp`-last `search_path` alignment on staging requires a separate timestamped staging migration decision. |
 | **2. Land `034`–`051` first, assign SEC-003 later** | Avoids renumbering uncommitted `034`–`051`. | Blocks P1 production fix behind 17 large uncommitted migrations (`evidence_checkpoints`, `publication_broker`, `newsroom`). | Hold PR #171; renumber PR #171 to `052` after `051` merges. | Leaves prod `increment_rate_limit` exposed for `anon`/`authenticated` until full release lands. |
 | **3. Fold SEC-003 into `043`/`046`/`048` now** | Single consolidated history. | Forces rewriting/merging uncommitted `034`–`051` before review; mixes P1 security fix with feature/publication changes. | Refactor `043`, `046`, `048`, `050`. | Same delay as Approach 2. |
 
@@ -91,7 +91,7 @@
 ## 7. Verification Evidence
 
 - **Local Isolated Worktree (`C:/newsjack-content/tbos-sec-003-review`):**
-  - `npx tsx tests/security/sec-003-rpc-authorization.test.ts`: **`PASS`** (**45 passed, 0 failed**, exit 0)
+  - `npx tsx tests/security/sec-003-rpc-authorization.test.ts`: **`PASS`** (**54 passed, 0 failed**, exit 0)
   - `npm run check:type`: **`PASS`** (exit 0)
   - `npm run check:lint`: **`PASS`** (exit 0; 0 errors, 511 warnings)
   - `npm run test:security`: **`PASS`** (`verify-migrations.ts` **34/34** + 5 suites, exit 0)
