@@ -199,8 +199,22 @@ async function main() {
     await expectError(client, 'anon', 'SELECT public.archive_story_version()', 'Pre-remediation: archive_story_version rejected as direct RPC');
     await expectError(client, 'anon', 'SELECT public.rls_auto_enable()', 'Pre-remediation: rls_auto_enable rejected as direct RPC');
 
-    // Apply proposed migration 034 (explicit 57-policy allowlist + fail-closed checks)
+    // Negative preflight test: migration 034 must abort if any required function is missing
     const mig034 = fs.readFileSync(path.join(migrationsDir, '034_sec003_rpc_authorization_hardening.sql'), 'utf8');
+    await client.query('BEGIN');
+    await client.query('DROP EVENT TRIGGER ensure_rls');
+    await client.query('DROP FUNCTION public.rls_auto_enable()');
+    let preflightAborted = false;
+    try {
+      await client.query(mig034);
+    } catch (err: unknown) {
+      const msg = err instanceof Error ? err.message : String(err);
+      preflightAborted = msg.includes('SEC-003 fail-closed: required functions missing: public.rls_auto_enable()');
+    }
+    await client.query('ROLLBACK');
+    assert(preflightAborted, 'Migration 034 preflight aborts fail-closed when a required function is missing');
+
+    // Apply proposed migration 034 (explicit 57-policy allowlist + fail-closed checks)
     await client.query(mig034);
     assert(true, 'Applied 034_sec003_rpc_authorization_hardening.sql cleanly');
 
@@ -230,6 +244,20 @@ async function main() {
         AND p.proname IN ('archive_story_version','current_app_role','increment_rate_limit','is_admin','is_editor','is_staff','rls_auto_enable')
       ORDER BY p.proname;
     `);
+    const expectedFns = [
+      'archive_story_version',
+      'current_app_role',
+      'increment_rate_limit',
+      'is_admin',
+      'is_editor',
+      'is_staff',
+      'rls_auto_enable',
+    ];
+    const aclFns = aclRes.rows.map((r) => r.proname).sort();
+    assert(
+      aclRes.rows.length === 7 && JSON.stringify(aclFns) === JSON.stringify(expectedFns),
+      `aclRes returned all 7 expected functions (${aclFns.join(', ')})`
+    );
     for (const row of aclRes.rows) {
       assert(!row.pub_exec && !row.anon_exec, `${row.proname}: PUBLIC and anon EXECUTE are both false`);
       if (['is_admin', 'is_editor', 'is_staff'].includes(row.proname)) {
@@ -414,6 +442,11 @@ async function main() {
       is_editor: 'search_path=pg_catalog, public, auth, pg_temp',
       is_staff: 'search_path=pg_catalog, public, auth, pg_temp',
     };
+    const spFns = spRes.rows.map((r) => r.proname).sort();
+    assert(
+      spRes.rows.length === 7 && JSON.stringify(spFns) === JSON.stringify(expectedFns),
+      `spRes returned all 7 expected functions (${spFns.join(', ')})`
+    );
     for (const row of spRes.rows) {
       assert(row.cfg.includes(expectedSp[row.proname]), `${row.proname}: proconfig matches (${expectedSp[row.proname]})`);
     }

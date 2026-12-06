@@ -18,8 +18,27 @@ DECLARE
   v_found_count INT;
   v_missing TEXT;
   v_unexpected TEXT;
+  v_missing_fns TEXT;
   v_pol RECORD;
 BEGIN
+  -- 0. Fail-closed preflight: all seven target functions must exist before any changes
+  SELECT string_agg(fn_sig, ', ')
+    INTO v_missing_fns
+    FROM unnest(ARRAY[
+      'public.archive_story_version()',
+      'public.rls_auto_enable()',
+      'public.increment_rate_limit(text,integer,integer)',
+      'public.current_app_role()',
+      'public.is_admin()',
+      'public.is_editor()',
+      'public.is_staff()'
+    ]) AS fn_sig
+   WHERE to_regprocedure(fn_sig) IS NULL;
+
+  IF v_missing_fns IS NOT NULL THEN
+    RAISE EXCEPTION 'SEC-003 fail-closed: required functions missing: %', v_missing_fns;
+  END IF;
+
   -- 1. Explicit 57-policy allowlist verified against production (mskyhaunnlwtwvsqcmav)
   CREATE TEMP TABLE _sec003_policy_allowlist (
     schemaname NAME NOT NULL,
@@ -142,79 +161,65 @@ BEGIN
   END LOOP;
 
   -- 2. Harden public.archive_story_version() (trigger-only)
-  IF to_regprocedure('public.archive_story_version()') IS NOT NULL THEN
-    EXECUTE $fn$
-      CREATE OR REPLACE FUNCTION public.archive_story_version()
-      RETURNS trigger
-      LANGUAGE plpgsql
-      SECURITY DEFINER
-      SET search_path TO 'pg_catalog', 'pg_temp'
-      AS $body$
-      BEGIN
-        INSERT INTO audit.story_versions (story_id, version, snapshot, created_by)
-        VALUES (OLD.id, OLD.version, pg_catalog.row_to_json(OLD), OLD.updated_by);
-        RETURN NEW;
-      END;
-      $body$;
-    $fn$;
-    EXECUTE 'REVOKE ALL ON FUNCTION public.archive_story_version() FROM PUBLIC, anon, authenticated, service_role';
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
-      EXECUTE 'REVOKE ALL ON FUNCTION public.archive_story_version() FROM publisher_worker';
-    END IF;
+  EXECUTE $fn$
+    CREATE OR REPLACE FUNCTION public.archive_story_version()
+    RETURNS trigger
+    LANGUAGE plpgsql
+    SECURITY DEFINER
+    SET search_path TO 'pg_catalog', 'pg_temp'
+    AS $body$
+    BEGIN
+      INSERT INTO audit.story_versions (story_id, version, snapshot, created_by)
+      VALUES (OLD.id, OLD.version, pg_catalog.row_to_json(OLD), OLD.updated_by);
+      RETURN NEW;
+    END;
+    $body$;
+  $fn$;
+  EXECUTE 'REVOKE ALL ON FUNCTION public.archive_story_version() FROM PUBLIC, anon, authenticated, service_role';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.archive_story_version() FROM publisher_worker';
   END IF;
 
   -- 3. Harden public.rls_auto_enable() (event-trigger-only)
-  IF to_regprocedure('public.rls_auto_enable()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.rls_auto_enable() SET search_path TO ''pg_catalog'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM PUBLIC, anon, authenticated, service_role';
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
-      EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM publisher_worker';
-    END IF;
+  EXECUTE 'ALTER FUNCTION public.rls_auto_enable() SET search_path TO ''pg_catalog'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM PUBLIC, anon, authenticated, service_role';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.rls_auto_enable() FROM publisher_worker';
   END IF;
 
   -- 4. Harden public.increment_rate_limit(text, integer, integer) (service_role only)
-  IF to_regprocedure('public.increment_rate_limit(text,integer,integer)') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.increment_rate_limit(text,integer,integer) SET search_path TO ''pg_catalog'', ''public'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM PUBLIC, anon, authenticated';
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
-      EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM publisher_worker';
-    END IF;
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.increment_rate_limit(text,integer,integer) TO service_role';
+  EXECUTE 'ALTER FUNCTION public.increment_rate_limit(text,integer,integer) SET search_path TO ''pg_catalog'', ''public'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM PUBLIC, anon, authenticated';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.increment_rate_limit(text,integer,integer) FROM publisher_worker';
   END IF;
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.increment_rate_limit(text,integer,integer) TO service_role';
 
   -- 5. Harden public.current_app_role() (SECURITY DEFINER required to avoid user_roles RLS recursion)
-  IF to_regprocedure('public.current_app_role()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.current_app_role() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.current_app_role() FROM PUBLIC, anon';
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.current_app_role() TO authenticated, service_role';
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN
-      EXECUTE 'GRANT EXECUTE ON FUNCTION public.current_app_role() TO publication_broker';
-    END IF;
+  EXECUTE 'ALTER FUNCTION public.current_app_role() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.current_app_role() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.current_app_role() TO authenticated, service_role';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.current_app_role() TO publication_broker';
   END IF;
 
   -- 6. Harden public.is_admin(), public.is_editor(), public.is_staff() (SECURITY INVOKER)
-  IF to_regprocedure('public.is_admin()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.is_admin() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_admin() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon';
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role';
-  END IF;
+  EXECUTE 'ALTER FUNCTION public.is_admin() SECURITY INVOKER';
+  EXECUTE 'ALTER FUNCTION public.is_admin() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.is_admin() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_admin() TO authenticated, service_role';
 
-  IF to_regprocedure('public.is_editor()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.is_editor() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_editor() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.is_editor() FROM PUBLIC, anon';
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_editor() TO authenticated, service_role';
-  END IF;
+  EXECUTE 'ALTER FUNCTION public.is_editor() SECURITY INVOKER';
+  EXECUTE 'ALTER FUNCTION public.is_editor() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.is_editor() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_editor() TO authenticated, service_role';
 
-  IF to_regprocedure('public.is_staff()') IS NOT NULL THEN
-    EXECUTE 'ALTER FUNCTION public.is_staff() SECURITY INVOKER';
-    EXECUTE 'ALTER FUNCTION public.is_staff() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
-    EXECUTE 'REVOKE ALL ON FUNCTION public.is_staff() FROM PUBLIC, anon';
-    EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_staff() TO authenticated, service_role';
-    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN
-      EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_staff() TO publication_broker';
-    END IF;
+  EXECUTE 'ALTER FUNCTION public.is_staff() SECURITY INVOKER';
+  EXECUTE 'ALTER FUNCTION public.is_staff() SET search_path TO ''pg_catalog'', ''public'', ''auth'', ''pg_temp''';
+  EXECUTE 'REVOKE ALL ON FUNCTION public.is_staff() FROM PUBLIC, anon';
+  EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_staff() TO authenticated, service_role';
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publication_broker') THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION public.is_staff() TO publication_broker';
   END IF;
 END
 $sec003$;

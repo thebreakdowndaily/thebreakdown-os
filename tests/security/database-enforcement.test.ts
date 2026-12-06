@@ -98,6 +98,18 @@ const BOOTSTRAP_SQL = `
   );
   ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
   GRANT ALL ON ALL TABLES IN SCHEMA storage TO anon, authenticated, service_role;
+
+  -- Supabase-managed rls_auto_enable() platform stub matching production DDL
+  CREATE OR REPLACE FUNCTION public.rls_auto_enable()
+  RETURNS event_trigger
+  LANGUAGE plpgsql
+  SECURITY DEFINER
+  SET search_path TO 'pg_catalog'
+  AS $fn$
+  BEGIN
+    RETURN;
+  END;
+  $fn$;
 `;
 
 async function actAs(client: Client, role: 'anon' | 'authenticated' | 'service_role', claims: Record<string, unknown> = {}) {
