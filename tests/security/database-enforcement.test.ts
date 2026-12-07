@@ -490,6 +490,61 @@ async function runDirectDatabaseTests() {
     assert(anonHistory.rowCount === 0, 'SEC-006: anon cannot read identity.reading_history');
     await client.query('ROLLBACK');
 
+    // Test G: Issue #156 newsroom.story_production_runs & audit_events RLS & cross-user isolation
+    const writerA = '77777777-7777-7777-7777-777777777777';
+    const writerB = '88888888-8888-8888-8888-888888888888';
+    const editorU = '99999999-9999-9999-9999-999999999999';
+    await client.query(`
+      INSERT INTO public.user_roles (user_id, role, status)
+      VALUES
+        ('${writerA}', 'reporter', 'active'),
+        ('${writerB}', 'reporter', 'active'),
+        ('${editorU}', 'editor', 'active')
+      ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, status = 'active';
+    `);
+
+    const runIdA = 'aaaa1111-1111-4111-8111-111111111111';
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    await client.query(`
+      INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
+      VALUES ('${runIdA}', 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}', 'awaiting_human_approval')
+    `);
+    await client.query(`
+      INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
+      VALUES ('${runIdA}', 'autopilot.intake', '${writerA}', NULL, 'intake', 1)
+    `);
+    await client.query('COMMIT');
+
+    // Writer B cannot read Writer A's run or audit events
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerB });
+    const bRuns = await client.query(`SELECT id FROM newsroom.story_production_runs WHERE id = '${runIdA}'`);
+    const bAudit = await client.query(`SELECT id FROM newsroom.story_production_audit_events WHERE run_id = '${runIdA}'`);
+    assert(bRuns.rowCount === 0, 'Issue #156: Writer B cannot read Writer A story_production_runs');
+    assert(bAudit.rowCount === 0, 'Issue #156: Writer B cannot read Writer A story_production_audit_events');
+    await client.query('ROLLBACK');
+
+    // Editor CAN read Writer A's run for editorial review
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: editorU });
+    const edRuns = await client.query(`SELECT id FROM newsroom.story_production_runs WHERE id = '${runIdA}'`);
+    assert(edRuns.rowCount === 1, 'Issue #156: Editor can read staff story_production_runs');
+    await client.query('ROLLBACK');
+
+    // Anonymous caller has 0 access (blocked at schema/RLS level)
+    await client.query('BEGIN');
+    await actAs(client, 'anon');
+    let anonDenied = false;
+    try {
+      const anonRuns = await client.query(`SELECT id FROM newsroom.story_production_runs`);
+      anonDenied = anonRuns.rowCount === 0;
+    } catch {
+      anonDenied = true;
+    }
+    assert(anonDenied, 'Issue #156: anon cannot read story_production_runs');
+    await client.query('ROLLBACK');
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
