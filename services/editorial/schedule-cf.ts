@@ -45,25 +45,79 @@ function buildFailClosedResult(
   };
 }
 
-function normalizeDispatchResult(
-  item: CanonicalPublishResultSummary,
+function validateAndNormalizeDispatchResult(
+  raw: unknown,
   now: Date,
-): PublicationGateResult {
-  const checks: PublicationCheck[] = Array.isArray(item.checks)
-    ? item.checks
-    : Array.isArray(item.failedChecks)
-      ? item.failedChecks.map((name) => ({
+): PublicationGateResult | { error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { error: 'Canonical cron dispatch returned malformed result entry' };
+  }
+
+  const item = raw as Record<string, unknown>;
+  if (typeof item.storyId !== 'string' || !item.storyId.trim() || typeof item.passed !== 'boolean') {
+    return { error: 'Canonical cron dispatch returned malformed result entry' };
+  }
+
+  if (
+    item.checksCount !== undefined &&
+    (typeof item.checksCount !== 'number' || !Number.isInteger(item.checksCount) || item.checksCount < 0)
+  ) {
+    return { error: 'Canonical cron dispatch returned invalid checksCount' };
+  }
+
+  let checks: PublicationCheck[] | undefined;
+  if (item.checks !== undefined) {
+    if (!Array.isArray(item.checks)) {
+      return { error: 'Canonical cron dispatch returned non-array checks' };
+    }
+    for (const c of item.checks) {
+      if (
+        !c ||
+        typeof c !== 'object' ||
+        typeof (c as { name?: unknown }).name !== 'string' ||
+        !(c as { name: string }).name.trim() ||
+        typeof (c as { passed?: unknown }).passed !== 'boolean'
+      ) {
+        return { error: 'Canonical cron dispatch returned malformed check entry' };
+      }
+    }
+    checks = item.checks as PublicationCheck[];
+  }
+
+  let failedChecks: string[] | undefined;
+  if (item.failedChecks !== undefined) {
+    if (
+      !Array.isArray(item.failedChecks) ||
+      item.failedChecks.some((fc) => typeof fc !== 'string' || !fc.trim())
+    ) {
+      return { error: 'Canonical cron dispatch returned malformed failedChecks' };
+    }
+    failedChecks = item.failedChecks as string[];
+  }
+
+  const normalizedChecks: PublicationCheck[] = checks
+    ? checks
+    : failedChecks
+      ? failedChecks.map((name) => ({
           name,
           passed: false,
           reason: `Canonical publication gate check failed: ${name}`,
         }))
       : [];
 
+  const hasFailedCheck = normalizedChecks.some((c) => !c.passed) || (failedChecks?.length ?? 0) > 0;
+  if (item.passed && hasFailedCheck) {
+    return { error: 'Canonical cron dispatch returned inconsistent passed=true with failed checks' };
+  }
+  if (!item.passed && !hasFailedCheck) {
+    return { error: 'Canonical cron dispatch returned inconsistent passed=false without failed checks' };
+  }
+
   return {
     storyId: item.storyId,
     scheduleId: typeof item.scheduleId === 'string' ? item.scheduleId : 'canonical',
     passed: item.passed,
-    checks,
+    checks: normalizedChecks,
     checkedAt: typeof item.checkedAt === 'string' ? item.checkedAt : now.toISOString(),
     triggeredBy: 'cron',
   };
@@ -141,17 +195,12 @@ export async function publishDueStories(
     const rawResults = (body as { results: unknown[] }).results;
     const normalized: PublicationGateResult[] = [];
     for (const item of rawResults) {
-      if (
-        !item ||
-        typeof item !== 'object' ||
-        typeof (item as { storyId?: unknown }).storyId !== 'string' ||
-        typeof (item as { passed?: unknown }).passed !== 'boolean'
-      ) {
-        const reason = 'Canonical cron dispatch returned malformed result entry';
-        console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
-        return [buildFailClosedResult('canonical_dispatch_response', reason, now)];
+      const parsedItem = validateAndNormalizeDispatchResult(item, now);
+      if ('error' in parsedItem) {
+        console.error(`[Cloudflare Scheduler] Audit Failure: ${parsedItem.error}`);
+        return [buildFailClosedResult('canonical_dispatch_response', parsedItem.error, now)];
       }
-      normalized.push(normalizeDispatchResult(item as CanonicalPublishResultSummary, now));
+      normalized.push(parsedItem);
     }
 
     return normalized;
