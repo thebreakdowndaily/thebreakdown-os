@@ -8,14 +8,18 @@ const ARTIFACT_DIR = 'C:/Users/nitin/.gemini/antigravity/brain/a7ba00b9-94ee-422
 const STAGING_URL =
   process.env.STAGING_URL ||
   'https://thebreakdown-os-git-staging-bholebababhakti108-makers-projects.vercel.app';
-const VERCEL_BYPASS_SECRET = 'GBK4oLJPVJkoL0ICzvf6pYBsPWvEiA8W';
+const VERCEL_BYPASS_SECRET = process.env.VERCEL_BYPASS_SECRET;
 
 test.describe('Newsroom Intelligence Desk — Staging Live Deployment Verification', () => {
   test.use({
     baseURL: STAGING_URL,
-    extraHTTPHeaders: {
-      'x-vercel-protection-bypass': VERCEL_BYPASS_SECRET,
-    },
+    ...(VERCEL_BYPASS_SECRET
+      ? {
+          extraHTTPHeaders: {
+            'x-vercel-protection-bypass': VERCEL_BYPASS_SECRET,
+          },
+        }
+      : {}),
   });
 
   test('Full Staging Operational Gate (Bypass, Auth, Filters, Provenance, Refresh, Logout)', async ({
@@ -39,12 +43,13 @@ test.describe('Newsroom Intelligence Desk — Staging Live Deployment Verificati
     const demoEmail = 'newsroom-demo@thebreakdown.in';
     const demoPassword = process.env.NEWSROOM_DEMO_PASSWORD;
     expect(demoPassword, 'NEWSROOM_DEMO_PASSWORD must be configured').toBeDefined();
+    expect(VERCEL_BYPASS_SECRET, 'VERCEL_BYPASS_SECRET must be configured').toBeTruthy();
 
     // Set Vercel bypass cookie so any browser requests bypass SSO
     await context.addCookies([
       {
         name: '_vercel_jwt',
-        value: VERCEL_BYPASS_SECRET,
+        value: VERCEL_BYPASS_SECRET!,
         domain: '.vercel.app',
         path: '/',
       },
