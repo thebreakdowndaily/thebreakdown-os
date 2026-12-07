@@ -15,8 +15,8 @@
  *           → publish or block
  *
  * Environment variables required:
- *   SUPABASE_URL              — Supabase project URL
- *   SUPABASE_SERVICE_ROLE_KEY — Supabase service role key (bypasses RLS)
+ *   APP_URL     — HTTPS base URL of the canonical Next.js app
+ *   CRON_SECRET — Wrangler secret authenticating /api/editorial/publish-due
  */
 
 import { publishDueStories } from '../../services/editorial/schedule-cf';
@@ -32,8 +32,6 @@ interface ExecutionContext {
 }
 
 export interface Env {
-  SUPABASE_URL: string;
-  SUPABASE_SERVICE_ROLE_KEY: string;
   CRON_SECRET: string;
   APP_URL: string;
 }
@@ -70,7 +68,7 @@ export default {
         details: results.map(r => ({
           storyId: r.storyId,
           passed: r.passed,
-          failedChecks: r.checks.filter(c => !c.passed).map(c => c.name),
+          failedChecks: (r.checks ?? []).filter(c => !c.passed).map(c => c.name),
         })),
       }));
     } catch (error) {

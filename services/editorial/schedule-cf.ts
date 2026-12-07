@@ -13,70 +13,153 @@
 
 import type { PublicationGateResult } from '@/types/editorial-calendar';
 
+type PublicationCheck = PublicationGateResult['checks'][number];
+
 export interface CfEnv {
-  SUPABASE_URL?: string;
-  SUPABASE_SERVICE_ROLE_KEY?: string;
   APP_URL?: string;
   CRON_SECRET?: string;
+}
+
+export interface CanonicalPublishResultSummary {
+  storyId: string;
+  passed: boolean;
+  checksCount?: number;
+  failedChecks?: string[];
+  checks?: PublicationCheck[];
+  scheduleId?: string;
+  checkedAt?: string;
+}
+
+function buildFailClosedResult(
+  name: string,
+  reason: string,
+  now: Date,
+): PublicationGateResult {
+  return {
+    storyId: 'unknown',
+    scheduleId: 'none',
+    passed: false,
+    checks: [{ name, passed: false, reason }],
+    checkedAt: now.toISOString(),
+    triggeredBy: 'cron',
+  };
+}
+
+function validateAndNormalizeDispatchResult(
+  raw: unknown,
+  now: Date,
+): PublicationGateResult | { error: string } {
+  if (!raw || typeof raw !== 'object') {
+    return { error: 'Canonical cron dispatch returned malformed result entry' };
+  }
+
+  const item = raw as Record<string, unknown>;
+  if (typeof item.storyId !== 'string' || !item.storyId.trim() || typeof item.passed !== 'boolean') {
+    return { error: 'Canonical cron dispatch returned malformed result entry' };
+  }
+
+  if (
+    item.checksCount !== undefined &&
+    (typeof item.checksCount !== 'number' || !Number.isInteger(item.checksCount) || item.checksCount < 0)
+  ) {
+    return { error: 'Canonical cron dispatch returned invalid checksCount' };
+  }
+
+  let checks: PublicationCheck[] | undefined;
+  if (item.checks !== undefined) {
+    if (!Array.isArray(item.checks)) {
+      return { error: 'Canonical cron dispatch returned non-array checks' };
+    }
+    for (const c of item.checks) {
+      if (
+        !c ||
+        typeof c !== 'object' ||
+        typeof (c as { name?: unknown }).name !== 'string' ||
+        !(c as { name: string }).name.trim() ||
+        typeof (c as { passed?: unknown }).passed !== 'boolean'
+      ) {
+        return { error: 'Canonical cron dispatch returned malformed check entry' };
+      }
+    }
+    checks = item.checks as PublicationCheck[];
+  }
+
+  let failedChecks: string[] | undefined;
+  if (item.failedChecks !== undefined) {
+    if (
+      !Array.isArray(item.failedChecks) ||
+      item.failedChecks.some((fc) => typeof fc !== 'string' || !fc.trim())
+    ) {
+      return { error: 'Canonical cron dispatch returned malformed failedChecks' };
+    }
+    failedChecks = item.failedChecks as string[];
+  }
+
+  const normalizedChecks: PublicationCheck[] = checks
+    ? checks
+    : failedChecks
+      ? failedChecks.map((name) => ({
+          name,
+          passed: false,
+          reason: `Canonical publication gate check failed: ${name}`,
+        }))
+      : [];
+
+  const hasFailedCheck = normalizedChecks.some((c) => !c.passed) || (failedChecks?.length ?? 0) > 0;
+  if (item.passed && hasFailedCheck) {
+    return { error: 'Canonical cron dispatch returned inconsistent passed=true with failed checks' };
+  }
+  if (!item.passed && !hasFailedCheck) {
+    return { error: 'Canonical cron dispatch returned inconsistent passed=false without failed checks' };
+  }
+
+  return {
+    storyId: item.storyId,
+    scheduleId: typeof item.scheduleId === 'string' ? item.scheduleId : 'canonical',
+    passed: item.passed,
+    checks: normalizedChecks,
+    checkedAt: typeof item.checkedAt === 'string' ? item.checkedAt : now.toISOString(),
+    triggeredBy: 'cron',
+  };
 }
 
 /**
  * Publish due stories - Cloudflare Worker entry point.
  *
- * Dispatches to the canonical Next.js publication API.
- * Fails closed on missing CRON_SECRET, network errors, timeouts, or non-200 responses.
+ * Dispatches exclusively to the canonical Next.js publication API over HTTPS.
+ * Fails closed on missing/invalid APP_URL, missing CRON_SECRET, network errors,
+ * timeouts, non-2xx responses, or malformed JSON payloads.
  */
 export async function publishDueStories(
   env: CfEnv,
   now: Date = new Date(),
 ): Promise<PublicationGateResult[]> {
-  const appUrl = env.APP_URL || '';
+  const appUrl = (env.APP_URL || '').trim();
   const cronSecret = env.CRON_SECRET;
 
   if (!cronSecret) {
     const reason = 'CRON_SECRET missing: canonical dispatch cannot be authenticated; publication halted';
     console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
-    return [
-      {
-        storyId: 'unknown',
-        scheduleId: 'none',
-        passed: false,
-        checks: [
-          {
-            name: 'canonical_cron_secret',
-            passed: false,
-            reason,
-          },
-        ],
-        checkedAt: now.toISOString(),
-        triggeredBy: 'cron',
-      },
-    ];
+    return [buildFailClosedResult('canonical_cron_secret', reason, now)];
   }
 
-  if (!appUrl) {
-    const reason = 'APP_URL missing: canonical publication endpoint cannot be resolved; publication halted';
+  let targetUrl: string;
+  try {
+    const parsed = new URL(appUrl);
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`APP_URL must use https: protocol (received ${parsed.protocol})`);
+    }
+    targetUrl = `${parsed.origin}/api/editorial/publish-due`;
+  } catch (err) {
+    const reason = appUrl
+      ? `APP_URL invalid: ${err instanceof Error ? err.message : String(err)}; publication halted`
+      : 'APP_URL missing: canonical publication endpoint cannot be resolved; publication halted';
     console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
-    return [
-      {
-        storyId: 'unknown',
-        scheduleId: 'none',
-        passed: false,
-        checks: [
-          {
-            name: 'canonical_app_url',
-            passed: false,
-            reason,
-          },
-        ],
-        checkedAt: now.toISOString(),
-        triggeredBy: 'cron',
-      },
-    ];
+    return [buildFailClosedResult('canonical_app_url', reason, now)];
   }
 
   try {
-    const resp = await fetch(`${appUrl}/api/editorial/publish-due`, {
+    const resp = await fetch(targetUrl, {
       method: 'GET',
       headers: {
         Authorization: `Bearer ${cronSecret}`,
@@ -87,47 +170,47 @@ export async function publishDueStories(
     if (!resp.ok) {
       const reason = `Canonical cron dispatch returned HTTP ${resp.status}`;
       console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
-      return [
-        {
-          storyId: 'unknown',
-          scheduleId: 'none',
-          passed: false,
-          checks: [
-            {
-              name: 'canonical_dispatch_response',
-              passed: false,
-              reason,
-            },
-          ],
-          checkedAt: now.toISOString(),
-          triggeredBy: 'cron',
-        },
-      ];
+      return [buildFailClosedResult('canonical_dispatch_response', reason, now)];
     }
 
-    const body = (await resp.json()) as any;
-    return body.results || [];
-  } catch (err: any) {
-    const isTimeout = err?.name === 'TimeoutError' || err?.name === 'AbortError';
+    let body: unknown;
+    try {
+      body = await resp.json();
+    } catch {
+      const reason = 'Canonical cron dispatch returned invalid JSON';
+      console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
+      return [buildFailClosedResult('canonical_dispatch_response', reason, now)];
+    }
+
+    if (
+      !body ||
+      typeof body !== 'object' ||
+      !Array.isArray((body as { results?: unknown }).results)
+    ) {
+      const reason = 'Canonical cron dispatch returned unexpected response shape';
+      console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
+      return [buildFailClosedResult('canonical_dispatch_response', reason, now)];
+    }
+
+    const rawResults = (body as { results: unknown[] }).results;
+    const normalized: PublicationGateResult[] = [];
+    for (const item of rawResults) {
+      const parsedItem = validateAndNormalizeDispatchResult(item, now);
+      if ('error' in parsedItem) {
+        console.error(`[Cloudflare Scheduler] Audit Failure: ${parsedItem.error}`);
+        return [buildFailClosedResult('canonical_dispatch_response', parsedItem.error, now)];
+      }
+      normalized.push(parsedItem);
+    }
+
+    return normalized;
+  } catch (err: unknown) {
+    const isTimeout =
+      err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
     const reason = isTimeout
       ? 'Canonical cron dispatch timed out (10s)'
       : `Canonical cron dispatch failed: ${err instanceof Error ? err.message : String(err)}`;
     console.error(`[Cloudflare Scheduler] Audit Failure: ${reason}`);
-    return [
-      {
-        storyId: 'unknown',
-        scheduleId: 'none',
-        passed: false,
-        checks: [
-          {
-            name: 'canonical_dispatch_reachability',
-            passed: false,
-            reason,
-          },
-        ],
-        checkedAt: now.toISOString(),
-        triggeredBy: 'cron',
-      },
-    ];
+    return [buildFailClosedResult('canonical_dispatch_reachability', reason, now)];
   }
 }
