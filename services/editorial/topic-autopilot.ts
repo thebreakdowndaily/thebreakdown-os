@@ -385,57 +385,33 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     run: StoryProductionRun,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
   ): Promise<{ run: StoryProductionRun; created: boolean }> {
-    const insertRow = {
-      id: run.id,
-      idempotency_key: run.idempotencyKey,
-      topic: run.topic,
-      story_type: run.storyType,
-      category: run.category,
-      requested_by: run.requestedBy,
-      stage: run.stage,
-      version: 1,
-      attempts: run.attempts,
-      sources_count: run.sourcesCount,
-      claims_count: run.claimsCount,
-      contradictions_count: run.contradictionsCount,
-      created_at: run.createdAt,
-      updated_at: run.updatedAt,
-    };
-
     const { data, error } = await this.client
       .schema('newsroom')
-      .from('story_production_runs')
-      .insert(insertRow)
-      .select('*')
-      .single();
-
-    if (error) {
-      // Unique constraint violation (23505) on idempotency_key -> return existing row
-      if (error.code === '23505') {
-        const existing = await this.getByIdempotencyKey(run.idempotencyKey);
-        if (existing) return { run: existing, created: false };
-      }
-      throw new AutopilotPersistenceError(`claimOrCreateRun failed: ${error.message}`);
-    }
-
-    const createdRun = rowToRun(data as DbRunRow);
-    const { error: auditErr } = await this.client
-      .schema('newsroom')
-      .from('story_production_audit_events')
-      .insert({
-        run_id: createdRun.id,
-        event_type: auditEvent.eventType,
-        actor_id: auditEvent.actorId,
-        from_stage: auditEvent.fromStage,
-        to_stage: auditEvent.toStage,
-        run_version: createdRun.version,
-        payload: auditEvent.payload ?? {},
-        created_at: auditEvent.createdAt,
+      .rpc('fn_autopilot_claim_or_create_run', {
+        p_id: run.id,
+        p_idempotency_key: run.idempotencyKey,
+        p_topic: run.topic,
+        p_story_type: run.storyType,
+        p_category: run.category,
+        p_requested_by: run.requestedBy,
+        p_stage: run.stage,
+        p_attempts: run.attempts,
+        p_sources_count: run.sourcesCount,
+        p_claims_count: run.claimsCount,
+        p_contradictions_count: run.contradictionsCount,
+        p_created_at: run.createdAt,
+        p_updated_at: run.updatedAt,
+        p_event_type: auditEvent.eventType,
+        p_actor_id: auditEvent.actorId,
+        p_payload: auditEvent.payload ?? {},
       });
-    if (auditErr) {
-      throw new AutopilotPersistenceError(`audit insert failed: ${auditErr.message}`);
+
+    if (error || !data) {
+      throw new AutopilotPersistenceError(`claimOrCreateRun failed: ${error?.message ?? 'empty response'}`);
     }
-    return { run: createdRun, created: true };
+
+    const result = data as { created: boolean; run: DbRunRow };
+    return { run: rowToRun(result.run), created: Boolean(result.created) };
   }
 
   async transitionRun(
@@ -445,7 +421,6 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
   ): Promise<StoryProductionRun> {
     const updateRow: Record<string, unknown> = {
-      version: expectedVersion + 1,
       updated_at: patch.updatedAt ?? new Date().toISOString(),
     };
     if (patch.stage !== undefined) updateRow.stage = patch.stage;
@@ -467,12 +442,17 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
 
     const { data, error } = await this.client
       .schema('newsroom')
-      .from('story_production_runs')
-      .update(updateRow)
-      .eq('id', runId)
-      .eq('version', expectedVersion)
-      .select('*')
-      .maybeSingle();
+      .rpc('fn_autopilot_transition_run', {
+        p_run_id: runId,
+        p_expected_version: expectedVersion,
+        p_patch: updateRow,
+        p_event_type: auditEvent.eventType,
+        p_actor_id: auditEvent.actorId,
+        p_from_stage: auditEvent.fromStage,
+        p_to_stage: auditEvent.toStage,
+        p_payload: auditEvent.payload ?? {},
+        p_created_at: auditEvent.createdAt,
+      });
 
     if (error) {
       throw new AutopilotPersistenceError(`transitionRun failed: ${error.message}`);
@@ -481,24 +461,7 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       throw new ConcurrentAutopilotTransitionError(runId, expectedVersion);
     }
 
-    const updated = rowToRun(data as DbRunRow);
-    const { error: auditErr } = await this.client
-      .schema('newsroom')
-      .from('story_production_audit_events')
-      .insert({
-        run_id: updated.id,
-        event_type: auditEvent.eventType,
-        actor_id: auditEvent.actorId,
-        from_stage: auditEvent.fromStage,
-        to_stage: auditEvent.toStage,
-        run_version: updated.version,
-        payload: auditEvent.payload ?? {},
-        created_at: auditEvent.createdAt,
-      });
-    if (auditErr) {
-      throw new AutopilotPersistenceError(`audit insert failed: ${auditErr.message}`);
-    }
-    return updated;
+    return rowToRun(data as DbRunRow);
   }
 }
 
@@ -886,8 +849,8 @@ export async function approveAndPublishAutopilotRun(
   options: PublicationOptions = {},
 ): Promise<{ run: StoryProductionRun; decision: CanonicalPublicationDecision }> {
   const run = await store.getById(runId);
-  if (!run || !run.storyId) {
-    throw new Error(`Autopilot run '${runId}' not found or has no compiled story.`);
+  if (!run) {
+    throw new Error(`Autopilot run '${runId}' not found.`);
   }
 
   if (run.stage === 'published') {
@@ -899,6 +862,21 @@ export async function approveAndPublishAutopilotRun(
         error: `Conflict: Autopilot run '${runId}' has already been approved and published.`,
       },
     };
+  }
+
+  if (run.stage !== 'awaiting_human_approval' && run.stage !== 'blocked') {
+    return {
+      run,
+      decision: {
+        allowed: false,
+        httpStatus: 409,
+        error: `Conflict: Autopilot run '${runId}' is in stage '${run.stage}' and is not ready for approval.`,
+      },
+    };
+  }
+
+  if (!run.storyId) {
+    throw new Error(`Autopilot run '${runId}' has no compiled story.`);
   }
 
   const story = await storyRepo.getStory(run.storyId);
@@ -965,7 +943,29 @@ export async function approveAndPublishAutopilotRun(
     },
   );
 
-  await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
+  try {
+    await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
+  } catch (saveErr) {
+    const reason = saveErr instanceof Error ? saveErr.message : String(saveErr);
+    await store.transitionRun(
+      publishedRun.id,
+      publishedRun.version,
+      {
+        stage: 'failed',
+        lastError: `Publication save failed: ${reason}`,
+      },
+      {
+        runId: publishedRun.id,
+        eventType: 'autopilot.publish_save_failed',
+        actorId: principal!.userId,
+        fromStage: 'published',
+        toStage: 'failed',
+        payload: { error: reason },
+        createdAt: new Date().toISOString(),
+      },
+    );
+    throw new AutopilotPersistenceError(`Publication save failed: ${reason}`);
+  }
   executePostPublicationEffects(decision.updatedStory, principal!, decision.gateResult);
 
   return { run: publishedRun, decision };

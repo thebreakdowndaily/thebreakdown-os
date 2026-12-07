@@ -1,4 +1,5 @@
 import { NextRequest, NextResponse } from 'next/server';
+import { z } from 'zod';
 import { getCurrentPrincipal, type Principal } from '@/features/auth/principal';
 import { can } from '@/features/auth/policy';
 import { bootstrapServices } from '@/services/bootstrap';
@@ -17,6 +18,8 @@ export interface ApproveRouteDeps {
   getStoryRepo?: () => Promise<StoryService>;
 }
 
+const RunIdSchema = z.string().uuid();
+
 export async function handleAutopilotApprovePost(
   _req: NextRequest,
   runId: string,
@@ -28,6 +31,9 @@ export async function handleAutopilotApprovePost(
   }
   if (principal.status === 'suspended' || !can(principal, 'story.publish')) {
     return NextResponse.json({ error: 'forbidden' }, { status: 403 });
+  }
+  if (!RunIdSchema.safeParse(runId).success) {
+    return NextResponse.json({ error: 'invalid_run_id' }, { status: 400 });
   }
 
   try {

@@ -8,6 +8,7 @@ import {
   ConcurrentAutopilotTransitionError,
   FileTopicAutopilotStore,
   InMemoryTopicAutopilotStore,
+  SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
   runTopicAutopilot,
   type TopicAutopilotStore,
@@ -18,6 +19,7 @@ import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
 import { createResearchStateRepository } from '@/services/intelligence/research/persistence';
+import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 import type { Principal } from '@/features/auth/principal';
 
 const EDITOR_PRINCIPAL: Principal = {
@@ -296,5 +298,265 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       getStoryRepo: async () => storyRepo,
     });
     expect(app422.status).toBe(422);
+
+    // 6. Validation failures: bad JSON & short topic -> 400; invalid runId UUID -> 400; unknown UUID -> 404
+    const badJsonReq = new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot', {
+      method: 'POST',
+      body: '{invalid',
+    });
+    expect((await handleAutopilotPost(badJsonReq, { getPrincipal: async () => REPORTER_PRINCIPAL })).status).toBe(400);
+    expect((await handleAutopilotPost(makePostReq({ topic: 'ab' }), { getPrincipal: async () => REPORTER_PRINCIPAL })).status).toBe(400);
+    expect((await handleAutopilotApprovePost(approveReq, 'not-a-uuid', { getPrincipal: async () => EDITOR_PRINCIPAL })).status).toBe(400);
+    expect(
+      (
+        await handleAutopilotApprovePost(approveReq, '00000000-0000-4000-8000-000000000000', {
+          getPrincipal: async () => EDITOR_PRINCIPAL,
+          getStore: () => store,
+          getStoryRepo: async () => storyRepo,
+        })
+      ).status,
+    ).toBe(404);
+  });
+
+  it('approves valid gate-passing story once, records provenance, prevents replay, and recovers on saveStory failure', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+
+    const run = await runTopicAutopilot({
+      topic: 'India US Steel Tariff Negotiations',
+      storyType: 'standard',
+      category: 'economy',
+      requestedBy: 'reporter-1',
+      adapters: [new FixtureAdapter()],
+      researchCore: core,
+      storyRepo,
+      store,
+    });
+
+    // Reject approval when run is in non-ready stage ('failed')
+    const failedRun = await runTopicAutopilot({
+      topic: 'Failed Run Cannot Approve',
+      storyType: 'standard',
+      category: 'economy',
+      requestedBy: 'reporter-1',
+      adapters: [],
+      researchCore: core,
+      storyRepo,
+      store,
+    });
+    const nonReady = await approveAndPublishAutopilotRun(failedRun.id, EDITOR_PRINCIPAL, storyRepo, store);
+    expect(nonReady.decision.allowed).toBe(false);
+    expect(nonReady.decision.httpStatus).toBe(409);
+
+    // Enrich compiled story so it passes canonical publication contract
+    const compiled = (await storyRepo.getStory(run.storyId!))!;
+    const enriched = {
+      ...compiled,
+      summary: 'Comprehensive editorial summary covering India-US steel tariff negotiations and verified trade impacts.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers representing India-US steel trade.',
+      author: 'reporter-1',
+      readingTime: 2,
+      sources: [
+        {
+          id: 'src-pub-1',
+          title: 'Ministry of Commerce Official Release',
+          url: 'https://commerce.gov.in/steel-tariff-2026',
+          accessedAt: new Date().toISOString(),
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-pub-1',
+          claim: 'India and US negotiated quota exemptions on specialty steel.',
+          data: '25% tariff quota exemption',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+          archiveId: 'arch-commerce-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-pub-1',
+        },
+      ],
+    };
+    const audit = createValidGoldStandardAudit(enriched);
+    await storyRepo.saveStory({
+      ...enriched,
+      goldStandardAudit: audit,
+      contentFingerprint: audit.contentFingerprint,
+    });
+
+    const mockVaultPass = {
+      getArtifactMetadata: async (id: string) => ({
+        id,
+        byteLength: 2048,
+        preservationState: 'preserved' as const,
+        retentionState: 'verified' as const,
+      }),
+      verifyCryptographicIntegrity: async () => true,
+    };
+
+    // Simulate saveStory failure -> run must NOT stay 'published'
+    const failingSaveRepo = {
+      ...storyRepo,
+      getStory: storyRepo.getStory.bind(storyRepo),
+      saveStory: async () => {
+        throw new Error('disk write failed');
+      },
+    } as unknown as MemoryStoryService;
+    await expect(
+      approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, failingSaveRepo, store, {
+        vault: mockVaultPass as never,
+      }),
+    ).rejects.toThrow(AutopilotPersistenceError);
+    const afterSaveFail = await store.getById(run.id);
+    expect(afterSaveFail?.stage).toBe('failed');
+    expect((await store.getAuditEvents(run.id)).some((e) => e.eventType === 'autopilot.publish_save_failed')).toBe(true);
+
+    // Reset to awaiting_human_approval and perform real approval + duplicate replay
+    await store.transitionRun(
+      run.id,
+      afterSaveFail!.version,
+      { stage: 'awaiting_human_approval', lastError: undefined },
+      {
+        runId: run.id,
+        eventType: 'autopilot.requeued',
+        actorId: 'editor-1',
+        fromStage: 'failed',
+        toStage: 'awaiting_human_approval',
+        createdAt: new Date().toISOString(),
+      },
+    );
+
+    const published = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+      vault: mockVaultPass as never,
+    });
+    expect(published.decision.allowed).toBe(true);
+    expect(published.run.stage).toBe('published');
+    expect(published.run.approvedBy).toBe('editor-1');
+    expect(published.run.approvedDecision).toBe('approved');
+    expect(published.run.approvedAt).toBeDefined();
+    expect(published.run.evidenceVersion).toBe(1);
+
+    const duplicate = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+      vault: mockVaultPass as never,
+    });
+    expect(duplicate.decision.allowed).toBe(false);
+    expect(duplicate.decision.httpStatus).toBe(409);
+  });
+
+  it('routes SupabaseTopicAutopilotStore mutations through atomic PostgreSQL RPCs', async () => {
+    const rpcCalls: string[] = [];
+    const mockRow = {
+      id: '11111111-1111-4111-8111-111111111111',
+      idempotency_key: 'k1',
+      topic: 'RPC Test',
+      story_type: 'analysis',
+      category: 'economy',
+      requested_by: 'reporter-1',
+      stage: 'intake',
+      version: 1,
+      attempts: 1,
+      research_project_id: null,
+      research_run_id: null,
+      story_id: null,
+      story_slug: null,
+      sources_count: 0,
+      claims_count: 0,
+      contradictions_count: 0,
+      gate_preview: null,
+      approved_by: null,
+      approved_decision: null,
+      approved_at: null,
+      evidence_version: null,
+      published_at: null,
+      last_error: null,
+      created_at: new Date().toISOString(),
+      updated_at: new Date().toISOString(),
+    };
+    let returnNullTransition = false;
+    const mockClient = {
+      schema: () => ({
+        rpc: async (fn: string) => {
+          rpcCalls.push(fn);
+          if (fn === 'fn_autopilot_claim_or_create_run') {
+            return { data: { created: true, run: mockRow }, error: null };
+          }
+          if (fn === 'fn_autopilot_transition_run') {
+            return returnNullTransition ? { data: null, error: null } : { data: { ...mockRow, version: 2, stage: 'research' }, error: null };
+          }
+          return { data: null, error: { message: 'unknown rpc' } };
+        },
+      }),
+    };
+    const supaStore = new SupabaseTopicAutopilotStore(mockClient as never);
+    const claimed = await supaStore.claimOrCreateRun(
+      {
+        id: mockRow.id,
+        idempotencyKey: 'k1',
+        topic: 'RPC Test',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'reporter-1',
+        stage: 'intake',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 0,
+        claimsCount: 0,
+        contradictionsCount: 0,
+        createdAt: mockRow.created_at,
+        updatedAt: mockRow.updated_at,
+      },
+      {
+        runId: mockRow.id,
+        eventType: 'autopilot.intake',
+        actorId: 'reporter-1',
+        fromStage: null,
+        toStage: 'intake',
+        createdAt: mockRow.created_at,
+      },
+    );
+    expect(claimed.created).toBe(true);
+    expect(rpcCalls).toContain('fn_autopilot_claim_or_create_run');
+
+    const transitioned = await supaStore.transitionRun(
+      mockRow.id,
+      1,
+      { stage: 'research' },
+      {
+        runId: mockRow.id,
+        eventType: 'autopilot.research_started',
+        actorId: 'reporter-1',
+        fromStage: 'intake',
+        toStage: 'research',
+        createdAt: mockRow.updated_at,
+      },
+    );
+    expect(transitioned.version).toBe(2);
+    expect(rpcCalls).toContain('fn_autopilot_transition_run');
+
+    returnNullTransition = true;
+    await expect(
+      supaStore.transitionRun(
+        mockRow.id,
+        1,
+        { stage: 'published' },
+        {
+          runId: mockRow.id,
+          eventType: 'autopilot.stale',
+          actorId: 'editor-1',
+          fromStage: 'research',
+          toStage: 'published',
+          createdAt: mockRow.updated_at,
+        },
+      ),
+    ).rejects.toThrow(ConcurrentAutopilotTransitionError);
   });
 });

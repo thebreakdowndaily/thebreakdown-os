@@ -545,6 +545,63 @@ async function runDirectDatabaseTests() {
     assert(anonDenied, 'Issue #156: anon cannot read story_production_runs');
     await client.query('ROLLBACK');
 
+    // Atomic RPCs: claim_or_create_run + transition_run (run + audit event in single tx)
+    const rpcRunId = 'bbbb2222-2222-4222-8222-222222222222';
+    const claim1 = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${rpcRunId}'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{"source":"rpc"}'::jsonb
+      ) AS res
+    `);
+    assert(claim1.rows[0].res.created === true, 'Issue #156: fn_autopilot_claim_or_create_run creates run');
+
+    const claimDup = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        'cccc3333-3333-4333-8333-333333333333'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerB}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerB}', '{}'::jsonb
+      ) AS res
+    `);
+    assert(
+      claimDup.rows[0].res.created === false && claimDup.rows[0].res.run.id === rpcRunId,
+      'Issue #156: fn_autopilot_claim_or_create_run deduplicates on idempotency_key',
+    );
+
+    const txOk = await client.query(`
+      SELECT newsroom.fn_autopilot_transition_run(
+        '${rpcRunId}'::uuid, 1, '{"stage":"research"}'::jsonb,
+        'autopilot.research_started', '${writerA}', 'intake', 'research', '{}'::jsonb, now()
+      ) AS res
+    `);
+    assert(txOk.rows[0].res?.version === 2 && txOk.rows[0].res?.stage === 'research', 'Issue #156: fn_autopilot_transition_run increments OCC version atomically');
+
+    const txStale = await client.query(`
+      SELECT newsroom.fn_autopilot_transition_run(
+        '${rpcRunId}'::uuid, 1, '{"stage":"published"}'::jsonb,
+        'autopilot.stale', '${writerA}', 'research', 'published', '{}'::jsonb, now()
+      ) AS res
+    `);
+    assert(txStale.rows[0].res === null, 'Issue #156: fn_autopilot_transition_run returns NULL on stale OCC version');
+
+    const rpcAuditCount = await client.query(`SELECT COUNT(*)::int AS cnt FROM newsroom.story_production_audit_events WHERE run_id = '${rpcRunId}'`);
+    assert(rpcAuditCount.rows[0].cnt === 2, 'Issue #156: atomic RPCs recorded exact 2 audit events (no duplicate or stale event)');
+
+    // Authenticated caller cannot invoke service_role-only autopilot RPCs
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authRpcDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_transition_run(
+          '${rpcRunId}'::uuid, 2, '{"stage":"published"}'::jsonb,
+          'autopilot.bypass', '${writerA}', 'research', 'published', '{}'::jsonb, now()
+        )
+      `);
+    } catch {
+      authRpcDenied = true;
+    }
+    assert(authRpcDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_transition_run');
+    await client.query('ROLLBACK');
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
