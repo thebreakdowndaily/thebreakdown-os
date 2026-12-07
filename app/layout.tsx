@@ -1,6 +1,6 @@
 import type { Metadata } from 'next';
 import Script from 'next/script';
-import { Inter, Playfair_Display, Source_Serif_4 } from 'next/font/google';
+import localFont from 'next/font/local';
 import { Navigation } from '@/components/navigation';
 import Footer from '@/components/layout/Footer';
 import { AuthWrapper } from '@/features/auth/components/AuthWrapper';
@@ -11,18 +11,20 @@ import { isProductionAnalytics } from '@/lib/analytics/environment';
 import { Suspense } from 'react';
 import '@/styles/globals.css';
 
-const inter = Inter({
-  subsets: ['latin'],
+const inter = localFont({
+  src: './fonts/inter-latin.woff2',
+  weight: '100 900',
   display: 'swap',
   variable: '--font-inter',
 });
 
-const playfair = Playfair_Display({
-  subsets: ['latin'],
+const playfair = localFont({
+  src: [
+    { path: './fonts/playfair-display-latin-normal.woff2', weight: '400 800', style: 'normal' },
+    { path: './fonts/playfair-display-latin-italic.woff2', weight: '400 800', style: 'italic' },
+  ],
   display: 'swap',
   variable: '--font-playfair',
-  weight: ['400', '500', '600', '700', '800'],
-  style: ['normal', 'italic'],
 });
 
 /**
@@ -31,12 +33,13 @@ const playfair = Playfair_Display({
  * Part of The Breakdown's three-level typographic system:
  *   Display (Playfair) + Reading (Source Serif 4) + Interface (Inter)
  */
-const sourceSerif = Source_Serif_4({
-  subsets: ['latin'],
+const sourceSerif = localFont({
+  src: [
+    { path: './fonts/source-serif-4-latin-normal.woff2', weight: '300 700', style: 'normal' },
+    { path: './fonts/source-serif-4-latin-italic.woff2', weight: '300 700', style: 'italic' },
+  ],
   display: 'swap',
   variable: '--font-source-serif',
-  weight: ['300', '400', '600', '700'],
-  style: ['normal', 'italic'],
 });
 
 export const metadata: Metadata = {
