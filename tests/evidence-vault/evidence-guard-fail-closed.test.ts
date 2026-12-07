@@ -382,6 +382,35 @@ async function runDeterministicFailClosedSuite() {
     globalThis.fetch = originalFetch;
   }
 
+  // ── Scenario 18: Cloudflare scheduled-publisher non-HTTPS APP_URL fails closed
+  console.log('\n--- Test 18: Cloudflare scheduled-publisher non-HTTPS APP_URL fails closed ---');
+  const res18 = await publishDueStories({ APP_URL: 'http://thebreakdown.in', CRON_SECRET: 'mock-secret' });
+  assert(res18.length === 1, 'Returns exactly one audit result');
+  assert(!res18[0].passed, 'Non-HTTPS APP_URL blocks publication');
+  assert(res18[0].checks[0].name === 'canonical_app_url', 'Audit check identifies invalid APP_URL');
+
+  // ── Scenario 19: Cloudflare scheduled-publisher malformed JSON & unexpected shape fail closed
+  console.log('\n--- Test 19: Cloudflare scheduled-publisher malformed JSON & unexpected shape fail closed ---');
+  try {
+    globalThis.fetch = async () => new Response('not-json', { status: 200 });
+    const res19a = await publishDueStories({ APP_URL: 'https://thebreakdown.in', CRON_SECRET: 'mock-secret' });
+    assert(res19a.length === 1 && !res19a[0].passed && res19a[0].checks[0].name === 'canonical_dispatch_response', 'Invalid JSON fails closed');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({ ok: true }), { status: 200 });
+    const res19b = await publishDueStories({ APP_URL: 'https://thebreakdown.in', CRON_SECRET: 'mock-secret' });
+    assert(res19b.length === 1 && !res19b[0].passed && res19b[0].checks[0].name === 'canonical_dispatch_response', 'Unexpected JSON shape fails closed');
+
+    globalThis.fetch = async () => new Response(JSON.stringify({
+      ok: true,
+      results: [{ storyId: 'story-123', passed: false, checksCount: 10, failedChecks: ['editorial_review'] }],
+    }), { status: 200 });
+    const res19c = await publishDueStories({ APP_URL: 'https://thebreakdown.in', CRON_SECRET: 'mock-secret' });
+    assert(res19c.length === 1 && res19c[0].storyId === 'story-123' && !res19c[0].passed, 'Canonical summary response parsed');
+    assert(res19c[0].checks.length === 1 && res19c[0].checks[0].name === 'editorial_review', 'Canonical failedChecks mapped to checks[]');
+  } finally {
+    globalThis.fetch = originalFetch;
+  }
+
   // ── Summary
   console.log(`\n======================================================`);
   console.log(`Results: ${passed} passed, ${failed} failed.`);

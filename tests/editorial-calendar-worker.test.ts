@@ -88,7 +88,7 @@ async function runTests() {
   assert(typeof mod.fetch === 'function', 'Worker exports fetch() handler', r);
 
   // fetch() returns health check
-  const env = { SUPABASE_URL: 'test', SUPABASE_SERVICE_ROLE_KEY: 'test', CRON_SECRET: '' };
+  const env = { APP_URL: 'https://thebreakdown.in', CRON_SECRET: '' };
   const fetchResponse = await mod.fetch(
     new Request('https://example.com'),
     env,
