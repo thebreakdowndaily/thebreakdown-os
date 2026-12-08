@@ -423,6 +423,73 @@ async function runDirectDatabaseTests() {
       assert(configStr.includes('search_path=pg_catalog, public, auth, pg_temp'), `${r.proname}() has hardened search_path with pg_temp last`);
     }
 
+    // Test E: SEC-004 mutable search_path closure on trigger/guard functions
+    const sec004Res = await client.query(`
+      SELECT n.nspname, p.proname, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE (n.nspname = 'public' AND p.proname IN (
+        'set_updated_at',
+        'bump_story_version',
+        'enforce_completed_protocol_for_not_found',
+        'enforce_story_publication_invariants'
+      ))
+         OR (n.nspname = 'newsroom' AND p.proname = 'prevent_archived_artifact_mutation')
+      ORDER BY 1, 2;
+    `);
+    assert(sec004Res.rows.length === 5, 'All 5 SEC-004 functions exist');
+    for (const r of sec004Res.rows) {
+      const configStr = (r.proconfig || []).join(', ');
+      assert(
+        configStr.includes('search_path=pg_catalog,') && configStr.endsWith('pg_temp'),
+        `SEC-004: ${r.nspname}.${r.proname}() has immutable search_path with pg_temp last`
+      );
+    }
+
+    // Test F: SEC-006 identity.follows, identity.reader_profiles, identity.reading_history User A vs User B isolation
+    for (const tbl of ['follows', 'reader_profiles', 'reading_history']) {
+      const polRes = await client.query(`
+        SELECT count(*)::int AS cnt FROM pg_policies WHERE schemaname = 'identity' AND tablename = $1
+      `, [tbl]);
+      assert(polRes.rows[0].cnt === 4, `SEC-006: identity.${tbl} has 4 self-owned RLS policies`);
+    }
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: userA });
+    await client.query(`
+      INSERT INTO identity.follows (user_id, entity_id, entity_type, entity_slug, entity_name)
+      VALUES ('${userA}', 'ent-1', 'organization', 'rbi', 'RBI')
+    `);
+    await client.query(`
+      INSERT INTO identity.reader_profiles (user_id, bio)
+      VALUES ('${userA}', 'Reader A bio')
+    `);
+    await client.query(`
+      INSERT INTO identity.reading_history (user_id, story_id, story_slug, story_title, progress)
+      VALUES ('${userA}', '${publishedStoryId}', 'published-test-story', 'Published Story', 0.5)
+    `);
+    await client.query('COMMIT');
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: userB });
+    const bFollows = await client.query(`SELECT id FROM identity.follows WHERE user_id = '${userA}'`);
+    const bProfiles = await client.query(`SELECT id FROM identity.reader_profiles WHERE user_id = '${userA}'`);
+    const bHistory = await client.query(`SELECT id FROM identity.reading_history WHERE user_id = '${userA}'`);
+    assert(bFollows.rowCount === 0, 'SEC-006: User B cannot read User A identity.follows');
+    assert(bProfiles.rowCount === 0, 'SEC-006: User B cannot read User A identity.reader_profiles');
+    assert(bHistory.rowCount === 0, 'SEC-006: User B cannot read User A identity.reading_history');
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await actAs(client, 'anon');
+    const anonFollows = await client.query(`SELECT id FROM identity.follows`);
+    const anonProfiles = await client.query(`SELECT id FROM identity.reader_profiles`);
+    const anonHistory = await client.query(`SELECT id FROM identity.reading_history`);
+    assert(anonFollows.rowCount === 0, 'SEC-006: anon cannot read identity.follows');
+    assert(anonProfiles.rowCount === 0, 'SEC-006: anon cannot read identity.reader_profiles');
+    assert(anonHistory.rowCount === 0, 'SEC-006: anon cannot read identity.reading_history');
+    await client.query('ROLLBACK');
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
