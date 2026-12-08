@@ -180,6 +180,7 @@ function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Ta
     headline: row.headline || row.title,
     summary: row.summary || '',
     heroImage: row.hero_image || '',
+    heroImageAlt: row.hero_image_alt || undefined,
     author: row.author || '',
     category: row.category || '',
     status,
@@ -206,6 +207,8 @@ function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Ta
     blockReason: row.block_reason || undefined,
     blockedAt: row.blocked_at || undefined,
     fallbackStoryId: row.fallback_story_id || undefined,
+    goldStandardAudit: (row.gold_standard_audit as Story['goldStandardAudit']) || undefined,
+    contentFingerprint: row.content_fingerprint || undefined,
   };
 }
 
@@ -217,6 +220,7 @@ function rowFromStory(s: Story): import('@/supabase/client').TypedDatabase['publ
     headline: s.headline,
     summary: s.summary,
     hero_image: s.heroImage,
+    hero_image_alt: s.heroImageAlt,
     author: s.author,
     category: s.category,
     status: s.status,
@@ -238,6 +242,8 @@ function rowFromStory(s: Story): import('@/supabase/client').TypedDatabase['publ
     block_reason: s.blockReason || null,
     blocked_at: s.blockedAt || null,
     fallback_story_id: s.fallbackStoryId || null,
+    gold_standard_audit: s.goldStandardAudit ?? null,
+    content_fingerprint: s.contentFingerprint ?? null,
     updated_at: new Date().toISOString(),
     updated_by: s.updatedBy,
   };

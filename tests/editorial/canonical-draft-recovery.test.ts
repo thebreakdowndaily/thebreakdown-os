@@ -29,6 +29,7 @@ import {
   SupabaseTopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
 import { DirectPublicationForbiddenError } from '@/lib/story/evidence-guard';
+import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 
 let activeSupaClient: unknown = null;
 
@@ -260,6 +261,27 @@ function createPgSupabaseAdapter(client: Client) {
             );
             return { data: res.rows[0]?.res, error: null };
           }
+          if (fnName === 'fn_autopilot_claim_outbox_effects') {
+            const res = await client.query(
+              `SELECT * FROM ${schemaName}.fn_autopilot_claim_outbox_effects($1::uuid,$2::integer,$3::timestamptz)`,
+              [params.p_run_id, params.p_lease_seconds ?? 60, params.p_now],
+            );
+            return { data: res.rows, error: null };
+          }
+          if (fnName === 'fn_autopilot_complete_outbox_effect') {
+            const res = await client.query(
+              `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
+              [params.p_effect_id, params.p_completed_at],
+            );
+            return { data: res.rows[0]?.res ?? null, error: null };
+          }
+          if (fnName === 'fn_autopilot_record_consumer_receipt') {
+            const res = await client.query(
+              `SELECT ${schemaName}.fn_autopilot_record_consumer_receipt($1,$2,$3::uuid,$4::timestamptz) AS res`,
+              [params.p_consumer_name, params.p_effect_key, params.p_run_id ?? null, params.p_now],
+            );
+            return { data: res.rows[0]?.res ?? false, error: null };
+          }
           return { data: null, error: { message: `Unsupported RPC ${fnName}` } };
         } catch (err) {
           return { data: null, error: { message: err instanceof Error ? err.message : String(err) } };
@@ -273,7 +295,23 @@ const REPORTER_PRINCIPAL: Principal = {
   userId: 'reporter-1',
   role: 'writer',
   email: 'reporter@thebreakdown.in',
+  status: 'active',
   isAuthenticated: true,
+};
+
+const EDITOR_PRINCIPAL: Principal = {
+  userId: '00000000-0000-4000-8000-0000000000e1',
+  role: 'editor',
+  name: 'Senior Editor',
+  email: 'editor@thebreakdown.in',
+  status: 'active',
+  isAuthenticated: true,
+};
+
+const SUSPENDED_EDITOR: Principal = {
+  ...EDITOR_PRINCIPAL,
+  userId: '00000000-0000-4000-8000-0000000000e2',
+  status: 'suspended',
 };
 
 describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStoryService)', () => {
@@ -360,6 +398,7 @@ describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStor
       headline: topic,
       summary: 'Verified summary of bilateral steel tariff quota exemptions.',
       heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers representing India-US steel trade.',
       author: 'reporter-1',
       category: 'economy',
       status: 'review',
@@ -411,6 +450,9 @@ describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStor
       relatedEntityIds: [],
       relatedTopicIds: [],
     };
+    const audit = createValidGoldStandardAudit(draftStory);
+    draftStory.goldStandardAudit = audit;
+    draftStory.contentFingerprint = audit.contentFingerprint;
 
     const persistedDraft = await storyRepo1.saveStory(draftStory);
     expect(persistedDraft.id).toBe(storyId);
@@ -546,13 +588,51 @@ describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStor
       store2,
     );
     expect(unauthorizedApproval.decision.allowed).toBe(false);
+    expect(unauthorizedApproval.decision.httpStatus).toBe(403);
+    expect((await store2.getById(runId))?.stage).toBe('blocked');
+
+    const suspendedApproval = await approveAndPublishAutopilotRun(
+      runId,
+      SUSPENDED_EDITOR,
+      storyRepo2,
+      store2,
+    );
+    expect(suspendedApproval.decision.allowed).toBe(false);
+    expect(suspendedApproval.decision.httpStatus).toBe(403);
     expect((await store2.getById(runId))?.stage).toBe('blocked');
 
     await expect(
       origSave({ ...recoveredStory!, status: 'published', publicationStatus: 'published' }),
     ).rejects.toThrow(DirectPublicationForbiddenError);
 
-    const pgRow = await client.query('SELECT status FROM public.stories WHERE id = $1', [storyId]);
-    expect(pgRow.rows[0]?.status).toBe('review');
+    const pgRowBeforeApproval = await client.query('SELECT status FROM public.stories WHERE id = $1', [storyId]);
+    expect(pgRowBeforeApproval.rows[0]?.status).toBe('review');
+
+    // ── Valid authorized human editor approval publishes via canonical contract
+    const mockVaultPass = {
+      getArtifactMetadata: async (id: string) => ({
+        id,
+        byteLength: 2048,
+        preservationState: 'preserved' as const,
+        retentionState: 'verified' as const,
+      }),
+      verifyCryptographicIntegrity: async () => true,
+    };
+
+    const authorizedApproval = await approveAndPublishAutopilotRun(
+      runId,
+      EDITOR_PRINCIPAL,
+      storyRepo2,
+      store2,
+      { vault: mockVaultPass as never },
+    );
+    expect(authorizedApproval.decision.error).toBeUndefined();
+    expect(authorizedApproval.decision.allowed).toBe(true);
+    expect(authorizedApproval.decision.httpStatus).toBe(200);
+    expect(authorizedApproval.run.stage).toBe('published');
+    expect(authorizedApproval.run.approvedBy).toBe(EDITOR_PRINCIPAL.userId);
+
+    const pgRowAfterApproval = await client.query('SELECT status FROM public.stories WHERE id = $1', [storyId]);
+    expect(pgRowAfterApproval.rows[0]?.status).toBe('published');
   });
 });
