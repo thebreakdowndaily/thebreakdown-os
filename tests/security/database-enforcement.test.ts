@@ -1583,6 +1583,150 @@ async function runDirectDatabaseTests() {
       'Issue #156 Ops DLQ: requeued entry recovered and run stamped postEffectsCompletedAt',
     );
 
+    // Consumer Receipt Atomicity Failure Windows (A, B, C, D) in Real PostgreSQL
+    await client.query(`
+      CREATE TEMP TABLE tmp_business_mutations (
+        id serial PRIMARY KEY,
+        effect_key text NOT NULL,
+        worker_id text NOT NULL
+      )
+    `);
+
+    const atomicEffectKey = `autopilot:${restartRunId}:atomic-db-consumer`;
+    const runAtomicDbConsumer = async (
+      conn: InstanceType<typeof Client>,
+      consumerName: string,
+      effectKey: string,
+      workerId: string,
+      opts?: { crashBeforeMutation?: boolean; crashBeforeCommit?: boolean },
+    ): Promise<boolean> => {
+      await conn.query('BEGIN');
+      try {
+        const recRes = await conn.query(
+          `SELECT newsroom.fn_autopilot_record_consumer_receipt($1, $2, $3::uuid, now()) AS inserted`,
+          [consumerName, effectKey, restartRunId],
+        );
+        const inserted = Boolean(recRes.rows[0]?.inserted);
+        if (!inserted) {
+          await conn.query('COMMIT');
+          return false;
+        }
+        if (opts?.crashBeforeMutation) {
+          throw new Error('CRASH_WINDOW_A_BEFORE_MUTATION');
+        }
+        await conn.query(
+          `INSERT INTO tmp_business_mutations (effect_key, worker_id) VALUES ($1, $2)`,
+          [effectKey, workerId],
+        );
+        if (opts?.crashBeforeCommit) {
+          throw new Error('CRASH_WINDOW_B_BEFORE_COMMIT');
+        }
+        await conn.query('COMMIT');
+        return true;
+      } catch (err) {
+        await conn.query('ROLLBACK');
+        throw err;
+      }
+    };
+
+    // Window A: Crash after receipt insert, before business mutation -> both roll back -> retry succeeds once
+    let winAThrew = false;
+    try {
+      await runAtomicDbConsumer(client, 'db-projection', atomicEffectKey, 'w1', { crashBeforeMutation: true });
+    } catch {
+      winAThrew = true;
+    }
+    const winACountAfterCrash = (
+      await client.query(`SELECT COUNT(*)::int AS cnt FROM tmp_business_mutations WHERE effect_key = $1`, [atomicEffectKey])
+    ).rows[0].cnt;
+    assert(winAThrew && winACountAfterCrash === 0, 'Issue #156 Receipt Window A: crash before mutation rolled back receipt and mutation');
+
+    // Window B: Business mutation runs, crash before commit -> both roll back
+    let winBThrew = false;
+    try {
+      await runAtomicDbConsumer(client, 'db-projection', atomicEffectKey, 'w1', { crashBeforeCommit: true });
+    } catch {
+      winBThrew = true;
+    }
+    const winBCountAfterCrash = (
+      await client.query(`SELECT COUNT(*)::int AS cnt FROM tmp_business_mutations WHERE effect_key = $1`, [atomicEffectKey])
+    ).rows[0].cnt;
+    assert(winBThrew && winBCountAfterCrash === 0, 'Issue #156 Receipt Window B: crash before commit rolled back mutation and receipt');
+
+    // Window C: Two concurrent workers receive the same effect concurrently (2 separate PG connections)
+    const workerConn2 = pg.getPgClient();
+    await workerConn2.connect();
+    try {
+      // Note: tmp_business_mutations is session-local, so use newsroom.story_production_audit_events or a real table?
+      // Use a real table in public schema for cross-connection concurrency verification!
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS public.test_consumer_business_log (
+          id serial PRIMARY KEY,
+          effect_key text NOT NULL,
+          worker_id text NOT NULL
+        )
+      `);
+      const runConcurrentDbConsumer = async (conn: InstanceType<typeof Client>, workerId: string): Promise<boolean> => {
+        await conn.query('BEGIN');
+        try {
+          const recRes = await conn.query(
+            `SELECT newsroom.fn_autopilot_record_consumer_receipt($1, $2, $3::uuid, now()) AS inserted`,
+            ['db-projection', atomicEffectKey, restartRunId],
+          );
+          if (!recRes.rows[0]?.inserted) {
+            await conn.query('COMMIT');
+            return false;
+          }
+          await conn.query(
+            `INSERT INTO public.test_consumer_business_log (effect_key, worker_id) VALUES ($1, $2)`,
+            [atomicEffectKey, workerId],
+          );
+          await conn.query('COMMIT');
+          return true;
+        } catch (err) {
+          await conn.query('ROLLBACK');
+          throw err;
+        }
+      };
+
+      const [resW1, resW2] = await Promise.all([
+        runConcurrentDbConsumer(client, 'worker-1'),
+        runConcurrentDbConsumer(workerConn2, 'worker-2'),
+      ]);
+      const concCount = (
+        await client.query(`SELECT COUNT(*)::int AS cnt FROM public.test_consumer_business_log WHERE effect_key = $1`, [atomicEffectKey])
+      ).rows[0].cnt;
+      assert(
+        ((resW1 && !resW2) || (!resW1 && resW2)) && concCount === 1,
+        `Issue #156 Receipt Window C: concurrent workers serialized to exactly 1 business mutation (w1=${resW1}, w2=${resW2}, count=${concCount})`,
+      );
+
+      // Window D: Process restarts with fresh EventBus and receives the same effect
+      const freshBus = EventBus.createIsolated();
+      let busDeliveriesD = 0;
+      let dbAppliedD = false;
+      freshBus.subscribe('story:published', async (evt) => {
+        busDeliveriesD++;
+        dbAppliedD = await runConcurrentDbConsumer(workerConn2, 'worker-restart');
+      });
+      freshBus.publish({
+        type: 'story:published',
+        idempotencyKey: atomicEffectKey,
+        payload: { effectKey: atomicEffectKey },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const countAfterRestart = (
+        await client.query(`SELECT COUNT(*)::int AS cnt FROM public.test_consumer_business_log WHERE effect_key = $1`, [atomicEffectKey])
+      ).rows[0].cnt;
+      assert(
+        busDeliveriesD === 1 && dbAppliedD === false && countAfterRestart === 1,
+        `Issue #156 Receipt Window D: fresh EventBus transport delivered (${busDeliveriesD}), DB receipt blocked duplicate (${countAfterRestart})`,
+      );
+      await client.query(`DROP TABLE IF EXISTS public.test_consumer_business_log`);
+    } finally {
+      await workerConn2.end().catch(() => {});
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
