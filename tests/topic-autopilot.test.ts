@@ -20,6 +20,7 @@ import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixtur
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
 import { createResearchStateRepository } from '@/services/intelligence/research/persistence';
 import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
+import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publication';
 import type { Principal } from '@/features/auth/principal';
 
 const EDITOR_PRINCIPAL: Principal = {
@@ -119,7 +120,7 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
           topic: '  india us steel tariff negotiations ',
           storyType: 'analysis',
           category: 'economy',
-          requestedBy: 'writer-2',
+          requestedBy: 'writer-1',
           adapters: [new FixtureAdapter()],
           researchCore: core,
           storyRepo,
@@ -129,6 +130,21 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
 
       expect(r2.id).toBe(r1.id);
       expect(r2.idempotencyKey).toBe(r1.idempotencyKey);
+
+      // Different user + same topic -> separate isolated run (no cross-user leakage)
+      const rOtherUser = await runTopicAutopilot({
+        topic: 'India US Steel Tariff Negotiations',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-2',
+        adapters: [new FixtureAdapter()],
+        researchCore: core,
+        storyRepo,
+        store,
+      });
+      expect(rOtherUser.id).not.toBe(r1.id);
+      expect(rOtherUser.requestedBy).toBe('writer-2');
+      expect(rOtherUser.idempotencyKey).not.toBe(r1.idempotencyKey);
 
       // Simulate interrupted/failed run and verify durable resume preserves project & increments attempts
       const failedRun = await runTopicAutopilot({
@@ -558,5 +574,114 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         },
       ),
     ).rejects.toThrow(ConcurrentAutopilotTransitionError);
+  });
+
+  it('reconciles canonical story and production-run state after saveStory succeeds before process interruption without duplicate publication', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+
+    const run = await runTopicAutopilot({
+      topic: 'Crash Recovery Reconciliation Topic',
+      storyType: 'standard',
+      category: 'economy',
+      requestedBy: 'reporter-1',
+      adapters: [new FixtureAdapter()],
+      researchCore: core,
+      storyRepo,
+      store,
+    });
+
+    // Simulate canonical story already saved as published via canonical contract before process interruption
+    const compiled = (await storyRepo.getStory(run.storyId!))!;
+    const enriched = {
+      ...compiled,
+      summary: 'Comprehensive editorial summary covering crash recovery and verified trade impacts.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers representing India-US steel trade.',
+      author: 'reporter-1',
+      readingTime: 2,
+      sources: [
+        {
+          id: 'src-crash-1',
+          title: 'Ministry of Commerce Official Release',
+          url: 'https://commerce.gov.in/steel-tariff-2026',
+          accessedAt: new Date().toISOString(),
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-crash-1',
+          claim: 'India and US negotiated quota exemptions on specialty steel.',
+          data: '25% tariff quota exemption',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+          archiveId: 'arch-commerce-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-crash-1',
+        },
+      ],
+    };
+    const audit = createValidGoldStandardAudit(enriched);
+    const readyStory = {
+      ...enriched,
+      goldStandardAudit: audit,
+      contentFingerprint: audit.contentFingerprint,
+    };
+    await storyRepo.saveStory(readyStory);
+
+    const publishedAt = '2026-12-08T04:00:00.000Z';
+    const preDecision = await evaluatePublicationContractAsync(
+      readyStory,
+      { ...readyStory, status: 'published', publishedAt },
+      EDITOR_PRINCIPAL,
+      {
+        now: new Date(publishedAt),
+        vault: {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 2048,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never,
+      },
+    );
+    expect(preDecision.allowed).toBe(true);
+    await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
+
+    let saveCalls = 0;
+    const spiedRepo = {
+      ...storyRepo,
+      getStory: storyRepo.getStory.bind(storyRepo),
+      saveStory: async (...args: Parameters<MemoryStoryService['saveStory']>) => {
+        saveCalls++;
+        return storyRepo.saveStory(...args);
+      },
+    } as unknown as MemoryStoryService;
+
+    const reconciled = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepo, store);
+    expect(saveCalls).toBe(0);
+    expect(reconciled.decision.allowed).toBe(true);
+    expect(reconciled.run.stage).toBe('published');
+    expect(reconciled.run.publishedAt).toBe(publishedAt);
+    expect(reconciled.run.approvedBy).toBe('editor-1');
+
+    const events = await store.getAuditEvents(run.id);
+    expect(events.some((e) => e.eventType === 'autopilot.reconciled_published')).toBe(true);
+
+    // Subsequent retry rejects duplicate approval with 409
+    const duplicate = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepo, store);
+    expect(saveCalls).toBe(0);
+    expect(duplicate.decision.allowed).toBe(false);
+    expect(duplicate.decision.httpStatus).toBe(409);
   });
 });

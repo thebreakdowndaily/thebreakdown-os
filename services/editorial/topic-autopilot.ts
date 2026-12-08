@@ -126,9 +126,11 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return r ? { ...r } : undefined;
   }
 
-  async getByIdempotencyKey(key: string): Promise<StoryProductionRun | undefined> {
+  async getByIdempotencyKey(key: string, requestedBy?: string): Promise<StoryProductionRun | undefined> {
     for (const r of this.runs.values()) {
-      if (r.idempotencyKey === key) return { ...r };
+      if (r.idempotencyKey === key && (requestedBy === undefined || r.requestedBy === requestedBy)) {
+        return { ...r };
+      }
     }
     return undefined;
   }
@@ -141,7 +143,7 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     run: StoryProductionRun,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
   ): Promise<{ run: StoryProductionRun; created: boolean }> {
-    const existing = await this.getByIdempotencyKey(run.idempotencyKey);
+    const existing = await this.getByIdempotencyKey(run.idempotencyKey, run.requestedBy);
     if (existing) {
       return { run: existing, created: false };
     }
@@ -210,8 +212,10 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     return this.readState().runs.find((r) => r.id === id);
   }
 
-  async getByIdempotencyKey(key: string): Promise<StoryProductionRun | undefined> {
-    return this.readState().runs.find((r) => r.idempotencyKey === key);
+  async getByIdempotencyKey(key: string, requestedBy?: string): Promise<StoryProductionRun | undefined> {
+    return this.readState().runs.find(
+      (r) => r.idempotencyKey === key && (requestedBy === undefined || r.requestedBy === requestedBy),
+    );
   }
 
   async getAuditEvents(runId: string): Promise<AutopilotAuditEvent[]> {
@@ -223,7 +227,9 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
   ): Promise<{ run: StoryProductionRun; created: boolean }> {
     const state = this.readState();
-    const existing = state.runs.find((r) => r.idempotencyKey === run.idempotencyKey);
+    const existing = state.runs.find(
+      (r) => r.idempotencyKey === run.idempotencyKey && r.requestedBy === run.requestedBy,
+    );
     if (existing) return { run: { ...existing }, created: false };
 
     const created: StoryProductionRun = { ...run, version: 1 };
@@ -349,13 +355,16 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     return data ? rowToRun(data as DbRunRow) : undefined;
   }
 
-  async getByIdempotencyKey(key: string): Promise<StoryProductionRun | undefined> {
-    const { data, error } = await this.client
+  async getByIdempotencyKey(key: string, requestedBy?: string): Promise<StoryProductionRun | undefined> {
+    let query = this.client
       .schema('newsroom')
       .from('story_production_runs')
       .select('*')
-      .eq('idempotency_key', key)
-      .maybeSingle();
+      .eq('idempotency_key', key);
+    if (requestedBy !== undefined) {
+      query = query.eq('requested_by', requestedBy);
+    }
+    const { data, error } = await query.maybeSingle();
     if (error) throw new AutopilotPersistenceError(`getByIdempotencyKey failed: ${error.message}`);
     return data ? rowToRun(data as DbRunRow) : undefined;
   }
@@ -502,8 +511,9 @@ export function buildTopicIdempotencyKey(
   topic: string,
   storyType: StoryType,
   category: string,
+  requestedBy: string,
 ): string {
-  const normalized = `${topic.trim().toLowerCase()}|${storyType}|${category.trim().toLowerCase()}`;
+  const normalized = `${requestedBy.trim()}|${topic.trim().toLowerCase()}|${storyType}|${category.trim().toLowerCase()}`;
   return crypto.createHash('sha256').update(normalized).digest('hex');
 }
 
@@ -535,7 +545,7 @@ export async function runTopicAutopilot(
   const category = (input.category || 'policy').trim();
   const now = input.now ?? new Date();
   const nowIso = now.toISOString();
-  const idempotencyKey = buildTopicIdempotencyKey(topic, storyType, category);
+  const idempotencyKey = buildTopicIdempotencyKey(topic, storyType, category, input.requestedBy);
 
   const initialRun: StoryProductionRun = {
     id: crypto.randomUUID(),
@@ -864,6 +874,49 @@ export async function approveAndPublishAutopilotRun(
     };
   }
 
+  const now = options.now ?? new Date();
+  const nowIso = now.toISOString();
+  const story = run.storyId ? await storyRepo.getStory(run.storyId) : undefined;
+
+  // Crash-recovery reconciliation: if canonical story was already published before a process interruption
+  // (leaving the run in awaiting_human_approval, blocked, or failed), reconcile run state without re-publishing.
+  if (story && story.status === 'published') {
+    const reconciled = await store.transitionRun(
+      run.id,
+      run.version,
+      {
+        stage: 'published',
+        approvedBy: run.approvedBy ?? principal!.userId,
+        approvedDecision: 'approved',
+        approvedAt: run.approvedAt ?? nowIso,
+        evidenceVersion: story.version ?? 1,
+        publishedAt: story.publishedAt || nowIso,
+        lastError: undefined,
+      },
+      {
+        runId: run.id,
+        eventType: 'autopilot.reconciled_published',
+        actorId: principal!.userId,
+        fromStage: run.stage,
+        toStage: 'published',
+        payload: {
+          storyId: story.id,
+          publishedAt: story.publishedAt || nowIso,
+          reconciled: true,
+        },
+        createdAt: nowIso,
+      },
+    );
+    return {
+      run: reconciled,
+      decision: {
+        allowed: true,
+        httpStatus: 200,
+        updatedStory: story,
+      },
+    };
+  }
+
   if (run.stage !== 'awaiting_human_approval' && run.stage !== 'blocked') {
     return {
       run,
@@ -879,16 +932,14 @@ export async function approveAndPublishAutopilotRun(
     throw new Error(`Autopilot run '${runId}' has no compiled story.`);
   }
 
-  const story = await storyRepo.getStory(run.storyId);
   if (!story) {
     throw new Error(`Story '${run.storyId}' not found in repository.`);
   }
 
-  const now = options.now ?? new Date();
   const targetStory: Story = {
     ...story,
     status: 'published',
-    publishedAt: now.toISOString(),
+    publishedAt: nowIso,
   };
 
   const decision = await evaluatePublicationContractAsync(story, targetStory, principal, options);
@@ -914,7 +965,6 @@ export async function approveAndPublishAutopilotRun(
   }
 
   // Acquire atomic OCC lock BEFORE committing story publication to prevent concurrent duplicate publication
-  const nowIso = now.toISOString();
   const evidenceVersion = story.version ?? 1;
   const publishedRun = await store.transitionRun(
     run.id,

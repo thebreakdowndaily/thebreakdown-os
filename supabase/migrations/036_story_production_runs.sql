@@ -10,7 +10,7 @@ CREATE SCHEMA IF NOT EXISTS newsroom;
 
 CREATE TABLE IF NOT EXISTS newsroom.story_production_runs (
   id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
-  idempotency_key text NOT NULL UNIQUE,
+  idempotency_key text NOT NULL,
   topic text NOT NULL,
   story_type text NOT NULL,
   category text NOT NULL,
@@ -44,7 +44,8 @@ CREATE TABLE IF NOT EXISTS newsroom.story_production_runs (
   published_at timestamptz,
   last_error text,
   created_at timestamptz NOT NULL DEFAULT now(),
-  updated_at timestamptz NOT NULL DEFAULT now()
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (requested_by, idempotency_key)
 );
 
 CREATE INDEX IF NOT EXISTS idx_story_production_runs_stage
@@ -174,7 +175,7 @@ BEGIN
     p_stage, 1, p_attempts, p_sources_count, p_claims_count, p_contradictions_count,
     p_created_at, p_updated_at
   )
-  ON CONFLICT (idempotency_key) DO NOTHING
+  ON CONFLICT (requested_by, idempotency_key) DO NOTHING
   RETURNING * INTO v_run;
 
   IF v_run.id IS NOT NULL THEN
@@ -188,7 +189,8 @@ BEGIN
 
   SELECT * INTO v_run
   FROM newsroom.story_production_runs
-  WHERE idempotency_key = p_idempotency_key;
+  WHERE requested_by = p_requested_by
+    AND idempotency_key = p_idempotency_key;
 
   RETURN jsonb_build_object('created', false, 'run', to_jsonb(v_run));
 END;

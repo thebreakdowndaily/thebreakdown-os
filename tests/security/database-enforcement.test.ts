@@ -555,15 +555,27 @@ async function runDirectDatabaseTests() {
     `);
     assert(claim1.rows[0].res.created === true, 'Issue #156: fn_autopilot_claim_or_create_run creates run');
 
-    const claimDup = await client.query(`
+    const claimDupSameUser = await client.query(`
       SELECT newsroom.fn_autopilot_claim_or_create_run(
-        'cccc3333-3333-4333-8333-333333333333'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerB}',
+        'cccc3333-3333-4333-8333-333333333333'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+      ) AS res
+    `);
+    assert(
+      claimDupSameUser.rows[0].res.created === false && claimDupSameUser.rows[0].res.run.id === rpcRunId,
+      'Issue #156: fn_autopilot_claim_or_create_run deduplicates same user + same idempotency_key',
+    );
+
+    const writerBRunId = 'dddd4444-4444-4444-8444-444444444444';
+    const claimOtherUser = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${writerBRunId}'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerB}',
         'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerB}', '{}'::jsonb
       ) AS res
     `);
     assert(
-      claimDup.rows[0].res.created === false && claimDup.rows[0].res.run.id === rpcRunId,
-      'Issue #156: fn_autopilot_claim_or_create_run deduplicates on idempotency_key',
+      claimOtherUser.rows[0].res.created === true && claimOtherUser.rows[0].res.run.id === writerBRunId,
+      'Issue #156: fn_autopilot_claim_or_create_run isolates different users with same idempotency_key into separate runs',
     );
 
     const txOk = await client.query(`
@@ -585,10 +597,10 @@ async function runDirectDatabaseTests() {
     const rpcAuditCount = await client.query(`SELECT COUNT(*)::int AS cnt FROM newsroom.story_production_audit_events WHERE run_id = '${rpcRunId}'`);
     assert(rpcAuditCount.rows[0].cnt === 2, 'Issue #156: atomic RPCs recorded exact 2 audit events (no duplicate or stale event)');
 
-    // Authenticated caller cannot invoke service_role-only autopilot RPCs
+    // Authenticated and anon callers cannot invoke service_role-only autopilot RPCs
     await client.query('BEGIN');
     await actAs(client, 'authenticated', { sub: writerA });
-    let authRpcDenied = false;
+    let authTransitionDenied = false;
     try {
       await client.query(`
         SELECT newsroom.fn_autopilot_transition_run(
@@ -597,10 +609,59 @@ async function runDirectDatabaseTests() {
         )
       `);
     } catch {
-      authRpcDenied = true;
+      authTransitionDenied = true;
     }
-    assert(authRpcDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_transition_run');
+    assert(authTransitionDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_transition_run');
+
+    let authClaimDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_claim_or_create_run(
+          'eeee5555-5555-4555-8555-555555555555'::uuid, 'rpc-idem-auth', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+          'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+        )
+      `);
+    } catch {
+      authClaimDenied = true;
+    }
+    assert(authClaimDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_claim_or_create_run');
     await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await actAs(client, 'anon');
+    let anonClaimDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_claim_or_create_run(
+          'ffff6666-6666-4666-8666-666666666666'::uuid, 'rpc-idem-anon', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+          'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+        )
+      `);
+    } catch {
+      anonClaimDenied = true;
+    }
+    assert(anonClaimDenied, 'Issue #156: anon caller denied EXECUTE on fn_autopilot_claim_or_create_run');
+    await client.query('ROLLBACK');
+
+    // Verify SECURITY DEFINER + pinned search_path (pg_temp last) on both autopilot RPCs
+    const rpcMetaRes = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN ('fn_autopilot_claim_or_create_run', 'fn_autopilot_transition_run')
+      ORDER BY p.proname
+    `);
+    assert(rpcMetaRes.rows.length === 2, 'Issue #156: both autopilot RPCs exist in newsroom schema');
+    for (const row of rpcMetaRes.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(row.prosecdef === true, `Issue #156: ${row.proname} is SECURITY DEFINER`);
+      assert(
+        sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156: ${row.proname} pins search_path with pg_catalog first and pg_temp last (${sp})`,
+      );
+    }
 
     // ─────────────────────────────────────────────────────────────────
     // Summary
