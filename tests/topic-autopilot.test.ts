@@ -684,4 +684,117 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
     expect(duplicate.decision.allowed).toBe(false);
     expect(duplicate.decision.httpStatus).toBe(409);
   });
+
+  it('recovers across process restart using persistent FileTopicAutopilotStore after saveStory without duplicate publication', async () => {
+    const tmpFile = path.join(os.tmpdir(), `tbos-autopilot-crash-${Date.now()}.json`);
+    try {
+      const storeBeforeCrash = new FileTopicAutopilotStore(tmpFile);
+      const storyRepo = new MemoryStoryService();
+      ResearchIntelligenceCore.resetInstance();
+      const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+
+      const run = await runTopicAutopilot({
+        topic: 'Persistent Crash Recovery Topic',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: 'reporter-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core,
+        storyRepo,
+        store: storeBeforeCrash,
+      });
+
+      // Publish canonical story via canonical contract, then simulate process crash before run state transition
+      const compiled = (await storyRepo.getStory(run.storyId!))!;
+      const enriched = {
+        ...compiled,
+        summary: 'Persistent crash recovery summary covering verified trade impacts.',
+        heroImage: '/images/stories/india-us-steel.webp',
+        heroImageAlt: 'Port cargo containers representing India-US steel trade.',
+        author: 'reporter-1',
+        readingTime: 2,
+        sources: [
+          {
+            id: 'src-persist-1',
+            title: 'Ministry of Commerce Official Release',
+            url: 'https://commerce.gov.in/steel-tariff-2026',
+            accessedAt: new Date().toISOString(),
+            tier: 1 as const,
+            publisher: 'Ministry of Commerce',
+            sourceType: 'official' as const,
+          },
+        ],
+        claims: [
+          {
+            id: 'clm-persist-1',
+            claim: 'India and US negotiated quota exemptions on specialty steel.',
+            data: '25% tariff quota exemption',
+            source: 'Ministry of Commerce',
+            sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+            archiveId: 'arch-commerce-001',
+            isLegacy: false,
+            tier: 1 as const,
+            confidence: 95,
+            status: 'verified' as const,
+            sourceId: 'src-persist-1',
+          },
+        ],
+      };
+      const audit = createValidGoldStandardAudit(enriched);
+      const readyStory = {
+        ...enriched,
+        goldStandardAudit: audit,
+        contentFingerprint: audit.contentFingerprint,
+      };
+      await storyRepo.saveStory(readyStory);
+
+      const publishedAt = '2026-12-08T04:15:00.000Z';
+      const preDecision = await evaluatePublicationContractAsync(
+        readyStory,
+        { ...readyStory, status: 'published', publishedAt },
+        EDITOR_PRINCIPAL,
+        {
+          now: new Date(publishedAt),
+          vault: {
+            getArtifactMetadata: async (id: string) => ({
+              id,
+              byteLength: 2048,
+              preservationState: 'preserved' as const,
+              retentionState: 'verified' as const,
+            }),
+            verifyCryptographicIntegrity: async () => true,
+          } as never,
+        },
+      );
+      expect(preDecision.allowed).toBe(true);
+      await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
+
+      // Simulate process restart by constructing a fresh FileTopicAutopilotStore from disk
+      const restartedStore = new FileTopicAutopilotStore(tmpFile);
+      let saveCalls = 0;
+      const spiedRepo = {
+        ...storyRepo,
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async (...args: Parameters<MemoryStoryService['saveStory']>) => {
+          saveCalls++;
+          return storyRepo.saveStory(...args);
+        },
+      } as unknown as MemoryStoryService;
+
+      const reconciled = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepo, restartedStore);
+      expect(saveCalls).toBe(0);
+      expect(reconciled.decision.allowed).toBe(true);
+      expect(reconciled.run.stage).toBe('published');
+      expect(reconciled.run.publishedAt).toBe(publishedAt);
+
+      // Verify reconciled state survived on disk in a third fresh store instance
+      const verifiedStore = new FileTopicAutopilotStore(tmpFile);
+      const persistedRun = await verifiedStore.getById(run.id);
+      expect(persistedRun?.stage).toBe('published');
+      const events = await verifiedStore.getAuditEvents(run.id);
+      expect(events.filter((e) => e.eventType === 'autopilot.reconciled_published')).toHaveLength(1);
+    } finally {
+      if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
 });
