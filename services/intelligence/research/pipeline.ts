@@ -600,6 +600,7 @@ export async function runResearchPipeline(
     for (const claimId of project.claimIds) {
       const claim = core.getClaim(claimId);
       if (!claim) continue;
+      if (core.getEvidenceByClaim(claim.id).length > 0) continue;
       const document = core.getDocument(claim.documentId);
       if (!document) continue;
       const evidence = linkEvidence({

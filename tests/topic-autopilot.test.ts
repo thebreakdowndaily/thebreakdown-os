@@ -1439,6 +1439,39 @@ describe('Issue #156: Research restart hydration and resume idempotency', () => 
       expect(saveStoryCalls).toBe(0);
       await core2.ensureLoaded();
       expect(core2.getRuns(initial.researchProjectId!)).toHaveLength(runsBefore);
+
+      // Review 3: verify recovery after an actual failed repository write (queue not poisoned)
+      let shouldFailSave = false;
+      const baseRepo = new ResearchFileStateRepository(researchFile);
+      const flakyRepo = {
+        kind: 'file' as const,
+        load: () => baseRepo.load(),
+        save: (state: Parameters<typeof baseRepo.save>[0]) => {
+          if (shouldFailSave) {
+            throw new Error('simulated disk write failure');
+          }
+          baseRepo.save(state);
+        },
+      };
+      ResearchIntelligenceCore.resetInstance();
+      const core3 = ResearchIntelligenceCore.getInstance(flakyRepo);
+      await core3.ensureLoaded();
+      const extraProject = core3.createProject({
+        title: 'Queue Recovery After Write Failure',
+        description: 'Verify queue recovers after failed save',
+        createdBy: 'writer-1',
+      });
+      await core3.flush();
+      shouldFailSave = true;
+      core3.updateProject(extraProject.id, { description: 'Updated before failed flush' });
+      await expect(core3.flush()).rejects.toThrow('simulated disk write failure');
+      shouldFailSave = false;
+      await expect(core3.flush()).resolves.toBeUndefined();
+
+      ResearchIntelligenceCore.resetInstance();
+      const core4 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      await core4.ensureLoaded();
+      expect(core4.getProject(extraProject.id)?.description).toBe('Updated before failed flush');
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
@@ -1625,6 +1658,190 @@ describe('Issue #156: Research restart hydration and resume idempotency', () => 
       expect(resumed.researchProjectId).toBe('rp_nonexistent_123');
       expect(resumed.lastError).toContain('rp_nonexistent_123');
       expect(core2.getProjects()).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Review 1: reuses deterministic researchProjectId when crash occurs after core.flush() before run linkage', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-review1-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const baseStore = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      // Simulate crash on transitionRun right after core.flush() persists the new project
+      const crashingStore: TopicAutopilotStore = {
+        claimOrCreateRun: (...args) => baseStore.claimOrCreateRun(...args),
+        getById: (...args) => baseStore.getById(...args),
+        getByIdempotencyKey: (...args) => baseStore.getByIdempotencyKey(...args),
+        listRuns: (...args) => baseStore.listRuns(...args),
+        getAuditEvents: (...args) => baseStore.getAuditEvents(...args),
+        claimNextOutboxBatch: (...args) => baseStore.claimNextOutboxBatch(...args),
+        completeOutboxEntry: (...args) => baseStore.completeOutboxEntry(...args),
+        failOutboxEntry: (...args) => baseStore.failOutboxEntry(...args),
+        requeueDeadLetterOutboxEntry: (...args) => baseStore.requeueDeadLetterOutboxEntry(...args),
+        listOutboxEntries: (...args) => baseStore.listOutboxEntries(...args),
+        transitionRun: async () => {
+          throw new AutopilotPersistenceError('simulated crash before run linkage');
+        },
+      };
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      await expect(
+        runTopicAutopilot({
+          topic: 'India US Steel Tariff Negotiations',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          adapters: [new FixtureAdapter()],
+          researchCore: core1,
+          storyRepo,
+          store: crashingStore,
+        }),
+      ).rejects.toThrow('simulated crash before run linkage');
+
+      // Project was durably persisted even though StoryProductionRun stayed at 'intake' with no researchProjectId
+      expect(core1.getProjects()).toHaveLength(1);
+      const persistedProjectId = core1.getProjects()[0].id;
+
+      // Restart with healthy store and fresh core
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const resumed = await runTopicAutopilot({
+        topic: 'India US Steel Tariff Negotiations',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      expect(resumed.researchProjectId).toBe(persistedProjectId);
+      expect(core2.getProjects()).toHaveLength(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Review 2: does not treat PARTIAL research as complete on resume and avoids duplicating sources, claims, or evidence', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-review2-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+      const { runResearchPipeline } = await import('@/services/intelligence/research/pipeline');
+
+      const fixture = new FixtureAdapter();
+      const partialAdapter = {
+        id: 'partial-fixture',
+        name: 'Partial Fixture Adapter',
+        supportedTypes: fixture.supportedTypes,
+        discover: async (query: Parameters<typeof fixture.discover>[0], ctx: Parameters<typeof fixture.discover>[1]) => {
+          const res = await fixture.discover(query, ctx);
+          return {
+            items: res.items.map((item) => ({ ...item, adapter: 'partial-fixture' })),
+            errors: ['upstream timeout on secondary feed'],
+          };
+        },
+        fetch: fixture.fetch.bind(fixture),
+      };
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      await core1.ensureLoaded();
+      const project = core1.createProject({
+        title: 'India US Steel Tariff Negotiations',
+        description: 'Partial research resume check',
+        createdBy: 'writer-1',
+      });
+      const partialRun = await runResearchPipeline(core1, project.id, {
+        triggeredBy: 'writer-1',
+        adapters: [partialAdapter],
+      });
+      expect(partialRun.status).toBe('PARTIAL');
+      const sourcesAfterPartial = core1.getSources(project.id).length;
+      const claimsAfterPartial = core1.getClaims(project.id).length;
+      const evidenceAfterPartial = core1.snapshot().evidence.filter((e) => e.projectId === project.id).length;
+      expect(sourcesAfterPartial).toBeGreaterThan(0);
+      expect(claimsAfterPartial).toBeGreaterThan(0);
+
+      const nowIso = new Date().toISOString();
+      const { run: seeded } = await store1.claimOrCreateRun(
+        {
+          id: 'apr-review2-partial',
+          idempotencyKey: buildTopicIdempotencyKey('India US Steel Tariff Negotiations', 'analysis', 'economy', 'writer-1'),
+          topic: 'India US Steel Tariff Negotiations',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          stage: 'intake',
+          version: 1,
+          attempts: 1,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId: 'apr-review2-partial',
+          eventType: 'autopilot.intake',
+          actorId: 'writer-1',
+          fromStage: null,
+          toStage: 'intake',
+          createdAt: nowIso,
+        },
+      );
+      await store1.transitionRun(
+        seeded.id,
+        seeded.version,
+        { stage: 'research', researchProjectId: project.id },
+        {
+          runId: seeded.id,
+          eventType: 'autopilot.research_started',
+          actorId: 'writer-1',
+          fromStage: 'intake',
+          toStage: 'research',
+          createdAt: nowIso,
+        },
+      );
+
+      // Restart with healthy FixtureAdapter: PARTIAL must NOT be skipped
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const resumed = await runTopicAutopilot({
+        topic: 'India US Steel Tariff Negotiations',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      const runs = core2.getRuns(project.id);
+      expect(runs).toHaveLength(2);
+      expect(runs[1].status).toBe('COMPLETED');
+      expect(core2.getSources(project.id)).toHaveLength(sourcesAfterPartial);
+      expect(core2.getClaims(project.id)).toHaveLength(claimsAfterPartial);
+      expect(core2.snapshot().evidence.filter((e) => e.projectId === project.id)).toHaveLength(
+        evidenceAfterPartial,
+      );
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }

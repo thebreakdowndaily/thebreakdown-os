@@ -41,6 +41,7 @@ import { toSlug } from '@/lib/intel/research/normalization';
 import { runResearchPipeline, PipelineOptions } from './pipeline';
 
 export interface CreateResearchProjectInput {
+  id?: string;
   title: string;
   description: string;
   researchQuestion?: string;
@@ -147,7 +148,7 @@ export class ResearchIntelligenceCore {
   public createProject(input: CreateResearchProjectInput): ResearchProject {
     const now = new Date().toISOString();
     const project: ResearchProject = {
-      id: createProjectId(),
+      id: input.id ?? createProjectId(),
       title: input.title.trim(),
       slug: toSlug(input.title),
       description: input.description.trim(),

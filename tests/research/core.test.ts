@@ -244,6 +244,43 @@ describe('Research Intelligence Core — persistence round-trips', () => {
     ]);
   });
 
+  it('propagates write errors without poisoning persistQueue so subsequent writes succeed', async () => {
+    let shouldFailSave = false;
+    const savedProjects: string[][] = [];
+    const flakyWriteRepo = {
+      kind: 'memory' as const,
+      load: () => null,
+      async save(snapshot: ResearchPersistedState) {
+        if (shouldFailSave) {
+          throw new Error('disk write failed');
+        }
+        savedProjects.push(snapshot.projects.map((p) => p.id));
+      },
+    };
+
+    const core = ResearchIntelligenceCore.getInstance(flakyWriteRepo, []);
+    await core.ensureLoaded();
+
+    const p1 = core.createProject({
+      title: 'Before Write Failure',
+      description: 'First',
+      createdBy: 'test',
+    });
+    await core.flush();
+
+    shouldFailSave = true;
+    await expect(core.flush()).rejects.toThrow('disk write failed');
+
+    shouldFailSave = false;
+    const p2 = core.createProject({
+      title: 'After Write Failure',
+      description: 'Second',
+      createdBy: 'test',
+    });
+    await expect(core.flush()).resolves.toBeUndefined();
+    expect(savedProjects.at(-1)).toEqual([p1.id, p2.id]);
+  });
+
   it('rejects snapshot versions that do not match the canonical version', async () => {
     const state: ResearchPersistedState = { ...emptyPersistedState(), version: 999 };
     const repository = new MemoryStateRepository(state);

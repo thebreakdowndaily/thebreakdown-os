@@ -1195,13 +1195,20 @@ export async function runTopicAutopilot(
         );
       }
     } else {
-      const project = core.createProject({
-        title: topic,
-        description: `Autopilot research dossier for topic: ${topic}`,
-        createdBy: input.requestedBy,
-      });
-      projectId = project.id;
-      await core.flush();
+      const deterministicProjectId = `rp_ap_${run.id}`;
+      const existingOrphaned = core.getProject(deterministicProjectId);
+      if (existingOrphaned) {
+        projectId = existingOrphaned.id;
+      } else {
+        const project = core.createProject({
+          id: deterministicProjectId,
+          title: topic,
+          description: `Autopilot research dossier for topic: ${topic}`,
+          createdBy: input.requestedBy,
+        });
+        projectId = project.id;
+        await core.flush();
+      }
     }
 
     // Persist researchProjectId on the run before starting the research pipeline.
@@ -1242,7 +1249,7 @@ export async function runTopicAutopilot(
     const existingClaims = core.getClaims(projectId);
     const completedPriorRun =
       existingSources.length > 0 && existingClaims.length > 0
-        ? existingRuns.find((r) => r.status === 'COMPLETED' || r.status === 'PARTIAL')
+        ? existingRuns.find((r) => r.status === 'COMPLETED')
         : undefined;
 
     const researchRun =
