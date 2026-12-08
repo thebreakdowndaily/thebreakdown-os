@@ -274,6 +274,10 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       getAuditEvents: async () => [],
       claimOrCreateRun: async () => { throw new AutopilotPersistenceError('db down'); },
       transitionRun: async () => { throw new AutopilotPersistenceError('db down'); },
+      getOutboxEffects: async () => [],
+      claimOutboxEffects: async () => { throw new AutopilotPersistenceError('db down'); },
+      completeOutboxEffect: async () => { throw new AutopilotPersistenceError('db down'); },
+      failOutboxEffect: async () => { throw new AutopilotPersistenceError('db down'); },
     };
     const r503 = await handleAutopilotPost(makePostReq({ topic: 'Valid Topic Title' }), {
       getPrincipal: async () => REPORTER_PRINCIPAL,
@@ -892,9 +896,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         getByIdempotencyKey: baseStoreA.getByIdempotencyKey.bind(baseStoreA),
         getAuditEvents: baseStoreA.getAuditEvents.bind(baseStoreA),
         claimOrCreateRun: baseStoreA.claimOrCreateRun.bind(baseStoreA),
-        transitionRun: async (id, ver, patch, ev) => {
+        getOutboxEffects: baseStoreA.getOutboxEffects.bind(baseStoreA),
+        claimOutboxEffects: baseStoreA.claimOutboxEffects.bind(baseStoreA),
+        completeOutboxEffect: baseStoreA.completeOutboxEffect.bind(baseStoreA),
+        failOutboxEffect: baseStoreA.failOutboxEffect.bind(baseStoreA),
+        transitionRun: async (id, ver, patch, ev, outbox) => {
           if (patch.stage === 'failed') throw new Error('HARD_PROCESS_EXIT');
-          return baseStoreA.transitionRun(id, ver, patch, ev);
+          return baseStoreA.transitionRun(id, ver, patch, ev, outbox);
         },
       };
       await expect(
@@ -909,13 +917,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       let effectsA = 0;
       const recoveredA = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, {
         vault: mockVault,
-        executeEffects: () => { effectsA++; },
+        dispatchEffect: () => { effectsA++; },
       });
       expect(recoveredA.decision.allowed).toBe(true);
       expect(recoveredA.run.stage).toBe('published');
       expect(recoveredA.run.postEffectsCompletedAt).toBeDefined();
       expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
-      expect(effectsA).toBe(1);
+      expect(effectsA).toBe(2);
     } finally {
       if (fs.existsSync(fileA)) fs.unlinkSync(fileA);
     }
@@ -930,9 +938,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         getByIdempotencyKey: baseStoreB.getByIdempotencyKey.bind(baseStoreB),
         getAuditEvents: baseStoreB.getAuditEvents.bind(baseStoreB),
         claimOrCreateRun: baseStoreB.claimOrCreateRun.bind(baseStoreB),
-        transitionRun: async (id, ver, patch, ev) => {
+        getOutboxEffects: baseStoreB.getOutboxEffects.bind(baseStoreB),
+        claimOutboxEffects: baseStoreB.claimOutboxEffects.bind(baseStoreB),
+        completeOutboxEffect: baseStoreB.completeOutboxEffect.bind(baseStoreB),
+        failOutboxEffect: baseStoreB.failOutboxEffect.bind(baseStoreB),
+        transitionRun: async (id, ver, patch, ev, outbox) => {
           if (patch.stage === 'published') throw new Error('HARD_KILL_AFTER_SAVE_STORY');
-          return baseStoreB.transitionRun(id, ver, patch, ev);
+          return baseStoreB.transitionRun(id, ver, patch, ev, outbox);
         },
       };
       await expect(
@@ -951,10 +963,10 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         saveStory: async () => { saveCallsB++; },
       } as unknown as MemoryStoryService;
       const recoveredB = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoB, restartedB, {
-        executeEffects: () => { effectsB++; },
+        dispatchEffect: () => { effectsB++; },
       });
       expect(saveCallsB).toBe(0);
-      expect(effectsB).toBe(1);
+      expect(effectsB).toBe(2);
       expect(recoveredB.run.stage).toBe('published');
       expect(recoveredB.run.postEffectsCompletedAt).toBeDefined();
     } finally {
@@ -970,7 +982,7 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       await expect(
         approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, baseStoreC, {
           vault: mockVault,
-          executeEffects: () => { throw new Error('HARD_KILL_BEFORE_EFFECTS'); },
+          dispatchEffect: () => { throw new Error('HARD_KILL_BEFORE_EFFECTS'); },
         }),
       ).rejects.toThrow('HARD_KILL_BEFORE_EFFECTS');
 
@@ -986,44 +998,60 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         saveStory: async () => { saveCallsC++; },
       } as unknown as MemoryStoryService;
       const recoveredC = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoC, restartedC, {
-        executeEffects: () => { effectsC++; },
+        now: new Date(Date.now() + 65_000),
+        dispatchEffect: () => { effectsC++; },
       });
       expect(saveCallsC).toBe(0);
-      expect(effectsC).toBe(1);
+      expect(effectsC).toBe(2);
       expect(recoveredC.run.stage).toBe('published');
       expect(recoveredC.run.postEffectsCompletedAt).toBeDefined();
     } finally {
       if (fs.existsSync(fileC)) fs.unlinkSync(fileC);
     }
 
-    // Window D: Process terminated AFTER effects execute, BEFORE completion is recorded
+    // Window D: Partial completion (1st effect completed, 2nd effect crashes before completion recorded)
     const fileD = path.join(os.tmpdir(), `tbos-cw-d-${Date.now()}.json`);
     try {
       const { run, storyRepo } = await prepareReadyRun(fileD, 'D');
       const baseStoreD = new FileTopicAutopilotStore(fileD);
-      const outboxKeys = new Set<string>();
-      let effectsD = 0;
-      const killBeforeRecordStore: TopicAutopilotStore = {
+      const seenConsumerKeys = new Set<string>();
+      let dispatchedTypes: string[] = [];
+      const killSecondEffectStore: TopicAutopilotStore = {
         getById: baseStoreD.getById.bind(baseStoreD),
         getByIdempotencyKey: baseStoreD.getByIdempotencyKey.bind(baseStoreD),
         getAuditEvents: baseStoreD.getAuditEvents.bind(baseStoreD),
         claimOrCreateRun: baseStoreD.claimOrCreateRun.bind(baseStoreD),
-        transitionRun: async (id, ver, patch, ev) => {
-          if (patch.postEffectsCompletedAt) throw new Error('HARD_KILL_BEFORE_EFFECTS_RECORD');
-          return baseStoreD.transitionRun(id, ver, patch, ev);
+        getOutboxEffects: baseStoreD.getOutboxEffects.bind(baseStoreD),
+        claimOutboxEffects: baseStoreD.claimOutboxEffects.bind(baseStoreD),
+        failOutboxEffect: baseStoreD.failOutboxEffect.bind(baseStoreD),
+        transitionRun: baseStoreD.transitionRun.bind(baseStoreD),
+        completeOutboxEffect: async (effectId, completedAt) => {
+          const box = await baseStoreD.getOutboxEffects(run.id);
+          const target = box.find((e) => e.id === effectId);
+          if (target?.effectType === 'isr_revalidate_paths') {
+            throw new Error('HARD_KILL_BEFORE_SECOND_EFFECT_COMPLETE');
+          }
+          return baseStoreD.completeOutboxEffect(effectId, completedAt);
         },
       };
       await expect(
-        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, killBeforeRecordStore, {
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, killSecondEffectStore, {
           vault: mockVault,
-          dispatchedEffectKeys: outboxKeys,
-          executeEffects: () => { effectsD++; },
+          dispatchEffect: (eff) => {
+            if (!seenConsumerKeys.has(eff.effectKey)) {
+              seenConsumerKeys.add(eff.effectKey);
+              dispatchedTypes.push(eff.effectType);
+            }
+          },
         }),
-      ).rejects.toThrow('HARD_KILL_BEFORE_EFFECTS_RECORD');
+      ).rejects.toThrow('HARD_KILL_BEFORE_SECOND_EFFECT_COMPLETE');
 
-      expect(effectsD).toBe(1);
+      expect(dispatchedTypes).toEqual(['event_bus_story_published', 'isr_revalidate_paths']);
       const restartedD = new FileTopicAutopilotStore(fileD);
       expect((await restartedD.getById(run.id))?.postEffectsCompletedAt).toBeUndefined();
+      const midOutboxD = await restartedD.getOutboxEffects(run.id);
+      expect(midOutboxD.find((e) => e.effectType === 'event_bus_story_published')?.status).toBe('completed');
+      expect(midOutboxD.find((e) => e.effectType === 'isr_revalidate_paths')?.status).toBe('failed');
 
       let saveCallsD = 0;
       const spiedRepoD = {
@@ -1032,22 +1060,22 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         saveStory: async () => { saveCallsD++; },
       } as unknown as MemoryStoryService;
       const recoveredD = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoD, restartedD, {
-        dispatchedEffectKeys: outboxKeys,
-        executeEffects: () => { effectsD++; },
+        dispatchEffect: (eff) => {
+          if (!seenConsumerKeys.has(eff.effectKey)) {
+            seenConsumerKeys.add(eff.effectKey);
+            dispatchedTypes.push(eff.effectType);
+          }
+        },
       });
       expect(saveCallsD).toBe(0);
-      expect(effectsD).toBe(1); // Idempotent outbox prevented duplicate notification/event
+      expect(dispatchedTypes).toEqual(['event_bus_story_published', 'isr_revalidate_paths']);
       expect(recoveredD.run.stage).toBe('published');
       expect(recoveredD.run.postEffectsCompletedAt).toBeDefined();
 
       // Subsequent retry returns 409 Conflict
-      const replayD = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoD, restartedD, {
-        dispatchedEffectKeys: outboxKeys,
-        executeEffects: () => { effectsD++; },
-      });
+      const replayD = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoD, restartedD);
       expect(replayD.decision.allowed).toBe(false);
       expect(replayD.decision.httpStatus).toBe(409);
-      expect(effectsD).toBe(1);
     } finally {
       if (fs.existsSync(fileD)) fs.unlinkSync(fileD);
     }

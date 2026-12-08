@@ -27,10 +27,10 @@ import { runResearchPipeline } from '@/services/intelligence/research/pipeline';
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import {
   evaluatePublicationContractAsync,
-  executePostPublicationEffects,
   type CanonicalPublicationDecision,
   type PublicationOptions,
 } from '@/lib/editorial/canonical-publication';
+import { eventBus } from '@/lib/events/event-bus';
 
 export type AutopilotStage =
   | 'intake'
@@ -102,6 +102,32 @@ export class AutopilotPersistenceError extends Error {
   }
 }
 
+export type AutopilotOutboxEffectType = 'event_bus_story_published' | 'isr_revalidate_paths';
+
+export type AutopilotOutboxStatus = 'pending' | 'claimed' | 'completed' | 'failed';
+
+export interface AutopilotOutboxEntry {
+  id: string;
+  runId: string;
+  storyId: string;
+  effectType: AutopilotOutboxEffectType;
+  effectKey: string;
+  payload: Record<string, unknown>;
+  status: AutopilotOutboxStatus;
+  attempts: number;
+  maxAttempts: number;
+  leaseExpiresAt?: string;
+  lastError?: string;
+  completedAt?: string;
+  createdAt: string;
+  updatedAt: string;
+}
+
+export type AutopilotOutboxEffectInput = Pick<
+  AutopilotOutboxEntry,
+  'storyId' | 'effectType' | 'effectKey' | 'payload'
+>;
+
 export interface TopicAutopilotStore {
   getById(id: string): Promise<StoryProductionRun | undefined>;
   getByIdempotencyKey(key: string): Promise<StoryProductionRun | undefined>;
@@ -115,13 +141,22 @@ export interface TopicAutopilotStore {
     expectedVersion: number,
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
+    outboxEffects?: AutopilotOutboxEffectInput[],
   ): Promise<StoryProductionRun>;
+  getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]>;
+  claimOutboxEffects(
+    runId: string,
+    options?: { leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]>;
+  completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined>;
+  failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
 }
 
 /** In-memory adapter for unit tests only. */
 export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
   private readonly runs = new Map<string, StoryProductionRun>();
   private readonly events = new Map<string, AutopilotAuditEvent[]>();
+  private readonly outbox = new Map<string, AutopilotOutboxEntry[]>();
 
   async getById(id: string): Promise<StoryProductionRun | undefined> {
     const r = this.runs.get(id);
@@ -162,6 +197,7 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     expectedVersion: number,
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
+    outboxEffects?: AutopilotOutboxEffectInput[],
   ): Promise<StoryProductionRun> {
     const current = this.runs.get(runId);
     if (!current) {
@@ -182,7 +218,92 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     const list = this.events.get(runId) ?? [];
     list.push({ ...auditEvent, id: crypto.randomUUID(), runId, runVersion: nextVersion });
     this.events.set(runId, list);
+    if (outboxEffects && outboxEffects.length > 0) {
+      const box = this.outbox.get(runId) ?? [];
+      for (const eff of outboxEffects) {
+        if (!box.some((e) => e.effectType === eff.effectType)) {
+          box.push({
+            id: crypto.randomUUID(),
+            runId,
+            storyId: eff.storyId,
+            effectType: eff.effectType,
+            effectKey: eff.effectKey,
+            payload: eff.payload,
+            status: 'pending',
+            attempts: 0,
+            maxAttempts: 5,
+            createdAt: auditEvent.createdAt,
+            updatedAt: auditEvent.createdAt,
+          });
+        }
+      }
+      this.outbox.set(runId, box);
+    }
     return { ...updated };
+  }
+
+  async getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]> {
+    return (this.outbox.get(runId) ?? []).map((e) => ({ ...e }));
+  }
+
+  async claimOutboxEffects(
+    runId: string,
+    options?: { leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const box = this.outbox.get(runId) ?? [];
+    const claimed: AutopilotOutboxEntry[] = [];
+    for (const entry of box) {
+      if (entry.attempts >= entry.maxAttempts) continue;
+      const expired = entry.status === 'claimed' && (!entry.leaseExpiresAt || Date.parse(entry.leaseExpiresAt) <= nowMs);
+      if (entry.status === 'pending' || entry.status === 'failed' || expired) {
+        entry.status = 'claimed';
+        entry.attempts += 1;
+        entry.leaseExpiresAt = leaseIso;
+        entry.updatedAt = nowIso;
+        claimed.push({ ...entry });
+      }
+    }
+    return claimed;
+  }
+
+  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const ts = (completedAt ?? new Date()).toISOString();
+    for (const [runId, box] of this.outbox.entries()) {
+      const entry = box.find((e) => e.id === effectId);
+      if (!entry) continue;
+      entry.status = 'completed';
+      entry.completedAt = ts;
+      entry.leaseExpiresAt = undefined;
+      entry.lastError = undefined;
+      entry.updatedAt = ts;
+      if (box.every((e) => e.status === 'completed')) {
+        const run = this.runs.get(runId);
+        if (run && !run.postEffectsCompletedAt) {
+          run.postEffectsCompletedAt = ts;
+          run.updatedAt = ts;
+        }
+      }
+      return { ...entry };
+    }
+    return undefined;
+  }
+
+  async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const ts = (now ?? new Date()).toISOString();
+    for (const box of this.outbox.values()) {
+      const entry = box.find((e) => e.id === effectId);
+      if (!entry) continue;
+      entry.status = 'failed';
+      entry.lastError = error;
+      entry.leaseExpiresAt = undefined;
+      entry.updatedAt = ts;
+      return { ...entry };
+    }
+    return undefined;
   }
 }
 
@@ -190,19 +311,28 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
 export class FileTopicAutopilotStore implements TopicAutopilotStore {
   constructor(private readonly filePath: string) {}
 
-  private readState(): { runs: StoryProductionRun[]; events: AutopilotAuditEvent[] } {
-    if (!fs.existsSync(this.filePath)) return { runs: [], events: [] };
+  private readState(): {
+    runs: StoryProductionRun[];
+    events: AutopilotAuditEvent[];
+    outbox: AutopilotOutboxEntry[];
+  } {
+    if (!fs.existsSync(this.filePath)) return { runs: [], events: [], outbox: [] };
     const raw = fs.readFileSync(this.filePath, 'utf8').trim();
-    if (!raw) return { runs: [], events: [] };
+    if (!raw) return { runs: [], events: [], outbox: [] };
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { runs: parsed as StoryProductionRun[], events: [] };
+    if (Array.isArray(parsed)) return { runs: parsed as StoryProductionRun[], events: [], outbox: [] };
     return {
       runs: Array.isArray(parsed.runs) ? (parsed.runs as StoryProductionRun[]) : [],
       events: Array.isArray(parsed.events) ? (parsed.events as AutopilotAuditEvent[]) : [],
+      outbox: Array.isArray(parsed.outbox) ? (parsed.outbox as AutopilotOutboxEntry[]) : [],
     };
   }
 
-  private writeState(state: { runs: StoryProductionRun[]; events: AutopilotAuditEvent[] }): void {
+  private writeState(state: {
+    runs: StoryProductionRun[];
+    events: AutopilotAuditEvent[];
+    outbox: AutopilotOutboxEntry[];
+  }): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
     const tmp = `${this.filePath}.${process.pid}.${Date.now()}.tmp`;
@@ -246,6 +376,7 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     expectedVersion: number,
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
+    outboxEffects?: AutopilotOutboxEffectInput[],
   ): Promise<StoryProductionRun> {
     const state = this.readState();
     const idx = state.runs.findIndex((r) => r.id === runId);
@@ -264,8 +395,91 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     };
     state.runs[idx] = updated;
     state.events.push({ ...auditEvent, id: crypto.randomUUID(), runId, runVersion: nextVersion });
+    if (outboxEffects && outboxEffects.length > 0) {
+      for (const eff of outboxEffects) {
+        if (!state.outbox.some((e) => e.runId === runId && e.effectType === eff.effectType)) {
+          state.outbox.push({
+            id: crypto.randomUUID(),
+            runId,
+            storyId: eff.storyId,
+            effectType: eff.effectType,
+            effectKey: eff.effectKey,
+            payload: eff.payload,
+            status: 'pending',
+            attempts: 0,
+            maxAttempts: 5,
+            createdAt: auditEvent.createdAt,
+            updatedAt: auditEvent.createdAt,
+          });
+        }
+      }
+    }
     this.writeState(state);
     return { ...updated };
+  }
+
+  async getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]> {
+    return this.readState().outbox.filter((e) => e.runId === runId);
+  }
+
+  async claimOutboxEffects(
+    runId: string,
+    options?: { leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const state = this.readState();
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const claimed: AutopilotOutboxEntry[] = [];
+    for (const entry of state.outbox) {
+      if (entry.runId !== runId || entry.attempts >= entry.maxAttempts) continue;
+      const expired = entry.status === 'claimed' && (!entry.leaseExpiresAt || Date.parse(entry.leaseExpiresAt) <= nowMs);
+      if (entry.status === 'pending' || entry.status === 'failed' || expired) {
+        entry.status = 'claimed';
+        entry.attempts += 1;
+        entry.leaseExpiresAt = leaseIso;
+        entry.updatedAt = nowIso;
+        claimed.push({ ...entry });
+      }
+    }
+    this.writeState(state);
+    return claimed;
+  }
+
+  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const state = this.readState();
+    const entry = state.outbox.find((e) => e.id === effectId);
+    if (!entry) return undefined;
+    const ts = (completedAt ?? new Date()).toISOString();
+    entry.status = 'completed';
+    entry.completedAt = ts;
+    entry.leaseExpiresAt = undefined;
+    entry.lastError = undefined;
+    entry.updatedAt = ts;
+    const runBox = state.outbox.filter((e) => e.runId === entry.runId);
+    if (runBox.every((e) => e.status === 'completed')) {
+      const run = state.runs.find((r) => r.id === entry.runId);
+      if (run && !run.postEffectsCompletedAt) {
+        run.postEffectsCompletedAt = ts;
+        run.updatedAt = ts;
+      }
+    }
+    this.writeState(state);
+    return { ...entry };
+  }
+
+  async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const state = this.readState();
+    const entry = state.outbox.find((e) => e.id === effectId);
+    if (!entry) return undefined;
+    const ts = (now ?? new Date()).toISOString();
+    entry.status = 'failed';
+    entry.lastError = error;
+    entry.leaseExpiresAt = undefined;
+    entry.updatedAt = ts;
+    this.writeState(state);
+    return { ...entry };
   }
 }
 
@@ -432,6 +646,7 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     expectedVersion: number,
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
+    outboxEffects?: AutopilotOutboxEffectInput[],
   ): Promise<StoryProductionRun> {
     const updateRow: Record<string, unknown> = {
       updated_at: patch.updatedAt ?? new Date().toISOString(),
@@ -466,6 +681,14 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
         p_to_stage: auditEvent.toStage,
         p_payload: auditEvent.payload ?? {},
         p_created_at: auditEvent.createdAt,
+        p_outbox_effects: outboxEffects
+          ? outboxEffects.map((e) => ({
+              story_id: e.storyId,
+              effect_type: e.effectType,
+              effect_key: e.effectKey,
+              payload: e.payload,
+            }))
+          : null,
       });
 
     if (error) {
@@ -476,6 +699,74 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     }
 
     return rowToRun(data as DbRunRow);
+  }
+
+  private mapOutboxRow(r: any): AutopilotOutboxEntry {
+    return {
+      id: r.id,
+      runId: r.run_id,
+      storyId: r.story_id,
+      effectType: r.effect_type,
+      effectKey: r.effect_key,
+      payload: r.payload ?? {},
+      status: r.status,
+      attempts: r.attempts,
+      maxAttempts: r.max_attempts,
+      leaseExpiresAt: r.lease_expires_at ?? undefined,
+      lastError: r.last_error ?? undefined,
+      completedAt: r.completed_at ?? undefined,
+      createdAt: r.created_at,
+      updatedAt: r.updated_at,
+    };
+  }
+
+  async getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .from('story_production_outbox')
+      .select('*')
+      .eq('run_id', runId)
+      .order('created_at', { ascending: true });
+    if (error) throw new AutopilotPersistenceError(`getOutboxEffects failed: ${error.message}`);
+    return (data ?? []).map((r: any) => this.mapOutboxRow(r));
+  }
+
+  async claimOutboxEffects(
+    runId: string,
+    options?: { leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_claim_outbox_effects', {
+        p_run_id: runId,
+        p_lease_seconds: options?.leaseSeconds ?? 60,
+        p_now: (options?.now ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`claimOutboxEffects failed: ${error.message}`);
+    return (Array.isArray(data) ? data : []).map((r: any) => this.mapOutboxRow(r));
+  }
+
+  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_complete_outbox_effect', {
+        p_effect_id: effectId,
+        p_completed_at: (completedAt ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`completeOutboxEffect failed: ${error.message}`);
+    return data ? this.mapOutboxRow(data) : undefined;
+  }
+
+  async failOutboxEffect(effectId: string, errMsg: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_fail_outbox_effect', {
+        p_effect_id: effectId,
+        p_error: errMsg,
+        p_now: (now ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`failOutboxEffect failed: ${error.message}`);
+    return data ? this.mapOutboxRow(data) : undefined;
   }
 }
 
@@ -853,53 +1144,131 @@ export async function runTopicAutopilot(
 }
 
 export interface AutopilotApproveOptions extends PublicationOptions {
+  leaseSeconds?: number;
+  dispatchEffect?: (
+    effect: AutopilotOutboxEntry,
+    story: Story,
+    principal: Principal,
+    gateResult?: PublicationGateResult,
+  ) => void | Promise<void>;
+  /** @deprecated Prefer dispatchEffect with durable outbox; retained only for legacy test compatibility. */
   executeEffects?: (
     story: Story,
     principal: Principal,
     gateResult?: PublicationGateResult,
     effectKey?: string,
   ) => void | Promise<void>;
-  dispatchedEffectKeys?: Set<string>;
 }
 
-async function dispatchPostEffectsIdempotently(
+export function buildPublicationOutboxEffects(
+  runId: string,
+  story: Story,
+  principal: Principal,
+  gateResult?: PublicationGateResult,
+): AutopilotOutboxEffectInput[] {
+  return [
+    {
+      storyId: story.id,
+      effectType: 'event_bus_story_published',
+      effectKey: `autopilot:${runId}:event_bus_story_published:${story.id}`,
+      payload: {
+        storyId: story.id,
+        slug: story.slug,
+        title: story.title,
+        publishedAt: story.publishedAt,
+        author: story.author,
+        publisherId: principal.userId,
+        gatePassed: gateResult?.passed ?? true,
+      },
+    },
+    {
+      storyId: story.id,
+      effectType: 'isr_revalidate_paths',
+      effectKey: `autopilot:${runId}:isr_revalidate_paths:${story.id}`,
+      payload: {
+        paths: ['/', '/stories', ...(story.slug ? [`/story/${story.slug}`] : [])],
+      },
+    },
+  ];
+}
+
+async function defaultDispatchOutboxEffect(
+  effect: AutopilotOutboxEntry,
+  story: Story,
+  principal: Principal,
+  gateResult?: PublicationGateResult,
+): Promise<void> {
+  if (effect.effectType === 'event_bus_story_published') {
+    eventBus.publish({
+      type: 'story:published',
+      idempotencyKey: effect.effectKey,
+      payload: {
+        storyId: story.id,
+        slug: story.slug,
+        title: story.title,
+        publishedAt: story.publishedAt,
+        author: story.author,
+        publisherId: principal.userId,
+        gatePassed: gateResult?.passed ?? true,
+        effectKey: effect.effectKey,
+      },
+    });
+    return;
+  }
+
+  if (effect.effectType === 'isr_revalidate_paths') {
+    try {
+      const { revalidatePath } = await import('next/cache');
+      const paths = Array.isArray(effect.payload?.paths)
+        ? (effect.payload.paths as string[])
+        : ['/', '/stories', ...(story.slug ? [`/story/${story.slug}`] : [])];
+      for (const p of paths) {
+        revalidatePath(p);
+      }
+    } catch {
+      // In test runners or worker contexts without Next.js request store, revalidatePath is a no-op
+    }
+  }
+}
+
+export async function dispatchDurableOutboxEffects(
   run: StoryProductionRun,
   story: Story,
   principal: Principal,
   store: TopicAutopilotStore,
   gateResult: PublicationGateResult | undefined,
-  options: AutopilotApproveOptions,
+  options: AutopilotApproveOptions = {},
 ): Promise<StoryProductionRun> {
-  const effectKey = `autopilot:post-effects:${story.id}:${story.publishedAt || run.publishedAt || ''}`;
-  const runEffects = options.executeEffects ?? executePostPublicationEffects;
-  if (options.dispatchedEffectKeys) {
-    if (!options.dispatchedEffectKeys.has(effectKey)) {
-      await runEffects(story, principal, gateResult, effectKey);
-      options.dispatchedEffectKeys.add(effectKey);
+  const claimed = await store.claimOutboxEffects(run.id, {
+    leaseSeconds: options.leaseSeconds ?? 60,
+    now: options.now,
+  });
+
+  for (const effect of claimed) {
+    try {
+      if (options.dispatchEffect) {
+        await options.dispatchEffect(effect, story, principal, gateResult);
+      } else if (options.executeEffects) {
+        await options.executeEffects(story, principal, gateResult, effect.effectKey);
+      } else {
+        await defaultDispatchOutboxEffect(effect, story, principal, gateResult);
+      }
+      await store.completeOutboxEffect(effect.id);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      await store.failOutboxEffect(effect.id, reason);
+      throw new AutopilotPersistenceError(`Outbox effect '${effect.effectType}' failed: ${reason}`);
     }
-  } else {
-    await runEffects(story, principal, gateResult, effectKey);
   }
-  return await store.transitionRun(
-    run.id,
-    run.version,
-    { postEffectsCompletedAt: new Date().toISOString() },
-    {
-      runId: run.id,
-      eventType: 'autopilot.post_effects_completed',
-      actorId: principal.userId,
-      fromStage: run.stage,
-      toStage: 'published',
-      payload: { effectKey },
-      createdAt: new Date().toISOString(),
-    },
-  );
+
+  const refreshed = await store.getById(run.id);
+  return refreshed ?? run;
 }
 
 /**
  * Consolidated human editorial approval & canonical publication action.
  * Enforces replay protection, OCC version locking, crash-safe 'publishing' -> 'published'
- * ordering, and idempotent post-publication effect completion tracking.
+ * ordering, and durable at-least-once post-publication outbox delivery.
  */
 export async function approveAndPublishAutopilotRun(
   runId: string,
@@ -928,13 +1297,13 @@ export async function approveAndPublishAutopilotRun(
   const nowIso = now.toISOString();
   const story = run.storyId ? await storyRepo.getStory(run.storyId) : undefined;
 
-  // Crash-recovery (Windows C & D): run already transitioned to 'published' after saveStory,
-  // but post-publication effects completion was not yet recorded.
+  // Crash-recovery (Outbox A, B, C, D): run already transitioned to 'published' after saveStory,
+  // but outbox effects are still pending/claimed(expired)/failed.
   if (run.stage === 'published' && !run.postEffectsCompletedAt) {
     if (!story) {
       throw new Error(`Story '${run.storyId}' not found in repository.`);
     }
-    const completedRun = await dispatchPostEffectsIdempotently(
+    const completedRun = await dispatchDurableOutboxEffects(
       run,
       story,
       principal!,
@@ -952,9 +1321,10 @@ export async function approveAndPublishAutopilotRun(
     };
   }
 
-  // Crash-recovery (Window B): canonical story already saved with status='published'
-  // before run transitioned to 'published'. Reconcile without re-saving story.
+  // Crash-recovery (Boundary E): canonical story already saved with status='published'
+  // before run transitioned to 'published' & outbox inserted. Reconcile + insert outbox atomically.
   if (story && story.status === 'published') {
+    const outboxEffects = buildPublicationOutboxEffects(run.id, story, principal!, undefined);
     const reconciled = await store.transitionRun(
       run.id,
       run.version,
@@ -980,8 +1350,9 @@ export async function approveAndPublishAutopilotRun(
         },
         createdAt: nowIso,
       },
+      outboxEffects,
     );
-    const completedRun = await dispatchPostEffectsIdempotently(
+    const completedRun = await dispatchDurableOutboxEffects(
       reconciled,
       story,
       principal!,
@@ -1099,7 +1470,13 @@ export async function approveAndPublishAutopilotRun(
     throw new AutopilotPersistenceError(`Publication save failed: ${reason}`);
   }
 
-  // Step 3: Transition run to 'published' ONLY AFTER saveStory() succeeds
+  // Step 3: Atomically transition run to 'published' AND insert durable outbox entries
+  const outboxEffects = buildPublicationOutboxEffects(
+    claimedRun.id,
+    decision.updatedStory,
+    principal!,
+    decision.gateResult,
+  );
   const publishedRun = await store.transitionRun(
     claimedRun.id,
     claimedRun.version,
@@ -1121,10 +1498,11 @@ export async function approveAndPublishAutopilotRun(
       },
       createdAt: new Date().toISOString(),
     },
+    outboxEffects,
   );
 
-  // Step 4: Execute post-publication effects and durably record completion
-  const completedRun = await dispatchPostEffectsIdempotently(
+  // Step 4: Dispatch durable outbox effects (at-least-once with lease recovery)
+  const completedRun = await dispatchDurableOutboxEffects(
     publishedRun,
     decision.updatedStory,
     principal!,

@@ -198,7 +198,45 @@ BEGIN
 END;
 $$;
 
--- Atomic RPC: OCC-guarded run transition + audit event insert in one transaction
+-- Durable Publication Outbox: service_role-only at-least-once effect delivery
+CREATE TABLE IF NOT EXISTS newsroom.story_production_outbox (
+  id uuid PRIMARY KEY DEFAULT gen_random_uuid(),
+  run_id uuid NOT NULL REFERENCES newsroom.story_production_runs(id) ON DELETE CASCADE,
+  story_id text NOT NULL,
+  effect_type text NOT NULL CHECK (
+    effect_type IN ('event_bus_story_published', 'isr_revalidate_paths')
+  ),
+  effect_key text NOT NULL UNIQUE,
+  payload jsonb NOT NULL DEFAULT '{}'::jsonb,
+  status text NOT NULL DEFAULT 'pending' CHECK (
+    status IN ('pending', 'claimed', 'completed', 'failed')
+  ),
+  attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
+  max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
+  lease_expires_at timestamptz,
+  last_error text,
+  completed_at timestamptz,
+  created_at timestamptz NOT NULL DEFAULT now(),
+  updated_at timestamptz NOT NULL DEFAULT now(),
+  UNIQUE (run_id, effect_type)
+);
+
+CREATE INDEX IF NOT EXISTS idx_story_production_outbox_run_status
+  ON newsroom.story_production_outbox (run_id, status, lease_expires_at);
+
+ALTER TABLE newsroom.story_production_outbox ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON newsroom.story_production_outbox FROM PUBLIC, anon, authenticated;
+GRANT ALL ON newsroom.story_production_outbox TO service_role;
+
+DROP POLICY IF EXISTS service_role_all_outbox ON newsroom.story_production_outbox;
+CREATE POLICY service_role_all_outbox
+  ON newsroom.story_production_outbox
+  FOR ALL TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+-- Atomic RPC: OCC-guarded run transition + audit event + optional outbox insertion in one transaction
 CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_transition_run(
   p_run_id uuid,
   p_expected_version integer,
@@ -208,7 +246,8 @@ CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_transition_run(
   p_from_stage text,
   p_to_stage text,
   p_payload jsonb DEFAULT '{}'::jsonb,
-  p_created_at timestamptz DEFAULT now()
+  p_created_at timestamptz DEFAULT now(),
+  p_outbox_effects jsonb DEFAULT NULL
 )
 RETURNS jsonb
 LANGUAGE plpgsql
@@ -217,6 +256,7 @@ SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
 AS $$
 DECLARE
   v_run newsroom.story_production_runs%ROWTYPE;
+  v_eff jsonb;
 BEGIN
   UPDATE newsroom.story_production_runs
   SET
@@ -253,12 +293,152 @@ BEGIN
     v_run.id, p_event_type, p_actor_id, p_from_stage, p_to_stage, v_run.version, COALESCE(p_payload, '{}'::jsonb), p_created_at
   );
 
+  IF p_outbox_effects IS NOT NULL AND jsonb_typeof(p_outbox_effects) = 'array' THEN
+    FOR v_eff IN SELECT * FROM jsonb_array_elements(p_outbox_effects) LOOP
+      INSERT INTO newsroom.story_production_outbox (
+        run_id, story_id, effect_type, effect_key, payload, status, created_at, updated_at
+      ) VALUES (
+        v_run.id,
+        COALESCE(v_eff->>'story_id', v_run.story_id),
+        v_eff->>'effect_type',
+        v_eff->>'effect_key',
+        COALESCE(v_eff->'payload', '{}'::jsonb),
+        'pending',
+        p_created_at,
+        p_created_at
+      )
+      ON CONFLICT (run_id, effect_type) DO NOTHING;
+    END LOOP;
+  END IF;
+
   RETURN to_jsonb(v_run);
+END;
+$$;
+
+-- Durable Outbox RPC: Claim pending, retryable-failed, or lease-expired outbox effects
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_claim_outbox_effects(
+  p_run_id uuid,
+  p_lease_seconds integer DEFAULT 60,
+  p_now timestamptz DEFAULT now()
+)
+RETURNS SETOF newsroom.story_production_outbox
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+BEGIN
+  RETURN QUERY
+  WITH claimable AS (
+    SELECT id
+    FROM newsroom.story_production_outbox
+    WHERE run_id = p_run_id
+      AND attempts < max_attempts
+      AND (
+        status IN ('pending', 'failed')
+        OR (status = 'claimed' AND (lease_expires_at IS NULL OR lease_expires_at <= p_now))
+      )
+    ORDER BY created_at ASC, effect_type ASC, id ASC
+    FOR UPDATE SKIP LOCKED
+  )
+  UPDATE newsroom.story_production_outbox o
+  SET
+    status = 'claimed',
+    attempts = o.attempts + 1,
+    lease_expires_at = p_now + (p_lease_seconds || ' seconds')::interval,
+    updated_at = p_now
+  FROM claimable c
+  WHERE o.id = c.id
+  RETURNING o.*;
+END;
+$$;
+
+-- Durable Outbox RPC: Mark outbox effect completed and stamp run.post_effects_completed_at if all effects completed
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_complete_outbox_effect(
+  p_effect_id uuid,
+  p_completed_at timestamptz DEFAULT now()
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_effect newsroom.story_production_outbox%ROWTYPE;
+  v_remaining integer;
+BEGIN
+  UPDATE newsroom.story_production_outbox
+  SET
+    status = 'completed',
+    completed_at = p_completed_at,
+    lease_expires_at = NULL,
+    last_error = NULL,
+    updated_at = p_completed_at
+  WHERE id = p_effect_id
+  RETURNING * INTO v_effect;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT COUNT(*)::integer INTO v_remaining
+  FROM newsroom.story_production_outbox
+  WHERE run_id = v_effect.run_id
+    AND status <> 'completed';
+
+  IF v_remaining = 0 THEN
+    UPDATE newsroom.story_production_runs
+    SET
+      post_effects_completed_at = COALESCE(post_effects_completed_at, p_completed_at),
+      updated_at = p_completed_at
+    WHERE id = v_effect.run_id;
+  END IF;
+
+  RETURN to_jsonb(v_effect);
+END;
+$$;
+
+-- Durable Outbox RPC: Mark outbox effect failed (remains retryable until attempts >= max_attempts)
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_fail_outbox_effect(
+  p_effect_id uuid,
+  p_error text,
+  p_now timestamptz DEFAULT now()
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_effect newsroom.story_production_outbox%ROWTYPE;
+BEGIN
+  UPDATE newsroom.story_production_outbox
+  SET
+    status = 'failed',
+    last_error = p_error,
+    lease_expires_at = NULL,
+    updated_at = p_now
+  WHERE id = p_effect_id
+  RETURNING * INTO v_effect;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  RETURN to_jsonb(v_effect);
 END;
 $$;
 
 REVOKE ALL ON FUNCTION newsroom.fn_autopilot_claim_or_create_run(uuid, text, text, text, text, text, text, integer, integer, integer, integer, timestamptz, timestamptz, text, text, jsonb) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_claim_or_create_run(uuid, text, text, text, text, text, text, integer, integer, integer, integer, timestamptz, timestamptz, text, text, jsonb) TO service_role;
 
-REVOKE ALL ON FUNCTION newsroom.fn_autopilot_transition_run(uuid, integer, jsonb, text, text, text, text, jsonb, timestamptz) FROM PUBLIC, anon, authenticated;
-GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_transition_run(uuid, integer, jsonb, text, text, text, text, jsonb, timestamptz) TO service_role;
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_transition_run(uuid, integer, jsonb, text, text, text, text, jsonb, timestamptz, jsonb) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_transition_run(uuid, integer, jsonb, text, text, text, text, jsonb, timestamptz, jsonb) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_claim_outbox_effects(uuid, integer, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_claim_outbox_effects(uuid, integer, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_complete_outbox_effect(uuid, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_complete_outbox_effect(uuid, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_fail_outbox_effect(uuid, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_fail_outbox_effect(uuid, text, timestamptz) TO service_role;

@@ -726,7 +726,7 @@ async function runDirectDatabaseTests() {
             }
             if (fnName === 'fn_autopilot_transition_run') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_transition_run($1::uuid,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,$9::timestamptz) AS res`,
+                `SELECT ${schemaName}.fn_autopilot_transition_run($1::uuid,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,$9::timestamptz,$10::jsonb) AS res`,
                 [
                   params.p_run_id,
                   params.p_expected_version,
@@ -737,7 +737,29 @@ async function runDirectDatabaseTests() {
                   params.p_to_stage,
                   JSON.stringify(params.p_payload ?? {}),
                   params.p_created_at,
+                  params.p_outbox_effects ? JSON.stringify(params.p_outbox_effects) : null,
                 ],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_claim_outbox_effects') {
+              const res = await client.query(
+                `SELECT * FROM ${schemaName}.fn_autopilot_claim_outbox_effects($1::uuid,$2::integer,$3::timestamptz)`,
+                [params.p_run_id, params.p_lease_seconds ?? 60, params.p_now],
+              );
+              return { data: res.rows, error: null };
+            }
+            if (fnName === 'fn_autopilot_complete_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
+                [params.p_effect_id, params.p_completed_at],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_fail_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
+                [params.p_effect_id, params.p_error, params.p_now],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
@@ -849,6 +871,446 @@ async function runDirectDatabaseTests() {
         pgFetched?.stage === 'published' &&
         pgEvents.length === 4,
       'Issue #156 PG Store: publishing -> published -> postEffectsCompletedAt persisted atomically with 4 audit events',
+    );
+
+    // Outbox security: service_role-only table + 3 outbox RPCs SECURITY DEFINER & pinned search_path
+    const outboxRpcMeta = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN (
+          'fn_autopilot_claim_outbox_effects',
+          'fn_autopilot_complete_outbox_effect',
+          'fn_autopilot_fail_outbox_effect'
+        )
+      ORDER BY p.proname
+    `);
+    assert(outboxRpcMeta.rows.length === 3, 'Issue #156 Outbox: all 3 outbox RPCs exist in newsroom schema');
+    for (const row of outboxRpcMeta.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(row.prosecdef === true, `Issue #156 Outbox: ${row.proname} is SECURITY DEFINER`);
+      assert(
+        sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156 Outbox: ${row.proname} pins search_path with pg_catalog first and pg_temp last (${sp})`,
+      );
+    }
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authOutboxDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.story_production_outbox`);
+    } catch {
+      authOutboxDenied = true;
+    }
+    assert(authOutboxDenied, 'Issue #156 Outbox: authenticated caller denied SELECT on story_production_outbox');
+
+    let authClaimOutboxDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.fn_autopilot_claim_outbox_effects('${pgRunId}'::uuid, 60, now())`);
+    } catch {
+      authClaimOutboxDenied = true;
+    }
+    assert(authClaimOutboxDenied, 'Issue #156 Outbox: authenticated caller denied EXECUTE on fn_autopilot_claim_outbox_effects');
+    await client.query('ROLLBACK');
+
+    // PostgreSQL Outbox Crash-Recovery Boundaries A, B, C, D, E
+    const {
+      approveAndPublishAutopilotRun,
+      buildPublicationOutboxEffects,
+      dispatchDurableOutboxEffects,
+    } = await import('../../services/editorial/topic-autopilot');
+    const { MemoryStoryService } = await import('../../services/repositories/memory/story');
+    const { createValidGoldStandardAudit } = await import('../../lib/editorial/gold-standard-review');
+    const { evaluatePublicationContractAsync } = await import('../../lib/editorial/canonical-publication');
+    const { eventBus } = await import('../../lib/events/event-bus');
+    const editorPrincipal = {
+      userId: writerA,
+      email: 'editor@thebreakdown.in',
+      name: 'PG Editor',
+      role: 'editor' as const,
+      isSuperAdmin: false,
+      status: 'active' as const,
+      organizationId: null,
+    };
+
+    // Boundary A & C & D: Outbox entries created atomically with 'published'; partial completion & retryable failure
+    const pgOutboxRunId = 'ffff1111-1111-4111-8111-111111111111';
+    const storyRepoPg = new MemoryStoryService();
+    const pgStoryId = `story-${pgOutboxRunId}`;
+    const pgBaseStory = {
+      id: pgStoryId,
+      title: 'PG Outbox Recovery Story',
+      slug: 'pg-outbox-recovery-story',
+      headline: 'PG Outbox Recovery Story',
+      summary: 'Comprehensive editorial summary for PG outbox crash-recovery testing.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers.',
+      author: writerA,
+      category: 'economy',
+      status: 'review' as const,
+      publicationStatus: 'draft' as const,
+      storyType: 'standard' as const,
+      evidenceScore: 85,
+      readingTime: 2,
+      publishedAt: '',
+      createdAt: pgNow,
+      updatedAt: pgNow,
+      tags: ['economy'],
+      blocks: [{ id: 'b1', type: 'paragraph' as const, data: { text: 'Body' } }],
+      sources: [
+        {
+          id: 'src-pg-1',
+          title: 'Ministry Release',
+          url: 'https://commerce.gov.in/pg-outbox',
+          accessedAt: pgNow,
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-pg-1',
+          claim: 'Verified claim.',
+          data: 'Verified data.',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/pg-outbox',
+          archiveId: 'arch-pg-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-pg-1',
+        },
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    const pgAudit = createValidGoldStandardAudit(pgBaseStory);
+    const pgReadyStory = { ...pgBaseStory, goldStandardAudit: pgAudit, contentFingerprint: pgAudit.contentFingerprint };
+    await storyRepoPg.saveStory(pgReadyStory);
+    const pgDec = await evaluatePublicationContractAsync(
+      pgReadyStory,
+      { ...pgReadyStory, status: 'published', publishedAt: pgNow },
+      editorPrincipal,
+      {
+        now: new Date(pgNow),
+        vault: {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 2048,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never,
+      },
+    );
+    assert(pgDec.allowed === true && Boolean(pgDec.updatedStory), `Issue #156 Outbox: pgDec allowed (${pgDec.error ?? 'ok'})`);
+    await storyRepoPg.saveStory(pgDec.updatedStory!, { publicationToken: pgDec.publicationToken! });
+    const pgStory = (await storyRepoPg.getStory(pgStoryId))!;
+
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgOutboxRunId,
+        idempotencyKey: 'pg-outbox-idem-1',
+        topic: 'PG Outbox Recovery Story',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        storyId: pgStoryId,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgOutboxRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+
+    // Boundary A: Transition to 'published' with atomic outbox insertion (both pending, none dispatched yet)
+    const outboxInputs = buildPublicationOutboxEffects(pgOutboxRunId, pgStory, editorPrincipal);
+    const pgOutboxPublished = await pgAutopilotStore.transitionRun(
+      pgOutboxRunId,
+      1,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgOutboxRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      outboxInputs,
+    );
+    const initialOutbox = await pgAutopilotStore.getOutboxEffects(pgOutboxRunId);
+    assert(
+      initialOutbox.length === 2 && initialOutbox.every((e) => e.status === 'pending'),
+      'Issue #156 Outbox Boundary A: 2 pending outbox entries created atomically with published transition',
+    );
+
+    // Boundary C & D: Restarted dispatcher completes 1st effect, fails on 2nd effect, then retries ONLY 2nd effect
+    const restartedPgStore1 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const dispatchedPgEffects: string[] = [];
+    let failedOnce = false;
+    let threwOnSecond = false;
+    try {
+      await dispatchDurableOutboxEffects(pgOutboxPublished, pgStory, editorPrincipal, restartedPgStore1, undefined, {
+        dispatchEffect: (eff) => {
+          if (eff.effectType === 'isr_revalidate_paths' && !failedOnce) {
+            failedOnce = true;
+            throw new Error('TRANSIENT_ISR_FAILURE');
+          }
+          dispatchedPgEffects.push(eff.effectType);
+        },
+      });
+    } catch {
+      threwOnSecond = true;
+    }
+    const midOutboxPg = await restartedPgStore1.getOutboxEffects(pgOutboxRunId);
+    assert(
+      threwOnSecond &&
+        midOutboxPg.find((e) => e.effectType === 'event_bus_story_published')?.status === 'completed' &&
+        midOutboxPg.find((e) => e.effectType === 'isr_revalidate_paths')?.status === 'failed',
+      'Issue #156 Outbox Boundary C/D: partial completion preserved and failed effect remains retryable',
+    );
+
+    // Restarted dispatcher retries ONLY the failed effect and stamps run.postEffectsCompletedAt
+    const restartedPgStore2 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const recoveredOutboxRun = await dispatchDurableOutboxEffects(
+      pgOutboxPublished,
+      pgStory,
+      editorPrincipal,
+      restartedPgStore2,
+      undefined,
+      {
+        dispatchEffect: (eff) => {
+          dispatchedPgEffects.push(eff.effectType);
+        },
+      },
+    );
+    assert(
+      dispatchedPgEffects.join(',') === 'event_bus_story_published,isr_revalidate_paths' &&
+        recoveredOutboxRun.postEffectsCompletedAt !== undefined,
+      'Issue #156 Outbox Boundary C/D: retry completes remaining effect without duplicating completed effect',
+    );
+
+    // Boundary B: Lease expiry recovery when effect was claimed/dispatched before completion recorded + EventBus dedup
+    const pgLeaseRunId = 'ffff2222-2222-4222-8222-222222222222';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgLeaseRunId,
+        idempotencyKey: 'pg-outbox-lease-1',
+        topic: 'PG Lease Recovery',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        storyId: pgStoryId,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgLeaseRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      pgLeaseRunId,
+      1,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgLeaseRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      buildPublicationOutboxEffects(pgLeaseRunId, pgStory, editorPrincipal),
+    );
+    // Claim with 0-second lease (immediately expired) & simulate crash after eventBus.publish before completeOutboxEffect
+    const expiredClaim = await pgAutopilotStore.claimOutboxEffects(pgLeaseRunId, {
+      leaseSeconds: 0,
+      now: new Date(Date.now() - 5000),
+    });
+    assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
+    eventBus.clear();
+    let busDeliveries = 0;
+    const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
+    eventBus.publish({
+      type: 'story:published',
+      idempotencyKey: expiredClaim.find((e) => e.effectType === 'event_bus_story_published')!.effectKey,
+      payload: { storyId: pgStory.id },
+    });
+    // Restarted dispatcher re-claims expired lease & EventBus deduplicates same idempotencyKey
+    const leaseRunObj = (await restartedPgStore2.getById(pgLeaseRunId))!;
+    const leaseRecovered = await dispatchDurableOutboxEffects(leaseRunObj, pgStory, editorPrincipal, restartedPgStore2, undefined);
+    unsubBus();
+    assert(
+      busDeliveries === 1 && leaseRecovered.postEffectsCompletedAt !== undefined,
+      'Issue #156 Outbox Boundary B: expired lease recovered and EventBus deduplicated by effect_key',
+    );
+
+    // Boundary E: Canonical story already saved ('published') via evaluatePublicationContractAsync, run still 'publishing' with 0 outbox rows
+    const pgReconRunId = 'ffff3333-3333-4333-8333-333333333333';
+    const pgReconStoryId = `story-${pgReconRunId}`;
+    const baseReconStory = {
+      id: pgReconStoryId,
+      title: 'PG Boundary E Recovery',
+      slug: 'pg-boundary-e-recovery',
+      headline: 'PG Boundary E Recovery',
+      summary: 'Comprehensive editorial summary for Boundary E PostgreSQL recovery.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers.',
+      author: writerA,
+      category: 'economy',
+      status: 'review' as const,
+      publicationStatus: 'draft' as const,
+      storyType: 'standard' as const,
+      evidenceScore: 85,
+      readingTime: 2,
+      publishedAt: '',
+      createdAt: pgNow,
+      updatedAt: pgNow,
+      tags: ['economy'],
+      blocks: [{ id: 'b-e', type: 'paragraph' as const, data: { text: 'Body' } }],
+      sources: [
+        {
+          id: 'src-e-1',
+          title: 'Ministry Release',
+          url: 'https://commerce.gov.in/e-recovery',
+          accessedAt: pgNow,
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-e-1',
+          claim: 'Verified claim.',
+          data: 'Verified data.',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/e-recovery',
+          archiveId: 'arch-e-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-e-1',
+        },
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    const auditE = createValidGoldStandardAudit(baseReconStory);
+    const readyE = { ...baseReconStory, goldStandardAudit: auditE, contentFingerprint: auditE.contentFingerprint };
+    await storyRepoPg.saveStory(readyE);
+    const decE = await evaluatePublicationContractAsync(
+      readyE,
+      { ...readyE, status: 'published', publishedAt: pgNow },
+      editorPrincipal,
+      {
+        now: new Date(pgNow),
+        vault: {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 2048,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never,
+      },
+    );
+    await storyRepoPg.saveStory(decE.updatedStory!, { publicationToken: decE.publicationToken! });
+
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgReconRunId,
+        idempotencyKey: 'pg-outbox-recon-e',
+        topic: 'PG Boundary E Recovery',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'intake',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgReconRunId,
+        eventType: 'autopilot.intake',
+        actorId: writerA,
+        fromStage: null,
+        toStage: 'intake',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      pgReconRunId,
+      1,
+      { stage: 'publishing', storyId: pgReconStoryId },
+      {
+        runId: pgReconRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    let reconSaveCalls = 0;
+    const spiedReconRepo = {
+      ...storyRepoPg,
+      getStory: storyRepoPg.getStory.bind(storyRepoPg),
+      saveStory: async () => { reconSaveCalls++; },
+    } as unknown as InstanceType<typeof MemoryStoryService>;
+    const reconRes = await approveAndPublishAutopilotRun(pgReconRunId, editorPrincipal, spiedReconRepo, restartedPgStore2);
+    const reconOutbox = await restartedPgStore2.getOutboxEffects(pgReconRunId);
+    assert(
+      reconSaveCalls === 0 &&
+        reconRes.run.stage === 'published' &&
+        reconRes.run.postEffectsCompletedAt !== undefined &&
+        reconOutbox.length === 2 &&
+        reconOutbox.every((e) => e.status === 'completed'),
+      'Issue #156 Outbox Boundary E: reconciled published run and reconstructed + completed 2 outbox entries without republishing story',
     );
 
     // ─────────────────────────────────────────────────────────────────
