@@ -504,17 +504,84 @@ async function runDirectDatabaseTests() {
     `);
 
     const runIdA = 'aaaa1111-1111-4111-8111-111111111111';
+    await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${runIdA}'::uuid, 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}',
+        'awaiting_human_approval', 1, 1, 1, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+      )
+    `);
+
+    // F-03: authenticated users (even run owner or editor) CANNOT directly INSERT/UPDATE/DELETE runs or audit events
+    for (const actorSub of [writerA, writerB, editorU]) {
+      await client.query('BEGIN');
+      await actAs(client, 'authenticated', { sub: actorSub });
+      let directInsertRunDenied = false;
+      try {
+        await client.query(`
+          INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
+          VALUES (gen_random_uuid(), 'direct-insert-${actorSub}', 'Bypass Topic', 'analysis', 'economy', '${actorSub}', 'published')
+        `);
+      } catch {
+        directInsertRunDenied = true;
+      }
+      assert(directInsertRunDenied, `F-03: authenticated (${actorSub}) denied direct INSERT on story_production_runs`);
+      await client.query('ROLLBACK');
+
+      await client.query('BEGIN');
+      await actAs(client, 'authenticated', { sub: actorSub });
+      let directUpdateRunDenied = false;
+      try {
+        await client.query(`
+          UPDATE newsroom.story_production_runs
+          SET stage = 'published', approved_by = '${actorSub}', approved_decision = 'approved'
+          WHERE id = '${runIdA}'
+        `);
+      } catch {
+        directUpdateRunDenied = true;
+      }
+      assert(directUpdateRunDenied, `F-03: authenticated (${actorSub}) denied direct UPDATE on story_production_runs`);
+      await client.query('ROLLBACK');
+
+      await client.query('BEGIN');
+      await actAs(client, 'authenticated', { sub: actorSub });
+      let directInsertAuditDenied = false;
+      try {
+        await client.query(`
+          INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
+          VALUES ('${runIdA}', 'autopilot.published', '${actorSub}', 'awaiting_human_approval', 'published', 99)
+        `);
+      } catch {
+        directInsertAuditDenied = true;
+      }
+      assert(directInsertAuditDenied, `F-03: authenticated (${actorSub}) denied direct INSERT on story_production_audit_events`);
+      await client.query('ROLLBACK');
+    }
+
+    // F-03: authenticated cannot execute autopilot RPCs directly
     await client.query('BEGIN');
     await actAs(client, 'authenticated', { sub: writerA });
-    await client.query(`
-      INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
-      VALUES ('${runIdA}', 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}', 'awaiting_human_approval')
-    `);
-    await client.query(`
-      INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
-      VALUES ('${runIdA}', 'autopilot.intake', '${writerA}', NULL, 'intake', 1)
-    `);
-    await client.query('COMMIT');
+    let authRpcDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_transition_run(
+          '${runIdA}'::uuid, 1, '{"stage":"published"}'::jsonb, 'autopilot.published', '${writerA}',
+          'awaiting_human_approval', 'published', '{}'::jsonb, now(), NULL
+        )
+      `);
+    } catch {
+      authRpcDenied = true;
+    }
+    assert(authRpcDenied, 'F-03: authenticated denied EXECUTE on fn_autopilot_transition_run');
+    await client.query('ROLLBACK');
+
+    // Writer A CAN read their own run and audit events
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    const aRuns = await client.query(`SELECT id FROM newsroom.story_production_runs WHERE id = '${runIdA}'`);
+    const aAudit = await client.query(`SELECT id FROM newsroom.story_production_audit_events WHERE run_id = '${runIdA}'`);
+    assert(aRuns.rowCount === 1, 'Issue #156: Writer A can read own story_production_runs');
+    assert(aAudit.rowCount === 1, 'Issue #156: Writer A can read own story_production_audit_events');
+    await client.query('ROLLBACK');
 
     // Writer B cannot read Writer A's run or audit events
     await client.query('BEGIN');

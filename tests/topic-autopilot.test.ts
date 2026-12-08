@@ -666,6 +666,7 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         } as never,
       },
     );
+    expect(preDecision.error).toBeUndefined();
     expect(preDecision.allowed).toBe(true);
     await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
 
@@ -777,7 +778,8 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
           } as never,
         },
       );
-      expect(preDecision.allowed).toBe(true);
+      expect(preDecision.error).toBeUndefined();
+    expect(preDecision.allowed).toBe(true);
       await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
 
       // Simulate process restart by constructing a fresh FileTopicAutopilotStore from disk
@@ -1978,5 +1980,216 @@ describe('Issue #156: Research restart hydration and resume idempotency', () => 
     } finally {
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
+  });
+});
+
+describe('Issue #156 (F-05): Publication & crash-recovery authorization hardening', () => {
+  const mockVaultPass = {
+    getArtifactMetadata: async (id: string) => ({
+      id,
+      byteLength: 2048,
+      preservationState: 'preserved' as const,
+      retentionState: 'verified' as const,
+    }),
+    verifyCryptographicIntegrity: async () => true,
+  };
+
+  async function seedReadyRun(store: InMemoryTopicAutopilotStore, storyRepo: MemoryStoryService, suffix: string) {
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+    const run = await runTopicAutopilot({
+      topic: 'India US Steel Tariff Negotiations',
+      storyType: 'standard',
+      category: 'economy',
+      requestedBy: `reporter-${suffix}`,
+      adapters: [new FixtureAdapter()],
+      researchCore: core,
+      storyRepo,
+      store,
+    });
+    expect(run.stage).toBe('awaiting_human_approval');
+    const draft = (await storyRepo.getStory(run.storyId!))!;
+    const enriched = {
+      ...draft,
+      status: 'review' as const,
+      summary: 'Comprehensive editorial summary covering India-US steel tariff negotiations and verified trade impacts.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Cargo containers at port.',
+      readingTime: 2,
+      sources: [
+        {
+          id: `src-f05-${suffix}`,
+          title: 'Ministry of Commerce Official Release',
+          url: 'https://commerce.gov.in/steel-tariff-2026',
+          accessedAt: new Date().toISOString(),
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: `clm-f05-${suffix}`,
+          claim: 'India and US negotiated quota exemptions on specialty steel.',
+          data: '25% tariff quota exemption',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+          archiveId: 'arch-commerce-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: `src-f05-${suffix}`,
+        },
+      ],
+    };
+    const audit = createValidGoldStandardAudit(enriched);
+    await storyRepo.saveStory({
+      ...enriched,
+      goldStandardAudit: audit,
+      contentFingerprint: audit.contentFingerprint,
+    });
+    return run;
+  }
+
+  it('rejects null, unauthorized writer, and suspended editor on normal approval without mutating run or story', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const run = await seedReadyRun(store, storyRepo, 'normal');
+    const initialVersion = (await store.getById(run.id))!.version;
+
+    for (const actor of [null, REPORTER_PRINCIPAL, SUSPENDED_EDITOR] as const) {
+      const res = await approveAndPublishAutopilotRun(run.id, actor, storyRepo, store, {
+        vault: mockVaultPass as never,
+      });
+      expect(res.decision.allowed).toBe(false);
+      expect(res.decision.httpStatus).toBe(actor === null ? 401 : 403);
+      const current = await store.getById(run.id);
+      expect(current?.stage).toBe('awaiting_human_approval');
+      expect(current?.version).toBe(initialVersion);
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
+    }
+
+    const approved = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+      vault: mockVaultPass as never,
+    });
+    expect(approved.decision.allowed).toBe(true);
+    expect(approved.decision.httpStatus).toBe(200);
+    expect(approved.run.stage).toBe('published');
+    expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
+  });
+
+  it('enforces RBAC & suspension checks on Outbox crash-recovery branch without mutating state', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const run = await seedReadyRun(store, storyRepo, 'outbox-auth');
+
+    // Simulate crash after story saved & run transitioned to 'published' with pending outbox, before dispatch
+    const story = (await storyRepo.getStory(run.storyId!))!;
+    const preDecision = await evaluatePublicationContractAsync(
+      story,
+      { ...story, status: 'published', publishedAt: new Date().toISOString() },
+      EDITOR_PRINCIPAL,
+      { vault: mockVaultPass as never },
+    );
+    expect(preDecision.error).toBeUndefined();
+    expect(preDecision.allowed).toBe(true);
+    await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
+    const crashedRun = await store.transitionRun(
+      run.id,
+      run.version,
+      {
+        stage: 'published',
+        approvedBy: EDITOR_PRINCIPAL.userId,
+        approvedDecision: 'approved',
+        approvedAt: new Date().toISOString(),
+        publishedAt: preDecision.updatedStory!.publishedAt,
+      },
+      {
+        runId: run.id,
+        eventType: 'autopilot.published',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'published',
+        createdAt: new Date().toISOString(),
+      },
+      [
+        {
+          storyId: story.id,
+          effectType: 'isr_revalidate_paths',
+          effectKey: `isr:${story.id}`,
+          payload: { paths: [`/story/${story.slug}`] },
+        },
+      ],
+    );
+
+    let dispatchCalls = 0;
+    for (const actor of [null, REPORTER_PRINCIPAL, SUSPENDED_EDITOR] as const) {
+      const res = await approveAndPublishAutopilotRun(crashedRun.id, actor, storyRepo, store, {
+        dispatchEffect: async () => { dispatchCalls++; },
+      });
+      expect(res.decision.allowed).toBe(false);
+      expect(res.decision.httpStatus).toBe(actor === null ? 401 : 403);
+      expect(dispatchCalls).toBe(0);
+      const current = await store.getById(crashedRun.id);
+      expect(current?.postEffectsCompletedAt).toBeUndefined();
+    }
+
+    // Valid authorized active editor completes recovery, and repeated approval returns 409
+    const recovered = await approveAndPublishAutopilotRun(crashedRun.id, EDITOR_PRINCIPAL, storyRepo, store, {
+      dispatchEffect: async () => { dispatchCalls++; },
+    });
+    expect(recovered.decision.allowed).toBe(true);
+    expect(recovered.run.postEffectsCompletedAt).toBeDefined();
+    expect(dispatchCalls).toBe(1);
+
+    const replay = await approveAndPublishAutopilotRun(crashedRun.id, EDITOR_PRINCIPAL, storyRepo, store);
+    expect(replay.decision.allowed).toBe(false);
+    expect(replay.decision.httpStatus).toBe(409);
+  });
+
+  it('enforces RBAC & suspension checks on Boundary E crash-recovery branch without mutating state', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const run = await seedReadyRun(store, storyRepo, 'boundary-e-auth');
+
+    const story = (await storyRepo.getStory(run.storyId!))!;
+    const preDecision = await evaluatePublicationContractAsync(
+      story,
+      { ...story, status: 'published', publishedAt: new Date().toISOString() },
+      EDITOR_PRINCIPAL,
+      { vault: mockVaultPass as never },
+    );
+    expect(preDecision.error).toBeUndefined();
+    expect(preDecision.allowed).toBe(true);
+    await storyRepo.saveStory(preDecision.updatedStory!, { publicationToken: preDecision.publicationToken! });
+    const publishingRun = await store.transitionRun(
+      run.id,
+      run.version,
+      { stage: 'publishing' },
+      {
+        runId: run.id,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: new Date().toISOString(),
+      },
+    );
+
+    for (const actor of [null, REPORTER_PRINCIPAL, SUSPENDED_EDITOR] as const) {
+      const res = await approveAndPublishAutopilotRun(publishingRun.id, actor, storyRepo, store);
+      expect(res.decision.allowed).toBe(false);
+      expect(res.decision.httpStatus).toBe(actor === null ? 401 : 403);
+      const current = await store.getById(publishingRun.id);
+      expect(current?.stage).toBe('publishing');
+      expect(current?.approvedBy).toBeUndefined();
+      expect(current?.version).toBe(publishingRun.version);
+    }
+
+    const reconciled = await approveAndPublishAutopilotRun(publishingRun.id, EDITOR_PRINCIPAL, storyRepo, store);
+    expect(reconciled.decision.allowed).toBe(true);
+    expect(reconciled.run.stage).toBe('published');
+    expect(reconciled.run.approvedBy).toBe(EDITOR_PRINCIPAL.userId);
   });
 });

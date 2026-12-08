@@ -20,6 +20,7 @@ import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import type { Claim, Source, Story, StoryBlock, StoryType } from '@/types/canonical';
 import type { PublicationGateResult } from '@/types/editorial-calendar';
 import type { Principal } from '@/features/auth/principal';
+import { can } from '@/features/auth/policy';
 import type { StoryService } from '@/services/interfaces/story';
 import type { ResearchSourceAdapter } from '@/services/intelligence/research/adapters/interface';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
@@ -1700,6 +1701,32 @@ export async function approveAndPublishAutopilotRun(
     throw new Error(`Autopilot run '${runId}' not found.`);
   }
 
+  // F-05: Enforce authentication, suspension check, and 'story.publish' RBAC
+  // BEFORE any replay check, crash-recovery branch, or store mutation.
+  if (!principal) {
+    return {
+      run,
+      decision: {
+        allowed: false,
+        httpStatus: 401,
+        error: 'Authentication required to publish stories.',
+      },
+    };
+  }
+  if (principal.status === 'suspended' || !can(principal, 'story.publish')) {
+    return {
+      run,
+      decision: {
+        allowed: false,
+        httpStatus: 403,
+        error:
+          principal.status === 'suspended'
+            ? 'Forbidden: Suspended principals cannot approve or publish stories.'
+            : `Forbidden: Principal with role '${principal.role}' cannot publish stories. Editor role or higher required.`,
+      },
+    };
+  }
+
   if (run.stage === 'published' && run.postEffectsCompletedAt) {
     return {
       run,
@@ -1741,7 +1768,7 @@ export async function approveAndPublishAutopilotRun(
 
   // Crash-recovery (Boundary E): canonical story already saved with status='published'
   // before run transitioned to 'published' & outbox inserted. Reconcile + insert outbox atomically.
-  if (story && story.status === 'published') {
+  if (story && story.status === 'published' && (run.stage === 'publishing' || run.stage === 'awaiting_human_approval')) {
     const outboxEffects = buildPublicationOutboxEffects(run.id, story, principal!, undefined);
     const reconciled = await store.transitionRun(
       run.id,
@@ -1815,6 +1842,9 @@ export async function approveAndPublishAutopilotRun(
 
   const decision = await evaluatePublicationContractAsync(story, targetStory, principal, options);
   if (!decision.allowed || !decision.updatedStory || !decision.publicationToken) {
+    if (decision.httpStatus === 401 || decision.httpStatus === 403 || decision.httpStatus === 409) {
+      return { run, decision };
+    }
     const blocked = await store.transitionRun(
       run.id,
       run.version,

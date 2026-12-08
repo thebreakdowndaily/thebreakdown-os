@@ -589,7 +589,7 @@ describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStor
     );
     expect(unauthorizedApproval.decision.allowed).toBe(false);
     expect(unauthorizedApproval.decision.httpStatus).toBe(403);
-    expect((await store2.getById(runId))?.stage).toBe('blocked');
+    expect((await store2.getById(runId))?.stage).toBe('awaiting_human_approval');
 
     const suspendedApproval = await approveAndPublishAutopilotRun(
       runId,
@@ -599,7 +599,7 @@ describe('Canonical Draft Recovery Integration (EmbeddedPostgres + CanonicalStor
     );
     expect(suspendedApproval.decision.allowed).toBe(false);
     expect(suspendedApproval.decision.httpStatus).toBe(403);
-    expect((await store2.getById(runId))?.stage).toBe('blocked');
+    expect((await store2.getById(runId))?.stage).toBe('awaiting_human_approval');
 
     await expect(
       origSave({ ...recoveredStory!, status: 'published', publicationStatus: 'published' }),
