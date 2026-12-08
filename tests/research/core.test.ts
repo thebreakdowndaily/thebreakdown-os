@@ -1207,3 +1207,265 @@ describe('Wave 3 (F-04): Warm-worker consistency, merge sync, and fail-closed pe
     }
   });
 });
+
+describe('Wave 5 (F-07): Empty/failed document validation, retry & content-hash deduplication', () => {
+  const validArticleText =
+    'India Semiconductor Mission approved Rs 76000 crore fiscal outlay for silicon fabrication units in December 2026.';
+
+  function makeStateFile(): string {
+    return path.join(os.tmpdir(), `tbos-wave5-f07-${Date.now()}-${Math.random().toString(16).slice(2)}.json`);
+  }
+
+  it('keeps empty, whitespace-only, and rejected/timed-out sources unverified with zero persisted documents, claims, or evidence', async () => {
+    const stateFile = makeStateFile();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(stateFile), []);
+    await core.ensureLoaded();
+    const project = core.createProject({
+      title: 'India Semiconductor Mission',
+      description: 'F-07 empty & error test',
+      createdBy: 'wave5-test',
+    });
+
+    const adapter = {
+      id: 'f07-adapter',
+      name: 'F-07 Test Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => ({
+        items: [
+          {
+            url: 'https://pib.gov.in/empty-doc',
+            title: 'India Semiconductor Mission Empty Doc',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission release.',
+            relevanceScore: 0.95,
+            adapter: 'f07-adapter',
+          },
+          {
+            url: 'https://pib.gov.in/whitespace-doc',
+            title: 'India Semiconductor Mission Whitespace Doc',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission whitespace.',
+            relevanceScore: 0.94,
+            adapter: 'f07-adapter',
+          },
+          {
+            url: 'https://pib.gov.in/timeout-doc',
+            title: 'India Semiconductor Mission Timeout Doc',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission timeout.',
+            relevanceScore: 0.93,
+            adapter: 'f07-adapter',
+          },
+        ],
+        errors: [],
+      }),
+      fetch: async (url: string) => {
+        if (url.endsWith('/empty-doc')) return { url, text: '', format: 'HTML' as const, title: 'Empty' };
+        if (url.endsWith('/whitespace-doc')) return { url, text: '   \n\t  \r\n ', format: 'HTML' as const, title: 'Whitespace' };
+        throw new Error('AbortError: fetch timed out');
+      },
+    };
+
+    // Run 1 & Run 2 (retry): two different sources returning empty/whitespace bodies must NEVER promote via sha256('')
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'wave5-test',
+      adapters: [adapter as never],
+      now: () => FIXED_NOW,
+    });
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'wave5-test',
+      adapters: [adapter as never],
+      now: () => new Date('2026-08-15T13:00:00.000Z'),
+    });
+
+    // Reload from disk via a fresh core instance to verify persisted state
+    ResearchIntelligenceCore.resetInstance();
+    const reloaded = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(stateFile), []);
+    await reloaded.ensureLoaded();
+
+    const sources = reloaded.getSources(project.id);
+    expect(sources).toHaveLength(3);
+    expect(sources.find((s) => s.url.endsWith('/empty-doc'))?.status).toBe('FAILED');
+    expect(sources.find((s) => s.url.endsWith('/whitespace-doc'))?.status).toBe('FAILED');
+    expect(sources.find((s) => s.url.endsWith('/timeout-doc'))?.status).toBe('ACCESS_UNAVAILABLE');
+    expect(sources.every((s) => s.contentHash === undefined)).toBe(true);
+    expect(reloaded.getDocuments(project.id)).toHaveLength(0);
+    expect(reloaded.getClaims(project.id)).toHaveLength(0);
+    expect(reloaded.snapshot().evidence.filter((e) => e.projectId === project.id)).toHaveLength(0);
+  });
+
+  it('recovers a failed empty source on retry while preserving source identity, and handles legitimate non-empty content-hash deduplication', async () => {
+    const stateFile = makeStateFile();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(stateFile), []);
+    await core.ensureLoaded();
+    const project = core.createProject({
+      title: 'India Semiconductor Mission',
+      description: 'F-07 retry & dedup test',
+      createdBy: 'wave5-test',
+    });
+
+    let emptyPhase = true;
+    const adapter = {
+      id: 'f07-retry-adapter',
+      name: 'F-07 Retry Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => ({
+        items: [
+          {
+            url: 'https://pib.gov.in/ism-release',
+            title: 'India Semiconductor Mission Cabinet Approval',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission outlay Rs 76000 crore.',
+            relevanceScore: 0.96,
+            adapter: 'f07-retry-adapter',
+          },
+          ...(emptyPhase
+            ? []
+            : [
+                {
+                  url: 'https://meity.gov.in/ism-mirror',
+                  title: 'India Semiconductor Mission Mirror',
+                  publisher: 'MeitY',
+                  sourceType: 'GOVERNMENT' as const,
+                  sourceClass: 'OFFICIAL' as const,
+                  snippet: 'India Semiconductor Mission mirror.',
+                  relevanceScore: 0.95,
+                  adapter: 'f07-retry-adapter',
+                },
+              ]),
+        ],
+        errors: [],
+      }),
+      fetch: async (url: string) => {
+        if (emptyPhase) return { url, text: '   ', format: 'HTML' as const, title: 'Empty' };
+        return { url, text: validArticleText, format: 'HTML' as const, title: 'ISM Release' };
+      },
+    };
+
+    // Run 1: empty fetch -> FAILED, 0 documents
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'wave5-test',
+      adapters: [adapter as never],
+      now: () => FIXED_NOW,
+    });
+    const firstSource = core.getSources(project.id)[0];
+    expect(firstSource.status).toBe('FAILED');
+    const originalSourceId = firstSource.id;
+
+    // Run 2: retry succeeds with valid non-empty content + second URL returns identical content (legitimate contentDup)
+    emptyPhase = false;
+    const run2 = await runResearchPipeline(core, project.id, {
+      triggeredBy: 'wave5-test',
+      adapters: [adapter as never],
+      now: () => new Date('2026-08-15T14:00:00.000Z'),
+    });
+    expect(run2.stages.find((s) => s.name === 'document-fetch')?.counts.contentDup).toBe(1);
+
+    // Verify persisted state in a fresh core instance
+    ResearchIntelligenceCore.resetInstance();
+    const reloaded = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(stateFile), []);
+    await reloaded.ensureLoaded();
+
+    const sources = reloaded.getSources(project.id);
+    expect(sources).toHaveLength(2);
+    const retried = sources.find((s) => s.url === 'https://pib.gov.in/ism-release')!;
+    const dupSource = sources.find((s) => s.url === 'https://meity.gov.in/ism-mirror')!;
+    expect(retried.id).toBe(originalSourceId); // Source identity preserved across retry
+    expect(retried.status).toBe('VERIFIED');
+    expect(retried.authorityScore).toBeGreaterThan(0);
+    expect(dupSource.status).toBe('VERIFIED');
+    expect(dupSource.authorityScore).toBeGreaterThan(0);
+    expect(dupSource.contentHash).toBe(retried.contentHash);
+
+    const docs = reloaded.getDocuments(project.id);
+    expect(docs).toHaveLength(1);
+    expect(docs[0].parseStatus).toBe('PARSED');
+    expect(reloaded.getClaims(project.id).length).toBeGreaterThan(0);
+  });
+
+  it('ignores pre-existing EMPTY documents during content-hash dedup and claim extraction', async () => {
+    const stateFile = makeStateFile();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(stateFile), []);
+    await core.ensureLoaded();
+    const project = core.createProject({
+      title: 'India Semiconductor Mission',
+      description: 'F-07 legacy EMPTY doc guard',
+      createdBy: 'wave5-test',
+    });
+
+    // Seed a legacy EMPTY document with sha256('')
+    const emptySha = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+    core.addDocument({
+      id: 'doc_legacy_empty',
+      projectId: project.id,
+      sourceId: 'src_legacy',
+      title: 'Legacy Empty',
+      url: 'https://pib.gov.in/legacy-empty',
+      canonicalUrl: 'https://pib.gov.in/legacy-empty',
+      format: 'HTML',
+      contentHash: emptySha,
+      rawText: '',
+      normalizedText: '',
+      language: 'en',
+      retrievedAt: FIXED_NOW.toISOString(),
+      wordCount: 0,
+      parseStatus: 'EMPTY',
+      metadata: {},
+      provenance: {
+        sourceUrl: 'https://pib.gov.in/legacy-empty',
+        canonicalUrl: 'https://pib.gov.in/legacy-empty',
+        retrievedAt: FIXED_NOW.toISOString(),
+        contentHash: emptySha,
+        method: 'FETCH',
+      },
+    });
+    core.getProject(project.id)!.documentIds.push('doc_legacy_empty');
+    await core.flush();
+
+    const adapter = {
+      id: 'f07-legacy-adapter',
+      name: 'F-07 Legacy Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => ({
+        items: [
+          {
+            url: 'https://pib.gov.in/new-empty',
+            title: 'India Semiconductor Mission New Empty',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission release.',
+            relevanceScore: 0.9,
+            adapter: 'f07-legacy-adapter',
+          },
+        ],
+        errors: [],
+      }),
+      fetch: async (url: string) => ({ url, text: '', format: 'HTML' as const, title: 'Empty' }),
+    };
+
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'wave5-test',
+      adapters: [adapter as never],
+      now: () => FIXED_NOW,
+    });
+
+    const newSrc = core.getSources(project.id).find((s) => s.url === 'https://pib.gov.in/new-empty')!;
+    expect(newSrc.status).toBe('FAILED');
+    expect(core.getClaims(project.id)).toHaveLength(0);
+  });
+});

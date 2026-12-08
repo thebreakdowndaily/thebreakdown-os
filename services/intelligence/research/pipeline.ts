@@ -439,19 +439,41 @@ export async function runResearchPipeline(
         stage('document-fetch').counts.fetched = (stage('document-fetch').counts.fetched ?? 0) + 1;
 
         const rawText = normalizeText(fetchResult.text);
+        if (rawText.trim().length === 0) {
+          source.status = 'FAILED';
+          source.failureReason = 'Empty or whitespace-only document body';
+          source.contentHash = undefined;
+          run.errors.push(`fetch:${item.url}: ${source.failureReason}`);
+          stage('document-fetch').errors.push(`${item.url}: ${source.failureReason}`);
+          if (!existingSource) {
+            core.addSource(source);
+            project.sourceIds.push(sourceId);
+            existingByUrl.set(key, source);
+          }
+          continue;
+        }
+
         const hash = contentHash(rawText);
 
-        // Content-level dedup across the project's documents.
+        // Content-level dedup across the project's validated, non-empty documents.
         const existingDoc = project.documentIds
           .map((did) => core.getDocument(did))
-          .find((d) => d?.contentHash === hash);
+          .find((d) => d?.parseStatus === 'PARSED' && d.normalizedText.trim().length > 0 && d.contentHash === hash);
         if (existingDoc) {
           run.duplicatesRemoved += 1;
           stage('document-fetch').counts.contentDup = (stage('document-fetch').counts.contentDup ?? 0) + 1;
           source.status = 'VERIFIED';
           source.failureReason = undefined;
           source.contentHash = hash;
-          source.syndicatedFrom = isSyndicated(rawText, item.publisher) ? existingDoc.sourceId : undefined;
+          const syndicatedFromDoc = isSyndicated(rawText, item.publisher) ? existingDoc.sourceId : undefined;
+          source.syndicatedFrom = syndicatedFromDoc;
+          if (syndicatedFromDoc) {
+            const originSource = core.getSource(syndicatedFromDoc);
+            if (originSource && !originSource.syndicatedCopies.includes(sourceId)) {
+              originSource.syndicatedCopies.push(sourceId);
+            }
+          }
+          source.authorityScore = computeSourceQuality(source).authority;
           if (!existingSource) {
             core.addSource(source);
             project.sourceIds.push(sourceId);
