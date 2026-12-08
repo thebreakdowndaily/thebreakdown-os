@@ -42,7 +42,7 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getStory(id: string, options?: { client?: any }) {
-    const client = options?.client || this.clientOverride || db();
+    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
     // Story references are persisted as either UUIDs or slugs in legacy
     // topic/story data. Route each value to the correctly typed column.
     const column = isUuid(id) ? 'id' : 'slug';
@@ -294,7 +294,7 @@ function rowFromStory(s: Story): import('@/supabase/client').TypedDatabase['publ
     related_topic_ids: s.relatedTopicIds,
     is_test_artifact: s.isTestArtifact ?? false,
     tags: s.tags,
-    published_at: s.publishedAt,
+    published_at: s.publishedAt || null,
     updated_at: new Date().toISOString(),
     updated_by: s.updatedBy,
     gold_standard_audit: s.goldStandardAudit ?? null,

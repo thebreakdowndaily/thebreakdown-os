@@ -10,14 +10,18 @@ import {
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
-import { RssAdapter } from '@/services/intelligence/research/adapters/rss';
+import {
+  researchSourceRegistry,
+  type ResearchSourceRegistry,
+} from '@/services/intelligence/research/source-registry';
 import type { StoryService } from '@/services/interfaces/story';
 import type { ResearchSourceAdapter } from '@/services/intelligence/research/adapters/interface';
 
-const SubmitTopicSchema = z.object({
+export const SubmitTopicSchema = z.object({
   topic: z.string().trim().min(3, 'Topic must be at least 3 characters').max(240),
   storyType: z.enum(['standard', 'investigation_chapter', 'explainer', 'analysis', 'briefing']).optional(),
   category: z.string().trim().min(2).max(64).optional(),
+  resume: z.boolean().optional(),
 });
 
 export interface AutopilotRouteDeps {
@@ -25,6 +29,7 @@ export interface AutopilotRouteDeps {
   getStore?: () => TopicAutopilotStore;
   getStoryRepo?: () => Promise<StoryService>;
   getAdapters?: () => ResearchSourceAdapter[];
+  getSourceRegistry?: () => ResearchSourceRegistry;
 }
 
 export async function handleAutopilotPost(
@@ -59,7 +64,8 @@ export async function handleAutopilotPost(
     const storyRepo = deps.getStoryRepo
       ? await deps.getStoryRepo()
       : (await bootstrapServices()).stories;
-    const adapters = deps.getAdapters ? deps.getAdapters() : [new RssAdapter()];
+    const registry = deps.getSourceRegistry ? deps.getSourceRegistry() : researchSourceRegistry;
+    const adapters = deps.getAdapters ? deps.getAdapters() : [registry.toRssAdapter()];
 
     const run = await runTopicAutopilot({
       topic: parsed.data.topic,
@@ -69,6 +75,7 @@ export async function handleAutopilotPost(
       adapters,
       storyRepo,
       store,
+      resume: parsed.data.resume,
     });
 
     const statusCode = run.attempts === 1 && run.version <= 4 ? 201 : 200;

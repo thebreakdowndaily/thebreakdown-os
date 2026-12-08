@@ -198,6 +198,7 @@ module.exports = {
       'tests/image-intelligence/image-contract-regression.test.ts',
       'tests/topic-autopilot.test.ts',
       'tests/editorial/canonical-draft-recovery.test.ts',
+      'tests/editorial/autopilot-runtime-e2e.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

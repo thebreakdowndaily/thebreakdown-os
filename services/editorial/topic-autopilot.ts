@@ -1061,6 +1061,19 @@ export function buildTopicIdempotencyKey(
   return crypto.createHash('sha256').update(normalized).digest('hex');
 }
 
+/**
+ * Derives a deterministic, RFC 4122 v4-formatted UUID from an autopilot run ID
+ * so story IDs satisfy `public.stories.id` (`uuid`) and remain stable across
+ * crashes/retries between `saveStory()` and `draft_compiled` persistence.
+ */
+export function deriveDeterministicStoryUuid(runId: string): string {
+  const bytes = crypto.createHash('sha256').update(`tbos-autopilot-story:${runId}`).digest().subarray(0, 16);
+  bytes[6] = (bytes[6] & 0x0f) | 0x40;
+  bytes[8] = (bytes[8] & 0x3f) | 0x80;
+  const hex = bytes.toString('hex');
+  return `${hex.slice(0, 8)}-${hex.slice(8, 12)}-${hex.slice(12, 16)}-${hex.slice(16, 20)}-${hex.slice(20, 32)}`;
+}
+
 function slugifyTopic(topic: string): string {
   return (
     topic
@@ -1364,7 +1377,7 @@ export async function runTopicAutopilot(
       })),
     ];
 
-    const storyId = run.storyId ?? `story-${run.id}`;
+    const storyId = run.storyId ?? deriveDeterministicStoryUuid(run.id);
     const storySlug = run.storySlug ?? `${slugifyTopic(topic)}-${run.id.slice(-6)}`;
     const draftStory: Story = {
       id: storyId,
