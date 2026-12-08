@@ -22,6 +22,7 @@ CREATE TABLE IF NOT EXISTS newsroom.story_production_runs (
       'draft_compiled',
       'gate_evaluated',
       'awaiting_human_approval',
+      'publishing',
       'published',
       'blocked',
       'failed'
@@ -42,6 +43,7 @@ CREATE TABLE IF NOT EXISTS newsroom.story_production_runs (
   approved_at timestamptz,
   evidence_version integer,
   published_at timestamptz,
+  post_effects_completed_at timestamptz,
   last_error text,
   created_at timestamptz NOT NULL DEFAULT now(),
   updated_at timestamptz NOT NULL DEFAULT now(),
@@ -235,6 +237,7 @@ BEGIN
     approved_at = CASE WHEN p_patch ? 'approved_at' THEN (p_patch->>'approved_at')::timestamptz ELSE approved_at END,
     evidence_version = CASE WHEN p_patch ? 'evidence_version' THEN (p_patch->>'evidence_version')::integer ELSE evidence_version END,
     published_at = CASE WHEN p_patch ? 'published_at' THEN (p_patch->>'published_at')::timestamptz ELSE published_at END,
+    post_effects_completed_at = CASE WHEN p_patch ? 'post_effects_completed_at' THEN (p_patch->>'post_effects_completed_at')::timestamptz ELSE post_effects_completed_at END,
     last_error = CASE WHEN p_patch ? 'last_error' THEN p_patch->>'last_error' ELSE last_error END
   WHERE id = p_run_id
     AND version = p_expected_version

@@ -217,7 +217,12 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
     await store.transitionRun(
       run.id,
       run.version,
-      { stage: 'published', approvedBy: 'editor-1', approvedDecision: 'approved' },
+      {
+        stage: 'published',
+        approvedBy: 'editor-1',
+        approvedDecision: 'approved',
+        postEffectsCompletedAt: new Date().toISOString(),
+      },
       {
         runId: run.id,
         eventType: 'autopilot.published',
@@ -791,10 +796,260 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       const verifiedStore = new FileTopicAutopilotStore(tmpFile);
       const persistedRun = await verifiedStore.getById(run.id);
       expect(persistedRun?.stage).toBe('published');
+      expect(persistedRun?.postEffectsCompletedAt).toBeDefined();
       const events = await verifiedStore.getAuditEvents(run.id);
       expect(events.filter((e) => e.eventType === 'autopilot.reconciled_published')).toHaveLength(1);
     } finally {
       if (fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+    }
+  });
+
+  it('recovers cleanly across all four publication crash windows (A, B, C, D) without duplicate publication or lost/duplicate effects', async () => {
+    const prepareReadyRun = async (tmpFile: string, topicSuffix: string) => {
+      const store = new FileTopicAutopilotStore(tmpFile);
+      const storyRepo = new MemoryStoryService();
+      ResearchIntelligenceCore.resetInstance();
+      const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+      const run = await runTopicAutopilot({
+        topic: `Crash Window ${topicSuffix}`,
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: 'reporter-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core,
+        storyRepo,
+        store,
+      });
+      const compiled = (await storyRepo.getStory(run.storyId!))!;
+      const enriched = {
+        ...compiled,
+        summary: 'Crash-window verification summary covering verified trade impacts.',
+        heroImage: '/images/stories/india-us-steel.webp',
+        heroImageAlt: 'Port cargo containers representing India-US steel trade.',
+        author: 'reporter-1',
+        readingTime: 2,
+        sources: [
+          {
+            id: `src-cw-${topicSuffix}`,
+            title: 'Ministry of Commerce Official Release',
+            url: 'https://commerce.gov.in/steel-tariff-2026',
+            accessedAt: new Date().toISOString(),
+            tier: 1 as const,
+            publisher: 'Ministry of Commerce',
+            sourceType: 'official' as const,
+          },
+        ],
+        claims: [
+          {
+            id: `clm-cw-${topicSuffix}`,
+            claim: 'India and US negotiated quota exemptions on specialty steel.',
+            data: '25% tariff quota exemption',
+            source: 'Ministry of Commerce',
+            sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+            archiveId: 'arch-commerce-001',
+            isLegacy: false,
+            tier: 1 as const,
+            confidence: 95,
+            status: 'verified' as const,
+            sourceId: `src-cw-${topicSuffix}`,
+          },
+        ],
+      };
+      const audit = createValidGoldStandardAudit(enriched);
+      await storyRepo.saveStory({
+        ...enriched,
+        goldStandardAudit: audit,
+        contentFingerprint: audit.contentFingerprint,
+      });
+      return { run, storyRepo, store };
+    };
+
+    const mockVault = {
+      getArtifactMetadata: async (id: string) => ({
+        id,
+        byteLength: 2048,
+        preservationState: 'preserved' as const,
+        retentionState: 'verified' as const,
+      }),
+      verifyCryptographicIntegrity: async () => true,
+    } as never;
+
+    // Window A: Process terminated after 'publishing' claim, BEFORE saveStory()
+    const fileA = path.join(os.tmpdir(), `tbos-cw-a-${Date.now()}.json`);
+    try {
+      const { run, storyRepo } = await prepareReadyRun(fileA, 'A');
+      const crashRepoA = {
+        ...storyRepo,
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async () => {
+          throw new Error('SIGKILL_BEFORE_SAVE_STORY');
+        },
+      } as unknown as MemoryStoryService;
+      // Simulate hard kill without catch cleanup by interrupting transitionRun('failed')
+      const baseStoreA = new FileTopicAutopilotStore(fileA);
+      const killBeforeFailStore: TopicAutopilotStore = {
+        getById: baseStoreA.getById.bind(baseStoreA),
+        getByIdempotencyKey: baseStoreA.getByIdempotencyKey.bind(baseStoreA),
+        getAuditEvents: baseStoreA.getAuditEvents.bind(baseStoreA),
+        claimOrCreateRun: baseStoreA.claimOrCreateRun.bind(baseStoreA),
+        transitionRun: async (id, ver, patch, ev) => {
+          if (patch.stage === 'failed') throw new Error('HARD_PROCESS_EXIT');
+          return baseStoreA.transitionRun(id, ver, patch, ev);
+        },
+      };
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, crashRepoA, killBeforeFailStore, { vault: mockVault }),
+      ).rejects.toThrow('HARD_PROCESS_EXIT');
+
+      const restartedA = new FileTopicAutopilotStore(fileA);
+      const stuckA = await restartedA.getById(run.id);
+      expect(stuckA?.stage).toBe('publishing');
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
+
+      let effectsA = 0;
+      const recoveredA = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, {
+        vault: mockVault,
+        executeEffects: () => { effectsA++; },
+      });
+      expect(recoveredA.decision.allowed).toBe(true);
+      expect(recoveredA.run.stage).toBe('published');
+      expect(recoveredA.run.postEffectsCompletedAt).toBeDefined();
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
+      expect(effectsA).toBe(1);
+    } finally {
+      if (fs.existsSync(fileA)) fs.unlinkSync(fileA);
+    }
+
+    // Window B: Process terminated immediately AFTER saveStory(), BEFORE run reconciliation to 'published'
+    const fileB = path.join(os.tmpdir(), `tbos-cw-b-${Date.now()}.json`);
+    try {
+      const { run, storyRepo } = await prepareReadyRun(fileB, 'B');
+      const baseStoreB = new FileTopicAutopilotStore(fileB);
+      const killAfterSaveStore: TopicAutopilotStore = {
+        getById: baseStoreB.getById.bind(baseStoreB),
+        getByIdempotencyKey: baseStoreB.getByIdempotencyKey.bind(baseStoreB),
+        getAuditEvents: baseStoreB.getAuditEvents.bind(baseStoreB),
+        claimOrCreateRun: baseStoreB.claimOrCreateRun.bind(baseStoreB),
+        transitionRun: async (id, ver, patch, ev) => {
+          if (patch.stage === 'published') throw new Error('HARD_KILL_AFTER_SAVE_STORY');
+          return baseStoreB.transitionRun(id, ver, patch, ev);
+        },
+      };
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, killAfterSaveStore, { vault: mockVault }),
+      ).rejects.toThrow('HARD_KILL_AFTER_SAVE_STORY');
+
+      const restartedB = new FileTopicAutopilotStore(fileB);
+      expect((await restartedB.getById(run.id))?.stage).toBe('publishing');
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
+
+      let saveCallsB = 0;
+      let effectsB = 0;
+      const spiedRepoB = {
+        ...storyRepo,
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async () => { saveCallsB++; },
+      } as unknown as MemoryStoryService;
+      const recoveredB = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoB, restartedB, {
+        executeEffects: () => { effectsB++; },
+      });
+      expect(saveCallsB).toBe(0);
+      expect(effectsB).toBe(1);
+      expect(recoveredB.run.stage).toBe('published');
+      expect(recoveredB.run.postEffectsCompletedAt).toBeDefined();
+    } finally {
+      if (fs.existsSync(fileB)) fs.unlinkSync(fileB);
+    }
+
+    // Window C: Process terminated AFTER run reconciliation ('published'), BEFORE post-publication effects complete
+    const fileC = path.join(os.tmpdir(), `tbos-cw-c-${Date.now()}.json`);
+    try {
+      const { run, storyRepo } = await prepareReadyRun(fileC, 'C');
+      const baseStoreC = new FileTopicAutopilotStore(fileC);
+      let effectsC = 0;
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, baseStoreC, {
+          vault: mockVault,
+          executeEffects: () => { throw new Error('HARD_KILL_BEFORE_EFFECTS'); },
+        }),
+      ).rejects.toThrow('HARD_KILL_BEFORE_EFFECTS');
+
+      const restartedC = new FileTopicAutopilotStore(fileC);
+      const midC = await restartedC.getById(run.id);
+      expect(midC?.stage).toBe('published');
+      expect(midC?.postEffectsCompletedAt).toBeUndefined();
+
+      let saveCallsC = 0;
+      const spiedRepoC = {
+        ...storyRepo,
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async () => { saveCallsC++; },
+      } as unknown as MemoryStoryService;
+      const recoveredC = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoC, restartedC, {
+        executeEffects: () => { effectsC++; },
+      });
+      expect(saveCallsC).toBe(0);
+      expect(effectsC).toBe(1);
+      expect(recoveredC.run.stage).toBe('published');
+      expect(recoveredC.run.postEffectsCompletedAt).toBeDefined();
+    } finally {
+      if (fs.existsSync(fileC)) fs.unlinkSync(fileC);
+    }
+
+    // Window D: Process terminated AFTER effects execute, BEFORE completion is recorded
+    const fileD = path.join(os.tmpdir(), `tbos-cw-d-${Date.now()}.json`);
+    try {
+      const { run, storyRepo } = await prepareReadyRun(fileD, 'D');
+      const baseStoreD = new FileTopicAutopilotStore(fileD);
+      const outboxKeys = new Set<string>();
+      let effectsD = 0;
+      const killBeforeRecordStore: TopicAutopilotStore = {
+        getById: baseStoreD.getById.bind(baseStoreD),
+        getByIdempotencyKey: baseStoreD.getByIdempotencyKey.bind(baseStoreD),
+        getAuditEvents: baseStoreD.getAuditEvents.bind(baseStoreD),
+        claimOrCreateRun: baseStoreD.claimOrCreateRun.bind(baseStoreD),
+        transitionRun: async (id, ver, patch, ev) => {
+          if (patch.postEffectsCompletedAt) throw new Error('HARD_KILL_BEFORE_EFFECTS_RECORD');
+          return baseStoreD.transitionRun(id, ver, patch, ev);
+        },
+      };
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, killBeforeRecordStore, {
+          vault: mockVault,
+          dispatchedEffectKeys: outboxKeys,
+          executeEffects: () => { effectsD++; },
+        }),
+      ).rejects.toThrow('HARD_KILL_BEFORE_EFFECTS_RECORD');
+
+      expect(effectsD).toBe(1);
+      const restartedD = new FileTopicAutopilotStore(fileD);
+      expect((await restartedD.getById(run.id))?.postEffectsCompletedAt).toBeUndefined();
+
+      let saveCallsD = 0;
+      const spiedRepoD = {
+        ...storyRepo,
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async () => { saveCallsD++; },
+      } as unknown as MemoryStoryService;
+      const recoveredD = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoD, restartedD, {
+        dispatchedEffectKeys: outboxKeys,
+        executeEffects: () => { effectsD++; },
+      });
+      expect(saveCallsD).toBe(0);
+      expect(effectsD).toBe(1); // Idempotent outbox prevented duplicate notification/event
+      expect(recoveredD.run.stage).toBe('published');
+      expect(recoveredD.run.postEffectsCompletedAt).toBeDefined();
+
+      // Subsequent retry returns 409 Conflict
+      const replayD = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, spiedRepoD, restartedD, {
+        dispatchedEffectKeys: outboxKeys,
+        executeEffects: () => { effectsD++; },
+      });
+      expect(replayD.decision.allowed).toBe(false);
+      expect(replayD.decision.httpStatus).toBe(409);
+      expect(effectsD).toBe(1);
+    } finally {
+      if (fs.existsSync(fileD)) fs.unlinkSync(fileD);
     }
   });
 });

@@ -38,6 +38,7 @@ export type AutopilotStage =
   | 'draft_compiled'
   | 'gate_evaluated'
   | 'awaiting_human_approval'
+  | 'publishing'
   | 'published'
   | 'blocked'
   | 'failed';
@@ -81,6 +82,7 @@ export interface StoryProductionRun {
   approvedAt?: string;
   evidenceVersion?: number;
   publishedAt?: string;
+  postEffectsCompletedAt?: string;
   lastError?: string;
   createdAt: string;
   updatedAt: string;
@@ -290,6 +292,7 @@ interface DbRunRow {
   approved_at: string | null;
   evidence_version: number | null;
   published_at: string | null;
+  post_effects_completed_at: string | null;
   last_error: string | null;
   created_at: string;
   updated_at: string;
@@ -319,6 +322,7 @@ function rowToRun(row: DbRunRow): StoryProductionRun {
     approvedAt: row.approved_at ?? undefined,
     evidenceVersion: row.evidence_version ?? undefined,
     publishedAt: row.published_at ?? undefined,
+    postEffectsCompletedAt: row.post_effects_completed_at ?? undefined,
     lastError: row.last_error ?? undefined,
     createdAt: row.created_at,
     updatedAt: row.updated_at,
@@ -447,6 +451,7 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     if (patch.approvedAt !== undefined) updateRow.approved_at = patch.approvedAt;
     if (patch.evidenceVersion !== undefined) updateRow.evidence_version = patch.evidenceVersion;
     if (patch.publishedAt !== undefined) updateRow.published_at = patch.publishedAt;
+    if (patch.postEffectsCompletedAt !== undefined) updateRow.post_effects_completed_at = patch.postEffectsCompletedAt;
     if ('lastError' in patch) updateRow.last_error = patch.lastError ?? null;
 
     const { data, error } = await this.client
@@ -847,23 +852,68 @@ export async function runTopicAutopilot(
   }
 }
 
+export interface AutopilotApproveOptions extends PublicationOptions {
+  executeEffects?: (
+    story: Story,
+    principal: Principal,
+    gateResult?: PublicationGateResult,
+    effectKey?: string,
+  ) => void | Promise<void>;
+  dispatchedEffectKeys?: Set<string>;
+}
+
+async function dispatchPostEffectsIdempotently(
+  run: StoryProductionRun,
+  story: Story,
+  principal: Principal,
+  store: TopicAutopilotStore,
+  gateResult: PublicationGateResult | undefined,
+  options: AutopilotApproveOptions,
+): Promise<StoryProductionRun> {
+  const effectKey = `autopilot:post-effects:${story.id}:${story.publishedAt || run.publishedAt || ''}`;
+  const runEffects = options.executeEffects ?? executePostPublicationEffects;
+  if (options.dispatchedEffectKeys) {
+    if (!options.dispatchedEffectKeys.has(effectKey)) {
+      await runEffects(story, principal, gateResult, effectKey);
+      options.dispatchedEffectKeys.add(effectKey);
+    }
+  } else {
+    await runEffects(story, principal, gateResult, effectKey);
+  }
+  return await store.transitionRun(
+    run.id,
+    run.version,
+    { postEffectsCompletedAt: new Date().toISOString() },
+    {
+      runId: run.id,
+      eventType: 'autopilot.post_effects_completed',
+      actorId: principal.userId,
+      fromStage: run.stage,
+      toStage: 'published',
+      payload: { effectKey },
+      createdAt: new Date().toISOString(),
+    },
+  );
+}
+
 /**
  * Consolidated human editorial approval & canonical publication action.
- * Enforces replay protection, OCC version locking, and canonical publication gates.
+ * Enforces replay protection, OCC version locking, crash-safe 'publishing' -> 'published'
+ * ordering, and idempotent post-publication effect completion tracking.
  */
 export async function approveAndPublishAutopilotRun(
   runId: string,
   principal: Principal | null | undefined,
   storyRepo: StoryService,
   store: TopicAutopilotStore,
-  options: PublicationOptions = {},
+  options: AutopilotApproveOptions = {},
 ): Promise<{ run: StoryProductionRun; decision: CanonicalPublicationDecision }> {
   const run = await store.getById(runId);
   if (!run) {
     throw new Error(`Autopilot run '${runId}' not found.`);
   }
 
-  if (run.stage === 'published') {
+  if (run.stage === 'published' && run.postEffectsCompletedAt) {
     return {
       run,
       decision: {
@@ -878,8 +928,32 @@ export async function approveAndPublishAutopilotRun(
   const nowIso = now.toISOString();
   const story = run.storyId ? await storyRepo.getStory(run.storyId) : undefined;
 
-  // Crash-recovery reconciliation: if canonical story was already published before a process interruption
-  // (leaving the run in awaiting_human_approval, blocked, or failed), reconcile run state without re-publishing.
+  // Crash-recovery (Windows C & D): run already transitioned to 'published' after saveStory,
+  // but post-publication effects completion was not yet recorded.
+  if (run.stage === 'published' && !run.postEffectsCompletedAt) {
+    if (!story) {
+      throw new Error(`Story '${run.storyId}' not found in repository.`);
+    }
+    const completedRun = await dispatchPostEffectsIdempotently(
+      run,
+      story,
+      principal!,
+      store,
+      undefined,
+      options,
+    );
+    return {
+      run: completedRun,
+      decision: {
+        allowed: true,
+        httpStatus: 200,
+        updatedStory: story,
+      },
+    };
+  }
+
+  // Crash-recovery (Window B): canonical story already saved with status='published'
+  // before run transitioned to 'published'. Reconcile without re-saving story.
   if (story && story.status === 'published') {
     const reconciled = await store.transitionRun(
       run.id,
@@ -907,8 +981,16 @@ export async function approveAndPublishAutopilotRun(
         createdAt: nowIso,
       },
     );
+    const completedRun = await dispatchPostEffectsIdempotently(
+      reconciled,
+      story,
+      principal!,
+      store,
+      undefined,
+      options,
+    );
     return {
-      run: reconciled,
+      run: completedRun,
       decision: {
         allowed: true,
         httpStatus: 200,
@@ -917,7 +999,7 @@ export async function approveAndPublishAutopilotRun(
     };
   }
 
-  if (run.stage !== 'awaiting_human_approval' && run.stage !== 'blocked') {
+  if (run.stage !== 'awaiting_human_approval' && run.stage !== 'blocked' && run.stage !== 'publishing') {
     return {
       run,
       decision: {
@@ -964,51 +1046,51 @@ export async function approveAndPublishAutopilotRun(
     return { run: blocked, decision };
   }
 
-  // Acquire atomic OCC lock BEFORE committing story publication to prevent concurrent duplicate publication
+  // Step 1: Acquire atomic OCC claim ('publishing') BEFORE saveStory() — never mark 'published' prematurely
   const evidenceVersion = story.version ?? 1;
-  const publishedRun = await store.transitionRun(
+  const claimingEvent = run.stage === 'publishing' ? 'autopilot.publishing_resumed' : 'autopilot.publishing_claimed';
+  const claimedRun = await store.transitionRun(
     run.id,
     run.version,
     {
-      stage: 'published',
+      stage: 'publishing',
       approvedBy: principal!.userId,
       approvedDecision: 'approved',
       approvedAt: nowIso,
       evidenceVersion,
-      publishedAt: decision.updatedStory.publishedAt,
       lastError: undefined,
     },
     {
       runId: run.id,
-      eventType: 'autopilot.published',
+      eventType: claimingEvent,
       actorId: principal!.userId,
       fromStage: run.stage,
-      toStage: 'published',
+      toStage: 'publishing',
       payload: {
         approvedBy: principal!.userId,
         evidenceVersion,
-        publishedAt: decision.updatedStory.publishedAt,
       },
       createdAt: nowIso,
     },
   );
 
+  // Step 2: Durably persist canonical published story
   try {
     await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
   } catch (saveErr) {
     const reason = saveErr instanceof Error ? saveErr.message : String(saveErr);
     await store.transitionRun(
-      publishedRun.id,
-      publishedRun.version,
+      claimedRun.id,
+      claimedRun.version,
       {
         stage: 'failed',
         lastError: `Publication save failed: ${reason}`,
       },
       {
-        runId: publishedRun.id,
+        runId: claimedRun.id,
         eventType: 'autopilot.publish_save_failed',
         actorId: principal!.userId,
-        fromStage: 'published',
+        fromStage: 'publishing',
         toStage: 'failed',
         payload: { error: reason },
         createdAt: new Date().toISOString(),
@@ -1016,7 +1098,40 @@ export async function approveAndPublishAutopilotRun(
     );
     throw new AutopilotPersistenceError(`Publication save failed: ${reason}`);
   }
-  executePostPublicationEffects(decision.updatedStory, principal!, decision.gateResult);
 
-  return { run: publishedRun, decision };
+  // Step 3: Transition run to 'published' ONLY AFTER saveStory() succeeds
+  const publishedRun = await store.transitionRun(
+    claimedRun.id,
+    claimedRun.version,
+    {
+      stage: 'published',
+      publishedAt: decision.updatedStory.publishedAt,
+      lastError: undefined,
+    },
+    {
+      runId: claimedRun.id,
+      eventType: 'autopilot.published',
+      actorId: principal!.userId,
+      fromStage: 'publishing',
+      toStage: 'published',
+      payload: {
+        approvedBy: principal!.userId,
+        evidenceVersion,
+        publishedAt: decision.updatedStory.publishedAt,
+      },
+      createdAt: new Date().toISOString(),
+    },
+  );
+
+  // Step 4: Execute post-publication effects and durably record completion
+  const completedRun = await dispatchPostEffectsIdempotently(
+    publishedRun,
+    decision.updatedStory,
+    principal!,
+    store,
+    decision.gateResult,
+    options,
+  );
+
+  return { run: completedRun, decision };
 }

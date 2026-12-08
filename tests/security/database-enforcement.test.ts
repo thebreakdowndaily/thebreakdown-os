@@ -663,6 +663,194 @@ async function runDirectDatabaseTests() {
       );
     }
 
+    // Exercise SupabaseTopicAutopilotStore against real EmbeddedPostgres (publishing -> published -> post_effects_completed_at)
+    const { SupabaseTopicAutopilotStore, ConcurrentAutopilotTransitionError } = await import(
+      '../../services/editorial/topic-autopilot'
+    );
+    const pgSupaClient = {
+      schema: (schemaName: string) => ({
+        from: (tableName: string) => {
+          const filters: Array<[string, unknown]> = [];
+          let orderCol: string | null = null;
+          let orderAsc = true;
+          const execSelect = async (single: boolean) => {
+            const where = filters.map(([col], i) => `${col} = $${i + 1}`).join(' AND ');
+            const vals = filters.map(([, v]) => v);
+            const orderSql = orderCol ? ` ORDER BY ${orderCol} ${orderAsc ? 'ASC' : 'DESC'}` : '';
+            const res = await client.query(
+              `SELECT * FROM ${schemaName}.${tableName}${where ? ` WHERE ${where}` : ''}${orderSql}`,
+              vals,
+            );
+            return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
+          };
+          const builder = {
+            select: () => builder,
+            eq: (col: string, val: unknown) => {
+              filters.push([col, val]);
+              return builder;
+            },
+            order: (col: string, opts?: { ascending?: boolean }) => {
+              orderCol = col;
+              orderAsc = opts?.ascending ?? true;
+              return execSelect(false);
+            },
+            maybeSingle: () => execSelect(true),
+          };
+          return builder;
+        },
+        rpc: async (fnName: string, params: Record<string, unknown>) => {
+          try {
+            if (fnName === 'fn_autopilot_claim_or_create_run') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_claim_or_create_run($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz,$14,$15,$16::jsonb) AS res`,
+                [
+                  params.p_id,
+                  params.p_idempotency_key,
+                  params.p_topic,
+                  params.p_story_type,
+                  params.p_category,
+                  params.p_requested_by,
+                  params.p_stage,
+                  params.p_attempts,
+                  params.p_sources_count,
+                  params.p_claims_count,
+                  params.p_contradictions_count,
+                  params.p_created_at,
+                  params.p_updated_at,
+                  params.p_event_type,
+                  params.p_actor_id,
+                  JSON.stringify(params.p_payload ?? {}),
+                ],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_transition_run') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_transition_run($1::uuid,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,$9::timestamptz) AS res`,
+                [
+                  params.p_run_id,
+                  params.p_expected_version,
+                  JSON.stringify(params.p_patch ?? {}),
+                  params.p_event_type,
+                  params.p_actor_id,
+                  params.p_from_stage,
+                  params.p_to_stage,
+                  JSON.stringify(params.p_payload ?? {}),
+                  params.p_created_at,
+                ],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            return { data: null, error: { message: `Unknown RPC: ${fnName}` } };
+          } catch (err: any) {
+            return { data: null, error: { message: err?.message ?? String(err) } };
+          }
+        },
+      }),
+    };
+    const pgAutopilotStore = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const pgRunId = 'eeee1111-1111-4111-8111-111111111111';
+    const pgNow = new Date().toISOString();
+    const pgClaimed = await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgRunId,
+        idempotencyKey: 'pg-store-idem-1',
+        topic: 'PG Store Transaction Order',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'awaiting_human_approval',
+        version: 1,
+        attempts: 1,
+        storyId: 'story-pg-1',
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.awaiting_human_approval',
+        actorId: writerA,
+        fromStage: null,
+        toStage: 'awaiting_human_approval',
+        createdAt: pgNow,
+      },
+    );
+    assert(pgClaimed.created === true, 'Issue #156 PG Store: claimOrCreateRun persisted run');
+
+    const pgPublishing = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      1,
+      { stage: 'publishing', approvedBy: writerA, approvedDecision: 'approved', approvedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    assert(pgPublishing.stage === 'publishing' && pgPublishing.version === 2, 'Issue #156 PG Store: publishing claim persisted at v2');
+
+    let pgOccRejected = false;
+    try {
+      await pgAutopilotStore.transitionRun(
+        pgRunId,
+        1,
+        { stage: 'published' },
+        {
+          runId: pgRunId,
+          eventType: 'autopilot.stale',
+          actorId: writerA,
+          fromStage: 'publishing',
+          toStage: 'published',
+          createdAt: pgNow,
+        },
+      );
+    } catch (err) {
+      pgOccRejected = err instanceof ConcurrentAutopilotTransitionError;
+    }
+    assert(pgOccRejected, 'Issue #156 PG Store: stale OCC throws ConcurrentAutopilotTransitionError');
+
+    const pgPublished = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      2,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+    );
+    const pgCompleted = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      3,
+      { postEffectsCompletedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.post_effects_completed',
+        actorId: writerA,
+        fromStage: 'published',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+    );
+    const pgFetched = await pgAutopilotStore.getById(pgRunId);
+    const pgEvents = await pgAutopilotStore.getAuditEvents(pgRunId);
+    assert(
+      pgPublished.stage === 'published' &&
+        pgCompleted.postEffectsCompletedAt !== undefined &&
+        pgFetched?.stage === 'published' &&
+        pgEvents.length === 4,
+      'Issue #156 PG Store: publishing -> published -> postEffectsCompletedAt persisted atomically with 4 audit events',
+    );
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
