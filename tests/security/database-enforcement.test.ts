@@ -673,17 +673,19 @@ async function runDirectDatabaseTests() {
           const filters: Array<[string, unknown]> = [];
           let orderCol: string | null = null;
           let orderAsc = true;
+          let limitVal: number | null = null;
           const execSelect = async (single: boolean) => {
             const where = filters.map(([col], i) => `${col} = $${i + 1}`).join(' AND ');
             const vals = filters.map(([, v]) => v);
             const orderSql = orderCol ? ` ORDER BY ${orderCol} ${orderAsc ? 'ASC' : 'DESC'}` : '';
+            const limitSql = limitVal !== null ? ` LIMIT ${limitVal}` : '';
             const res = await client.query(
-              `SELECT * FROM ${schemaName}.${tableName}${where ? ` WHERE ${where}` : ''}${orderSql}`,
+              `SELECT * FROM ${schemaName}.${tableName}${where ? ` WHERE ${where}` : ''}${orderSql}${limitSql}`,
               vals,
             );
             return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
           };
-          const builder = {
+          const builder: any = {
             select: () => builder,
             eq: (col: string, val: unknown) => {
               filters.push([col, val]);
@@ -692,9 +694,15 @@ async function runDirectDatabaseTests() {
             order: (col: string, opts?: { ascending?: boolean }) => {
               orderCol = col;
               orderAsc = opts?.ascending ?? true;
+              return builder;
+            },
+            limit: (n: number) => {
+              limitVal = n;
               return execSelect(false);
             },
             maybeSingle: () => execSelect(true),
+            then: (resolve: (v: unknown) => void, reject?: (e: unknown) => void) =>
+              execSelect(false).then(resolve, reject),
           };
           return builder;
         },
@@ -762,6 +770,27 @@ async function runDirectDatabaseTests() {
                 [params.p_effect_id, params.p_error, params.p_now],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_claim_pending_outbox_batch') {
+              const res = await client.query(
+                `SELECT * FROM ${schemaName}.fn_autopilot_claim_pending_outbox_batch($1::integer,$2::integer,$3::timestamptz)`,
+                [params.p_limit ?? 25, params.p_lease_seconds ?? 60, params.p_now],
+              );
+              return { data: res.rows, error: null };
+            }
+            if (fnName === 'fn_autopilot_requeue_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_requeue_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
+                [params.p_effect_id, params.p_actor_id, params.p_now],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_record_consumer_receipt') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_record_consumer_receipt($1,$2,$3::uuid,$4::timestamptz) AS res`,
+                [params.p_consumer_name, params.p_effect_key, params.p_run_id ?? null, params.p_now],
+              );
+              return { data: res.rows[0]?.res ?? false, error: null };
             }
             return { data: null, error: { message: `Unknown RPC: ${fnName}` } };
           } catch (err: any) {
@@ -1311,6 +1340,247 @@ async function runDirectDatabaseTests() {
         reconOutbox.length === 2 &&
         reconOutbox.every((e) => e.status === 'completed'),
       'Issue #156 Outbox Boundary E: reconciled published run and reconstructed + completed 2 outbox entries without republishing story',
+    );
+
+    // Operational Readiness: Separate EventBus + Restarted Dispatcher + Durable Consumer Deduplication
+    const { recoverPendingAutopilotOutbox } = await import('../../services/editorial/topic-autopilot');
+    const { EventBus } = await import('../../lib/events/event-bus');
+
+    // Verify new RPC security (batch claim, requeue, consumer receipt, consumptions table)
+    const opsRpcMeta = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN (
+          'fn_autopilot_claim_pending_outbox_batch',
+          'fn_autopilot_requeue_outbox_effect',
+          'fn_autopilot_record_consumer_receipt'
+        )
+      ORDER BY p.proname
+    `);
+    assert(opsRpcMeta.rows.length === 3, 'Issue #156 Ops: all 3 operational outbox/consumer RPCs exist');
+    for (const row of opsRpcMeta.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(
+        row.prosecdef === true && sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156 Ops: ${row.proname} is SECURITY DEFINER with pinned search_path (${sp})`,
+      );
+    }
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authConsumptionsDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.story_production_outbox_consumptions`);
+    } catch {
+      authConsumptionsDenied = true;
+    }
+    assert(authConsumptionsDenied, 'Issue #156 Ops: authenticated denied SELECT on story_production_outbox_consumptions');
+    let authBatchDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.fn_autopilot_claim_pending_outbox_batch(10, 60, now())`);
+    } catch {
+      authBatchDenied = true;
+    }
+    assert(authBatchDenied, 'Issue #156 Ops: authenticated denied EXECUTE on fn_autopilot_claim_pending_outbox_batch');
+    await client.query('ROLLBACK');
+
+    // Process-Restart Test with Separate EventBus & Restarted Dispatcher:
+    // Distinguish duplicate transport delivery (2) vs duplicate business-side effect (1)
+    const restartRunId = 'ffff4444-4444-4444-8444-444444444444';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: restartRunId,
+        idempotencyKey: 'pg-ops-restart-1',
+        topic: 'PG Ops Restart Test',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: restartRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      restartRunId,
+      1,
+      { stage: 'published', storyId: pgStoryId, publishedAt: pgNow },
+      {
+        runId: restartRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      buildPublicationOutboxEffects(restartRunId, pgStory, editorPrincipal),
+    );
+
+    let transportDeliveries = 0;
+    let businessEffects = 0;
+
+    // Process 1: Dispatcher 1 + EventBus 1
+    const bus1 = EventBus.createIsolated();
+    bus1.subscribe('story:published', async (evt) => {
+      transportDeliveries++;
+      const firstTime = await pgAutopilotStore.recordConsumerReceipt(
+        'webhook-notifier',
+        evt.idempotencyKey ?? String(evt.payload.effectKey),
+        restartRunId,
+      );
+      if (firstTime) businessEffects++;
+    });
+    const claimed1 = await pgAutopilotStore.claimOutboxEffects(restartRunId, {
+      leaseSeconds: 0,
+      now: new Date(Date.now() - 5000),
+    });
+    const ev1 = claimed1.find((e) => e.effectType === 'event_bus_story_published')!;
+    bus1.publish({
+      type: 'story:published',
+      idempotencyKey: ev1.effectKey,
+      payload: { storyId: pgStory.id, effectKey: ev1.effectKey },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Process 1 terminates BEFORE completeOutboxEffect is committed!
+
+    // Process 2: Fresh Dispatcher (restartedPgStore3) + Fresh EventBus (bus2)
+    const restartedPgStore3 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const bus2 = EventBus.createIsolated();
+    bus2.subscribe('story:published', async (evt) => {
+      transportDeliveries++;
+      const firstTime = await restartedPgStore3.recordConsumerReceipt(
+        'webhook-notifier',
+        evt.idempotencyKey ?? String(evt.payload.effectKey),
+        restartRunId,
+      );
+      if (firstTime) businessEffects++;
+    });
+
+    // Recover via background sweeper WITHOUT any new approval request
+    const sweepRes = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+      now: new Date(Date.now() + 5000),
+      dispatchEffect: async (eff) => {
+        if (eff.effectType === 'event_bus_story_published') {
+          bus2.publish({
+            type: 'story:published',
+            idempotencyKey: eff.effectKey,
+            payload: { storyId: pgStory.id, effectKey: eff.effectKey },
+          });
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      },
+    });
+    assert(
+      sweepRes.completed === 2 && transportDeliveries === 2 && businessEffects === 1,
+      `Issue #156 Ops Restart: at-least-once transport (${transportDeliveries}) deduplicated to 1 business effect (${businessEffects}) across fresh EventBus & restarted dispatcher`,
+    );
+
+    // Concurrent claims & Max-attempts Dead-Letter + Manual Requeue
+    const dlqRunId = 'ffff5555-5555-4555-8555-555555555555';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: dlqRunId,
+        idempotencyKey: 'pg-ops-dlq-1',
+        topic: 'PG Ops DLQ Test',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: dlqRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      dlqRunId,
+      1,
+      { stage: 'published', storyId: pgStoryId, publishedAt: pgNow },
+      {
+        runId: dlqRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      [
+        {
+          storyId: pgStoryId,
+          effectType: 'isr_revalidate_paths',
+          effectKey: `autopilot:${dlqRunId}:isr_revalidate_paths:${pgStoryId}`,
+          payload: { paths: ['/'] },
+        },
+      ],
+    );
+
+    // Concurrent claims: only one worker claims the pending row
+    const [cA, cB] = await Promise.all([
+      restartedPgStore3.claimPendingOutboxBatch({ limit: 10 }),
+      pgAutopilotStore.claimPendingOutboxBatch({ limit: 10 }),
+    ]);
+    assert(
+      cA.length + cB.length === 1,
+      `Issue #156 Ops Concurrency: concurrent batch claims yielded exactly 1 owner (${cA.length} + ${cB.length})`,
+    );
+    const dlqEntry = cA[0] ?? cB[0];
+    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1');
+
+    // Exhaust remaining 4 attempts (total 5) -> transitions to dead_letter + audit event
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      const s = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+        dispatchEffect: () => { throw new Error(`err-${attempt}`); },
+      });
+      if (attempt === 5) {
+        assert(s.deadLettered === 1, 'Issue #156 Ops DLQ: 5th failed attempt moves entry to dead_letter');
+      }
+    }
+    const dlqList = await restartedPgStore3.listDeadLetterOutboxEffects();
+    assert(
+      dlqList.some((e) => e.id === dlqEntry.id && e.status === 'dead_letter' && e.attempts === 5),
+      'Issue #156 Ops DLQ: dead-lettered entry observable via listDeadLetterOutboxEffects',
+    );
+    const dlqEvents = await restartedPgStore3.getAuditEvents(dlqRunId);
+    assert(
+      dlqEvents.some((e) => e.eventType === 'autopilot.outbox_dead_lettered'),
+      'Issue #156 Ops DLQ: autopilot.outbox_dead_lettered audit event recorded',
+    );
+
+    // Manual requeue -> recovered by worker
+    const requeued = await restartedPgStore3.requeueOutboxEffect(dlqEntry.id, writerA);
+    assert(requeued?.status === 'pending' && requeued.attempts === 0, 'Issue #156 Ops DLQ: requeueOutboxEffect resets status & attempts');
+    const afterRequeue = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+      dispatchEffect: () => {},
+    });
+    assert(
+      afterRequeue.completed === 1 && (await restartedPgStore3.getById(dlqRunId))?.postEffectsCompletedAt !== undefined,
+      'Issue #156 Ops DLQ: requeued entry recovered and run stamped postEffectsCompletedAt',
     );
 
     // ─────────────────────────────────────────────────────────────────

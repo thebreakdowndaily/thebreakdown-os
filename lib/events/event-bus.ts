@@ -19,6 +19,11 @@ export class EventBus {
     return EventBus.instance;
   }
 
+  /** Creates an isolated EventBus instance (simulates a fresh process restart in tests). */
+  static createIsolated(): EventBus {
+    return new EventBus();
+  }
+
   subscribe(type: EventType | '*', handler: EventHandler): () => void {
     const key = type;
     if (!this.handlers.has(key)) {

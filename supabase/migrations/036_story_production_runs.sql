@@ -209,7 +209,7 @@ CREATE TABLE IF NOT EXISTS newsroom.story_production_outbox (
   effect_key text NOT NULL UNIQUE,
   payload jsonb NOT NULL DEFAULT '{}'::jsonb,
   status text NOT NULL DEFAULT 'pending' CHECK (
-    status IN ('pending', 'claimed', 'completed', 'failed')
+    status IN ('pending', 'claimed', 'completed', 'failed', 'dead_letter')
   ),
   attempts integer NOT NULL DEFAULT 0 CHECK (attempts >= 0),
   max_attempts integer NOT NULL DEFAULT 5 CHECK (max_attempts >= 1),
@@ -397,7 +397,28 @@ BEGIN
 END;
 $$;
 
--- Durable Outbox RPC: Mark outbox effect failed (remains retryable until attempts >= max_attempts)
+-- Durable Consumer Deduplication Ledger (prevents duplicate business-side effects across restarts)
+CREATE TABLE IF NOT EXISTS newsroom.story_production_outbox_consumptions (
+  consumer_name text NOT NULL,
+  effect_key text NOT NULL,
+  run_id uuid REFERENCES newsroom.story_production_runs(id) ON DELETE CASCADE,
+  consumed_at timestamptz NOT NULL DEFAULT now(),
+  PRIMARY KEY (consumer_name, effect_key)
+);
+
+ALTER TABLE newsroom.story_production_outbox_consumptions ENABLE ROW LEVEL SECURITY;
+
+REVOKE ALL ON newsroom.story_production_outbox_consumptions FROM PUBLIC, anon, authenticated;
+GRANT ALL ON newsroom.story_production_outbox_consumptions TO service_role;
+
+DROP POLICY IF EXISTS service_role_all_outbox_consumptions ON newsroom.story_production_outbox_consumptions;
+CREATE POLICY service_role_all_outbox_consumptions
+  ON newsroom.story_production_outbox_consumptions
+  FOR ALL TO service_role
+  USING (true)
+  WITH CHECK (true);
+
+-- Durable Outbox RPC: Mark outbox effect failed; move to 'dead_letter' if max_attempts exhausted
 CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_fail_outbox_effect(
   p_effect_id uuid,
   p_error text,
@@ -410,10 +431,11 @@ SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
 AS $$
 DECLARE
   v_effect newsroom.story_production_outbox%ROWTYPE;
+  v_run_version integer;
 BEGIN
   UPDATE newsroom.story_production_outbox
   SET
-    status = 'failed',
+    status = CASE WHEN attempts >= max_attempts THEN 'dead_letter' ELSE 'failed' END,
     last_error = p_error,
     lease_expires_at = NULL,
     updated_at = p_now
@@ -424,7 +446,148 @@ BEGIN
     RETURN NULL;
   END IF;
 
+  IF v_effect.status = 'dead_letter' THEN
+    SELECT version INTO v_run_version
+    FROM newsroom.story_production_runs
+    WHERE id = v_effect.run_id;
+
+    INSERT INTO newsroom.story_production_audit_events (
+      run_id, event_type, actor_id, from_stage, to_stage, run_version, payload, created_at
+    ) VALUES (
+      v_effect.run_id,
+      'autopilot.outbox_dead_lettered',
+      'system:outbox-worker',
+      'published',
+      'published',
+      COALESCE(v_run_version, 1),
+      jsonb_build_object(
+        'effectId', v_effect.id,
+        'effectType', v_effect.effect_type,
+        'effectKey', v_effect.effect_key,
+        'attempts', v_effect.attempts,
+        'error', p_error
+      ),
+      p_now
+    );
+  END IF;
+
   RETURN to_jsonb(v_effect);
+END;
+$$;
+
+-- Durable Outbox RPC: Cross-run batch claim for scheduled/background recovery worker
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_claim_pending_outbox_batch(
+  p_limit integer DEFAULT 25,
+  p_lease_seconds integer DEFAULT 60,
+  p_now timestamptz DEFAULT now()
+)
+RETURNS SETOF newsroom.story_production_outbox
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+BEGIN
+  RETURN QUERY
+  WITH claimable AS (
+    SELECT id
+    FROM newsroom.story_production_outbox
+    WHERE attempts < max_attempts
+      AND (
+        status IN ('pending', 'failed')
+        OR (status = 'claimed' AND (lease_expires_at IS NULL OR lease_expires_at <= p_now))
+      )
+    ORDER BY created_at ASC, effect_type ASC, id ASC
+    LIMIT GREATEST(1, LEAST(COALESCE(p_limit, 25), 200))
+    FOR UPDATE SKIP LOCKED
+  )
+  UPDATE newsroom.story_production_outbox o
+  SET
+    status = 'claimed',
+    attempts = o.attempts + 1,
+    lease_expires_at = p_now + (p_lease_seconds || ' seconds')::interval,
+    updated_at = p_now
+  FROM claimable c
+  WHERE o.id = c.id
+  RETURNING o.*;
+END;
+$$;
+
+-- Durable Outbox RPC: Manual requeue of dead-letter or failed outbox entry
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_requeue_outbox_effect(
+  p_effect_id uuid,
+  p_actor_id text,
+  p_now timestamptz DEFAULT now()
+)
+RETURNS jsonb
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+DECLARE
+  v_effect newsroom.story_production_outbox%ROWTYPE;
+  v_run_version integer;
+BEGIN
+  UPDATE newsroom.story_production_outbox
+  SET
+    status = 'pending',
+    attempts = 0,
+    last_error = NULL,
+    lease_expires_at = NULL,
+    updated_at = p_now
+  WHERE id = p_effect_id
+    AND status IN ('dead_letter', 'failed')
+  RETURNING * INTO v_effect;
+
+  IF NOT FOUND THEN
+    RETURN NULL;
+  END IF;
+
+  SELECT version INTO v_run_version
+  FROM newsroom.story_production_runs
+  WHERE id = v_effect.run_id;
+
+  INSERT INTO newsroom.story_production_audit_events (
+    run_id, event_type, actor_id, from_stage, to_stage, run_version, payload, created_at
+  ) VALUES (
+    v_effect.run_id,
+    'autopilot.outbox_requeued',
+    p_actor_id,
+    'published',
+    'published',
+    COALESCE(v_run_version, 1),
+    jsonb_build_object(
+      'effectId', v_effect.id,
+      'effectType', v_effect.effect_type,
+      'effectKey', v_effect.effect_key
+    ),
+    p_now
+  );
+
+  RETURN to_jsonb(v_effect);
+END;
+$$;
+
+-- Durable Consumer Deduplication RPC: Returns true only on first consumption per (consumer_name, effect_key)
+CREATE OR REPLACE FUNCTION newsroom.fn_autopilot_record_consumer_receipt(
+  p_consumer_name text,
+  p_effect_key text,
+  p_run_id uuid DEFAULT NULL,
+  p_now timestamptz DEFAULT now()
+)
+RETURNS boolean
+LANGUAGE plpgsql
+SECURITY DEFINER
+SET search_path TO 'pg_catalog', 'newsroom', 'public', 'pg_temp'
+AS $$
+BEGIN
+  INSERT INTO newsroom.story_production_outbox_consumptions (
+    consumer_name, effect_key, run_id, consumed_at
+  ) VALUES (
+    p_consumer_name, p_effect_key, p_run_id, p_now
+  )
+  ON CONFLICT (consumer_name, effect_key) DO NOTHING;
+
+  RETURN FOUND;
 END;
 $$;
 
@@ -442,3 +605,12 @@ GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_complete_outbox_effect(uuid, tim
 
 REVOKE ALL ON FUNCTION newsroom.fn_autopilot_fail_outbox_effect(uuid, text, timestamptz) FROM PUBLIC, anon, authenticated;
 GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_fail_outbox_effect(uuid, text, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_claim_pending_outbox_batch(integer, integer, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_claim_pending_outbox_batch(integer, integer, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_requeue_outbox_effect(uuid, text, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_requeue_outbox_effect(uuid, text, timestamptz) TO service_role;
+
+REVOKE ALL ON FUNCTION newsroom.fn_autopilot_record_consumer_receipt(text, text, uuid, timestamptz) FROM PUBLIC, anon, authenticated;
+GRANT EXECUTE ON FUNCTION newsroom.fn_autopilot_record_consumer_receipt(text, text, uuid, timestamptz) TO service_role;

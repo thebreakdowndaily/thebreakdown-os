@@ -104,7 +104,7 @@ export class AutopilotPersistenceError extends Error {
 
 export type AutopilotOutboxEffectType = 'event_bus_story_published' | 'isr_revalidate_paths';
 
-export type AutopilotOutboxStatus = 'pending' | 'claimed' | 'completed' | 'failed';
+export type AutopilotOutboxStatus = 'pending' | 'claimed' | 'completed' | 'failed' | 'dead_letter';
 
 export interface AutopilotOutboxEntry {
   id: string;
@@ -148,8 +148,19 @@ export interface TopicAutopilotStore {
     runId: string,
     options?: { leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]>;
+  claimPendingOutboxBatch?(
+    options?: { limit?: number; leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]>;
   completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined>;
   failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
+  listDeadLetterOutboxEffects?(limit?: number): Promise<AutopilotOutboxEntry[]>;
+  requeueOutboxEffect?(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
+  recordConsumerReceipt?(
+    consumerName: string,
+    effectKey: string,
+    runId?: string,
+    now?: Date,
+  ): Promise<boolean>;
 }
 
 /** In-memory adapter for unit tests only. */
@@ -157,6 +168,7 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
   private readonly runs = new Map<string, StoryProductionRun>();
   private readonly events = new Map<string, AutopilotAuditEvent[]>();
   private readonly outbox = new Map<string, AutopilotOutboxEntry[]>();
+  private readonly consumptions = new Set<string>();
 
   async getById(id: string): Promise<StoryProductionRun | undefined> {
     const r = this.runs.get(id);
@@ -294,16 +306,102 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
 
   async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
     const ts = (now ?? new Date()).toISOString();
-    for (const box of this.outbox.values()) {
+    for (const [runId, box] of this.outbox.entries()) {
       const entry = box.find((e) => e.id === effectId);
       if (!entry) continue;
-      entry.status = 'failed';
+      entry.status = entry.attempts >= entry.maxAttempts ? 'dead_letter' : 'failed';
       entry.lastError = error;
       entry.leaseExpiresAt = undefined;
       entry.updatedAt = ts;
+      if (entry.status === 'dead_letter') {
+        const list = this.events.get(runId) ?? [];
+        list.push({
+          id: crypto.randomUUID(),
+          runId,
+          eventType: 'autopilot.outbox_dead_lettered',
+          actorId: 'system:outbox-worker',
+          fromStage: 'published',
+          toStage: 'published',
+          runVersion: this.runs.get(runId)?.version ?? 1,
+          payload: { effectId: entry.id, effectType: entry.effectType, attempts: entry.attempts, error },
+          createdAt: ts,
+        });
+        this.events.set(runId, list);
+      }
       return { ...entry };
     }
     return undefined;
+  }
+
+  async claimPendingOutboxBatch(
+    options?: { limit?: number; leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const limit = Math.max(1, Math.min(options?.limit ?? 25, 200));
+    const claimed: AutopilotOutboxEntry[] = [];
+    for (const box of this.outbox.values()) {
+      for (const entry of box) {
+        if (claimed.length >= limit) return claimed;
+        if (entry.attempts >= entry.maxAttempts) continue;
+        const expired = entry.status === 'claimed' && (!entry.leaseExpiresAt || Date.parse(entry.leaseExpiresAt) <= nowMs);
+        if (entry.status === 'pending' || entry.status === 'failed' || expired) {
+          entry.status = 'claimed';
+          entry.attempts += 1;
+          entry.leaseExpiresAt = leaseIso;
+          entry.updatedAt = nowIso;
+          claimed.push({ ...entry });
+        }
+      }
+    }
+    return claimed;
+  }
+
+  async listDeadLetterOutboxEffects(limit = 50): Promise<AutopilotOutboxEntry[]> {
+    const res: AutopilotOutboxEntry[] = [];
+    for (const box of this.outbox.values()) {
+      for (const entry of box) {
+        if (entry.status === 'dead_letter') res.push({ ...entry });
+      }
+    }
+    return res.slice(0, limit);
+  }
+
+  async requeueOutboxEffect(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const ts = (now ?? new Date()).toISOString();
+    for (const [runId, box] of this.outbox.entries()) {
+      const entry = box.find((e) => e.id === effectId && (e.status === 'dead_letter' || e.status === 'failed'));
+      if (!entry) continue;
+      entry.status = 'pending';
+      entry.attempts = 0;
+      entry.lastError = undefined;
+      entry.leaseExpiresAt = undefined;
+      entry.updatedAt = ts;
+      const list = this.events.get(runId) ?? [];
+      list.push({
+        id: crypto.randomUUID(),
+        runId,
+        eventType: 'autopilot.outbox_requeued',
+        actorId,
+        fromStage: 'published',
+        toStage: 'published',
+        runVersion: this.runs.get(runId)?.version ?? 1,
+        payload: { effectId: entry.id, effectType: entry.effectType, effectKey: entry.effectKey },
+        createdAt: ts,
+      });
+      this.events.set(runId, list);
+      return { ...entry };
+    }
+    return undefined;
+  }
+
+  async recordConsumerReceipt(consumerName: string, effectKey: string): Promise<boolean> {
+    const k = `${consumerName}::${effectKey}`;
+    if (this.consumptions.has(k)) return false;
+    this.consumptions.add(k);
+    return true;
   }
 }
 
@@ -315,16 +413,18 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     runs: StoryProductionRun[];
     events: AutopilotAuditEvent[];
     outbox: AutopilotOutboxEntry[];
+    consumptions: Array<{ consumerName: string; effectKey: string; runId?: string; consumedAt: string }>;
   } {
-    if (!fs.existsSync(this.filePath)) return { runs: [], events: [], outbox: [] };
+    if (!fs.existsSync(this.filePath)) return { runs: [], events: [], outbox: [], consumptions: [] };
     const raw = fs.readFileSync(this.filePath, 'utf8').trim();
-    if (!raw) return { runs: [], events: [], outbox: [] };
+    if (!raw) return { runs: [], events: [], outbox: [], consumptions: [] };
     const parsed = JSON.parse(raw);
-    if (Array.isArray(parsed)) return { runs: parsed as StoryProductionRun[], events: [], outbox: [] };
+    if (Array.isArray(parsed)) return { runs: parsed as StoryProductionRun[], events: [], outbox: [], consumptions: [] };
     return {
       runs: Array.isArray(parsed.runs) ? (parsed.runs as StoryProductionRun[]) : [],
       events: Array.isArray(parsed.events) ? (parsed.events as AutopilotAuditEvent[]) : [],
       outbox: Array.isArray(parsed.outbox) ? (parsed.outbox as AutopilotOutboxEntry[]) : [],
+      consumptions: Array.isArray(parsed.consumptions) ? parsed.consumptions : [],
     };
   }
 
@@ -332,6 +432,7 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     runs: StoryProductionRun[];
     events: AutopilotAuditEvent[];
     outbox: AutopilotOutboxEntry[];
+    consumptions: Array<{ consumerName: string; effectKey: string; runId?: string; consumedAt: string }>;
   }): void {
     const dir = path.dirname(this.filePath);
     fs.mkdirSync(dir, { recursive: true });
@@ -474,12 +575,102 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     const entry = state.outbox.find((e) => e.id === effectId);
     if (!entry) return undefined;
     const ts = (now ?? new Date()).toISOString();
-    entry.status = 'failed';
+    entry.status = entry.attempts >= entry.maxAttempts ? 'dead_letter' : 'failed';
     entry.lastError = error;
     entry.leaseExpiresAt = undefined;
     entry.updatedAt = ts;
+    if (entry.status === 'dead_letter') {
+      const run = state.runs.find((r) => r.id === entry.runId);
+      state.events.push({
+        id: crypto.randomUUID(),
+        runId: entry.runId,
+        eventType: 'autopilot.outbox_dead_lettered',
+        actorId: 'system:outbox-worker',
+        fromStage: 'published',
+        toStage: 'published',
+        runVersion: run?.version ?? 1,
+        payload: { effectId: entry.id, effectType: entry.effectType, attempts: entry.attempts, error },
+        createdAt: ts,
+      });
+    }
     this.writeState(state);
     return { ...entry };
+  }
+
+  async claimPendingOutboxBatch(
+    options?: { limit?: number; leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const state = this.readState();
+    const now = options?.now ?? new Date();
+    const nowMs = now.getTime();
+    const nowIso = now.toISOString();
+    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const limit = Math.max(1, Math.min(options?.limit ?? 25, 200));
+    const claimed: AutopilotOutboxEntry[] = [];
+    for (const entry of state.outbox) {
+      if (claimed.length >= limit) break;
+      if (entry.attempts >= entry.maxAttempts) continue;
+      const expired = entry.status === 'claimed' && (!entry.leaseExpiresAt || Date.parse(entry.leaseExpiresAt) <= nowMs);
+      if (entry.status === 'pending' || entry.status === 'failed' || expired) {
+        entry.status = 'claimed';
+        entry.attempts += 1;
+        entry.leaseExpiresAt = leaseIso;
+        entry.updatedAt = nowIso;
+        claimed.push({ ...entry });
+      }
+    }
+    this.writeState(state);
+    return claimed;
+  }
+
+  async listDeadLetterOutboxEffects(limit = 50): Promise<AutopilotOutboxEntry[]> {
+    return this.readState().outbox.filter((e) => e.status === 'dead_letter').slice(0, limit);
+  }
+
+  async requeueOutboxEffect(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const state = this.readState();
+    const entry = state.outbox.find((e) => e.id === effectId && (e.status === 'dead_letter' || e.status === 'failed'));
+    if (!entry) return undefined;
+    const ts = (now ?? new Date()).toISOString();
+    entry.status = 'pending';
+    entry.attempts = 0;
+    entry.lastError = undefined;
+    entry.leaseExpiresAt = undefined;
+    entry.updatedAt = ts;
+    const run = state.runs.find((r) => r.id === entry.runId);
+    state.events.push({
+      id: crypto.randomUUID(),
+      runId: entry.runId,
+      eventType: 'autopilot.outbox_requeued',
+      actorId,
+      fromStage: 'published',
+      toStage: 'published',
+      runVersion: run?.version ?? 1,
+      payload: { effectId: entry.id, effectType: entry.effectType, effectKey: entry.effectKey },
+      createdAt: ts,
+    });
+    this.writeState(state);
+    return { ...entry };
+  }
+
+  async recordConsumerReceipt(
+    consumerName: string,
+    effectKey: string,
+    runId?: string,
+    now?: Date,
+  ): Promise<boolean> {
+    const state = this.readState();
+    if (state.consumptions.some((c) => c.consumerName === consumerName && c.effectKey === effectKey)) {
+      return false;
+    }
+    state.consumptions.push({
+      consumerName,
+      effectKey,
+      runId,
+      consumedAt: (now ?? new Date()).toISOString(),
+    });
+    this.writeState(state);
+    return true;
   }
 }
 
@@ -767,6 +958,62 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       });
     if (error) throw new AutopilotPersistenceError(`failOutboxEffect failed: ${error.message}`);
     return data ? this.mapOutboxRow(data) : undefined;
+  }
+
+  async claimPendingOutboxBatch(
+    options?: { limit?: number; leaseSeconds?: number; now?: Date },
+  ): Promise<AutopilotOutboxEntry[]> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_claim_pending_outbox_batch', {
+        p_limit: options?.limit ?? 25,
+        p_lease_seconds: options?.leaseSeconds ?? 60,
+        p_now: (options?.now ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`claimPendingOutboxBatch failed: ${error.message}`);
+    return (Array.isArray(data) ? data : []).map((r: any) => this.mapOutboxRow(r));
+  }
+
+  async listDeadLetterOutboxEffects(limit = 50): Promise<AutopilotOutboxEntry[]> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .from('story_production_outbox')
+      .select('*')
+      .eq('status', 'dead_letter')
+      .order('updated_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new AutopilotPersistenceError(`listDeadLetterOutboxEffects failed: ${error.message}`);
+    return (data ?? []).map((r: any) => this.mapOutboxRow(r));
+  }
+
+  async requeueOutboxEffect(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_requeue_outbox_effect', {
+        p_effect_id: effectId,
+        p_actor_id: actorId,
+        p_now: (now ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`requeueOutboxEffect failed: ${error.message}`);
+    return data ? this.mapOutboxRow(data) : undefined;
+  }
+
+  async recordConsumerReceipt(
+    consumerName: string,
+    effectKey: string,
+    runId?: string,
+    now?: Date,
+  ): Promise<boolean> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_record_consumer_receipt', {
+        p_consumer_name: consumerName,
+        p_effect_key: effectKey,
+        p_run_id: runId ?? null,
+        p_now: (now ?? new Date()).toISOString(),
+      });
+    if (error) throw new AutopilotPersistenceError(`recordConsumerReceipt failed: ${error.message}`);
+    return Boolean(data);
   }
 }
 
@@ -1263,6 +1510,89 @@ export async function dispatchDurableOutboxEffects(
 
   const refreshed = await store.getById(run.id);
   return refreshed ?? run;
+}
+
+export interface OutboxRecoverySummary {
+  claimed: number;
+  completed: number;
+  failed: number;
+  deadLettered: number;
+}
+
+/**
+ * Recoverable background/cron outbox sweeper.
+ * Claims pending, retryable-failed, and lease-expired outbox entries across all runs
+ * independently of user approval requests.
+ */
+export async function recoverPendingAutopilotOutbox(
+  storyRepo: StoryService,
+  store: TopicAutopilotStore,
+  options: {
+    limit?: number;
+    leaseSeconds?: number;
+    now?: Date;
+    dispatchEffect?: AutopilotApproveOptions['dispatchEffect'];
+  } = {},
+): Promise<OutboxRecoverySummary> {
+  if (!store.claimPendingOutboxBatch) {
+    throw new AutopilotPersistenceError('Store does not implement claimPendingOutboxBatch.');
+  }
+
+  const claimed = await store.claimPendingOutboxBatch({
+    limit: options.limit ?? 25,
+    leaseSeconds: options.leaseSeconds ?? 60,
+    now: options.now,
+  });
+
+  let completed = 0;
+  let failed = 0;
+  let deadLettered = 0;
+
+  for (const effect of claimed) {
+    try {
+      const story = await storyRepo.getStory(effect.storyId);
+      if (!story) {
+        const res = await store.failOutboxEffect(
+          effect.id,
+          `Story '${effect.storyId}' not found for outbox recovery.`,
+          options.now,
+        );
+        if (res?.status === 'dead_letter') deadLettered++;
+        else failed++;
+        continue;
+      }
+
+      const systemPrincipal: Principal = {
+        userId: String(effect.payload?.publisherId ?? 'system:outbox-worker'),
+        email: 'outbox-worker@thebreakdown.in',
+        name: 'Autopilot Outbox Worker',
+        role: 'editor',
+        isSuperAdmin: false,
+        status: 'active',
+        organizationId: null,
+      };
+
+      if (options.dispatchEffect) {
+        await options.dispatchEffect(effect, story, systemPrincipal, undefined);
+      } else {
+        await defaultDispatchOutboxEffect(effect, story, systemPrincipal, undefined);
+      }
+      await store.completeOutboxEffect(effect.id, options.now);
+      completed++;
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      const res = await store.failOutboxEffect(effect.id, reason, options.now);
+      if (res?.status === 'dead_letter') deadLettered++;
+      else failed++;
+    }
+  }
+
+  return {
+    claimed: claimed.length,
+    completed,
+    failed,
+    deadLettered,
+  };
 }
 
 /**

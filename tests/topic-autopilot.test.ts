@@ -15,6 +15,7 @@ import {
 } from '@/services/editorial/topic-autopilot';
 import { handleAutopilotPost } from '@/app/api/v2/newsroom/autopilot/route';
 import { handleAutopilotApprovePost } from '@/app/api/v2/newsroom/autopilot/[id]/approve/route';
+import { handleAutopilotOutboxRecoverGet } from '@/app/api/v2/newsroom/autopilot/outbox/recover/route';
 import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
@@ -1078,6 +1079,115 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       expect(replayD.decision.httpStatus).toBe(409);
     } finally {
       if (fs.existsSync(fileD)) fs.unlinkSync(fileD);
+    }
+  });
+
+  it('enforces CRON_SECRET on outbox recovery route and recovers dead-lettered entries after requeue', async () => {
+    const prevSecret = process.env.CRON_SECRET;
+    try {
+      delete process.env.CRON_SECRET;
+      const reqNoAuth = new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot/outbox/recover');
+      expect((await handleAutopilotOutboxRecoverGet(reqNoAuth)).status).toBe(500);
+
+      process.env.CRON_SECRET = 'test-cron-secret';
+      expect((await handleAutopilotOutboxRecoverGet(reqNoAuth)).status).toBe(401);
+
+      const store = new InMemoryTopicAutopilotStore();
+      const storyRepo = new MemoryStoryService();
+      const nowIso = new Date().toISOString();
+      const runId = '77777777-7777-4777-8777-777777777777';
+      await storyRepo.saveStory({
+        id: 'story-cron-1',
+        title: 'Cron Recovery',
+        slug: 'cron-recovery',
+        headline: 'Cron Recovery',
+        summary: 'Summary',
+        heroImage: '/images/stories/test.webp',
+        author: 'editor-1',
+        category: 'economy',
+        status: 'review',
+        publicationStatus: 'draft',
+        storyType: 'standard',
+        evidenceScore: 80,
+        readingTime: 2,
+        publishedAt: '',
+        createdAt: nowIso,
+        updatedAt: nowIso,
+        tags: ['economy'],
+        blocks: [{ id: 'b1', type: 'paragraph', data: { text: 'Body' } }],
+        sources: [],
+        claims: [],
+        timeline: [],
+        faq: [],
+        charts: [],
+        relatedStoryIds: [],
+        relatedEntityIds: [],
+        relatedTopicIds: [],
+      });
+      await store.claimOrCreateRun(
+        {
+          id: runId,
+          idempotencyKey: 'cron-idem-1',
+          topic: 'Cron Recovery',
+          storyType: 'standard',
+          category: 'economy',
+          requestedBy: 'editor-1',
+          stage: 'publishing',
+          version: 1,
+          attempts: 1,
+          storyId: 'story-cron-1',
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId,
+          eventType: 'autopilot.publishing_claimed',
+          actorId: 'editor-1',
+          fromStage: 'awaiting_human_approval',
+          toStage: 'publishing',
+          createdAt: nowIso,
+        },
+      );
+      await store.transitionRun(
+        runId,
+        1,
+        { stage: 'published', publishedAt: nowIso },
+        {
+          runId,
+          eventType: 'autopilot.published',
+          actorId: 'editor-1',
+          fromStage: 'publishing',
+          toStage: 'published',
+          createdAt: nowIso,
+        },
+        [
+          {
+            storyId: 'story-cron-1',
+            effectType: 'isr_revalidate_paths',
+            effectKey: `autopilot:${runId}:isr_revalidate_paths:story-cron-1`,
+            payload: { paths: ['/'] },
+          },
+        ],
+      );
+
+      const reqAuthed = new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot/outbox/recover', {
+        headers: { authorization: 'Bearer test-cron-secret' },
+      });
+      const res200 = await handleAutopilotOutboxRecoverGet(reqAuthed, {
+        getStore: () => store,
+        getStoryRepo: async () => storyRepo,
+      });
+      expect(res200.status).toBe(200);
+      const body = await res200.json();
+      expect(body.claimed).toBe(1);
+      expect(body.completed).toBe(1);
+      expect((await store.getById(runId))?.postEffectsCompletedAt).toBeDefined();
+    } finally {
+      if (prevSecret === undefined) delete process.env.CRON_SECRET;
+      else process.env.CRON_SECRET = prevSecret;
     }
   });
 });
