@@ -826,15 +826,28 @@ async function runDirectDatabaseTests() {
             }
             if (fnName === 'fn_autopilot_complete_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
-                [params.p_effect_id, params.p_completed_at],
+                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::uuid,$3::timestamptz,$4::integer,$5::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_completed_at,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
             if (fnName === 'fn_autopilot_fail_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
-                [params.p_effect_id, params.p_error, params.p_now],
+                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2::uuid,$3,$4::timestamptz,$5::integer,$6::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_error,
+                  params.p_now,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
@@ -1252,23 +1265,25 @@ async function runDirectDatabaseTests() {
       },
       buildPublicationOutboxEffects(pgLeaseRunId, pgStory, editorPrincipal),
     );
-    // Claim with 0-second lease (immediately expired) & simulate crash after eventBus.publish before completeOutboxEffect
+    // Claim with 1-second lease in the past (expired at Date.now()) & simulate crash after eventBus.publishAsync before completeOutboxEffect
     const expiredClaim = await pgAutopilotStore.claimOutboxEffects(pgLeaseRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
     eventBus.clear();
     let busDeliveries = 0;
     const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
-    eventBus.publish({
+    await eventBus.publishAsync({
       type: 'story:published',
       idempotencyKey: expiredClaim.find((e) => e.effectType === 'event_bus_story_published')!.effectKey,
       payload: { storyId: pgStory.id },
     });
     // Restarted dispatcher re-claims expired lease & EventBus deduplicates same idempotencyKey
     const leaseRunObj = (await restartedPgStore2.getById(pgLeaseRunId))!;
-    const leaseRecovered = await dispatchDurableOutboxEffects(leaseRunObj, pgStory, editorPrincipal, restartedPgStore2, undefined);
+    const leaseRecovered = await dispatchDurableOutboxEffects(leaseRunObj, pgStory, editorPrincipal, restartedPgStore2, undefined, {
+      revalidatePath: () => {},
+    });
     unsubBus();
     assert(
       busDeliveries === 1 && leaseRecovered.postEffectsCompletedAt !== undefined,
@@ -1398,7 +1413,9 @@ async function runDirectDatabaseTests() {
       getStory: storyRepoPg.getStory.bind(storyRepoPg),
       saveStory: async () => { reconSaveCalls++; },
     } as unknown as InstanceType<typeof MemoryStoryService>;
-    const reconRes = await approveAndPublishAutopilotRun(pgReconRunId, editorPrincipal, spiedReconRepo, restartedPgStore2);
+    const reconRes = await approveAndPublishAutopilotRun(pgReconRunId, editorPrincipal, spiedReconRepo, restartedPgStore2, {
+      revalidatePath: () => {},
+    });
     const reconOutbox = await restartedPgStore2.getOutboxEffects(pgReconRunId);
     assert(
       reconSaveCalls === 0 &&
@@ -1513,7 +1530,7 @@ async function runDirectDatabaseTests() {
       if (firstTime) businessEffects++;
     });
     const claimed1 = await pgAutopilotStore.claimOutboxEffects(restartRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     const ev1 = claimed1.find((e) => e.effectType === 'event_bus_story_published')!;
@@ -1617,7 +1634,11 @@ async function runDirectDatabaseTests() {
       `Issue #156 Ops Concurrency: concurrent batch claims yielded exactly 1 owner (${cA.length} + ${cB.length})`,
     );
     const dlqEntry = cA[0] ?? cB[0];
-    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1');
+    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1', undefined, {
+      leaseToken: dlqEntry.leaseToken,
+      expectedAttempts: dlqEntry.attempts,
+      expectedGeneration: dlqEntry.claimGeneration,
+    });
 
     // Exhaust remaining 4 attempts (total 5) -> transitions to dead_letter + audit event
     for (let attempt = 2; attempt <= 5; attempt++) {

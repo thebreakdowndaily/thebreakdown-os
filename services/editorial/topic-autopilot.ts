@@ -107,6 +107,28 @@ export type AutopilotOutboxEffectType = 'event_bus_story_published' | 'isr_reval
 
 export type AutopilotOutboxStatus = 'pending' | 'claimed' | 'completed' | 'failed' | 'dead_letter';
 
+export const MIN_OUTBOX_LEASE_SECONDS = 1;
+export const DEFAULT_OUTBOX_LEASE_SECONDS = 60;
+export const MAX_OUTBOX_LEASE_SECONDS = 3600;
+
+export function normalizeOutboxLeaseSeconds(leaseSeconds?: number | null): number {
+  if (leaseSeconds === undefined || leaseSeconds === null) {
+    return DEFAULT_OUTBOX_LEASE_SECONDS;
+  }
+  if (!Number.isInteger(leaseSeconds) || leaseSeconds < MIN_OUTBOX_LEASE_SECONDS || leaseSeconds > MAX_OUTBOX_LEASE_SECONDS) {
+    throw new AutopilotPersistenceError(
+      `Invalid outbox lease duration: ${leaseSeconds} (must be an integer between ${MIN_OUTBOX_LEASE_SECONDS} and ${MAX_OUTBOX_LEASE_SECONDS} seconds).`,
+    );
+  }
+  return leaseSeconds;
+}
+
+export interface OutboxLeaseFencing {
+  leaseToken?: string;
+  expectedAttempts?: number;
+  expectedGeneration?: number;
+}
+
 export interface AutopilotOutboxEntry {
   id: string;
   runId: string;
@@ -118,6 +140,8 @@ export interface AutopilotOutboxEntry {
   attempts: number;
   maxAttempts: number;
   leaseExpiresAt?: string;
+  leaseToken?: string;
+  claimGeneration?: number;
   lastError?: string;
   completedAt?: string;
   createdAt: string;
@@ -152,8 +176,17 @@ export interface TopicAutopilotStore {
   claimPendingOutboxBatch?(
     options?: { limit?: number; leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]>;
-  completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined>;
-  failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
+  completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined>;
+  failOutboxEffect(
+    effectId: string,
+    error: string,
+    now?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined>;
   listDeadLetterOutboxEffects?(limit?: number): Promise<AutopilotOutboxEntry[]>;
   requeueOutboxEffect?(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
   recordConsumerReceipt?(
@@ -263,10 +296,11 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     runId: string,
     options?: { leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]> {
+    const leaseSec = normalizeOutboxLeaseSeconds(options?.leaseSeconds);
     const now = options?.now ?? new Date();
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
-    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const leaseIso = new Date(nowMs + leaseSec * 1000).toISOString();
     const box = this.outbox.get(runId) ?? [];
     const claimed: AutopilotOutboxEntry[] = [];
     for (const entry of box) {
@@ -275,6 +309,8 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
       if (entry.status === 'pending' || entry.status === 'failed' || expired) {
         entry.status = 'claimed';
         entry.attempts += 1;
+        entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+        entry.leaseToken = crypto.randomUUID();
         entry.leaseExpiresAt = leaseIso;
         entry.updatedAt = nowIso;
         claimed.push({ ...entry });
@@ -283,14 +319,30 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return claimed;
   }
 
-  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
-    const ts = (completedAt ?? new Date()).toISOString();
+  private matchesFencing(entry: AutopilotOutboxEntry, nowMs: number, fencing?: OutboxLeaseFencing): boolean {
+    if (entry.status !== 'claimed') return false;
+    if (!entry.leaseExpiresAt || Date.parse(entry.leaseExpiresAt) <= nowMs) return false;
+    if (entry.leaseToken && fencing?.leaseToken !== entry.leaseToken) return false;
+    if (fencing?.expectedAttempts !== undefined && entry.attempts !== fencing.expectedAttempts) return false;
+    if (fencing?.expectedGeneration !== undefined && entry.claimGeneration !== fencing.expectedGeneration) return false;
+    return true;
+  }
+
+  async completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const now = completedAt ?? new Date();
+    const ts = now.toISOString();
     for (const [runId, box] of this.outbox.entries()) {
       const entry = box.find((e) => e.id === effectId);
       if (!entry) continue;
+      if (!this.matchesFencing(entry, now.getTime(), fencing)) return undefined;
       entry.status = 'completed';
       entry.completedAt = ts;
       entry.leaseExpiresAt = undefined;
+      entry.leaseToken = undefined;
       entry.lastError = undefined;
       entry.updatedAt = ts;
       if (box.every((e) => e.status === 'completed')) {
@@ -305,14 +357,22 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return undefined;
   }
 
-  async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
-    const ts = (now ?? new Date()).toISOString();
+  async failOutboxEffect(
+    effectId: string,
+    error: string,
+    now?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const nowDate = now ?? new Date();
+    const ts = nowDate.toISOString();
     for (const [runId, box] of this.outbox.entries()) {
       const entry = box.find((e) => e.id === effectId);
       if (!entry) continue;
+      if (!this.matchesFencing(entry, nowDate.getTime(), fencing)) return undefined;
       entry.status = entry.attempts >= entry.maxAttempts ? 'dead_letter' : 'failed';
       entry.lastError = error;
       entry.leaseExpiresAt = undefined;
+      entry.leaseToken = undefined;
       entry.updatedAt = ts;
       if (entry.status === 'dead_letter') {
         const list = this.events.get(runId) ?? [];
@@ -337,10 +397,11 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
   async claimPendingOutboxBatch(
     options?: { limit?: number; leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]> {
+    const leaseSec = normalizeOutboxLeaseSeconds(options?.leaseSeconds);
     const now = options?.now ?? new Date();
     const nowMs = now.getTime();
     const nowIso = now.toISOString();
-    const leaseIso = new Date(nowMs + (options?.leaseSeconds ?? 60) * 1000).toISOString();
+    const leaseIso = new Date(nowMs + leaseSec * 1000).toISOString();
     const limit = Math.max(1, Math.min(options?.limit ?? 25, 200));
     const claimed: AutopilotOutboxEntry[] = [];
     for (const box of this.outbox.values()) {
@@ -351,6 +412,8 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
         if (entry.status === 'pending' || entry.status === 'failed' || expired) {
           entry.status = 'claimed';
           entry.attempts += 1;
+          entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+          entry.leaseToken = crypto.randomUUID();
           entry.leaseExpiresAt = leaseIso;
           entry.updatedAt = nowIso;
           claimed.push({ ...entry });
@@ -905,6 +968,8 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       attempts: r.attempts,
       maxAttempts: r.max_attempts,
       leaseExpiresAt: r.lease_expires_at ?? undefined,
+      leaseToken: r.lease_token ?? undefined,
+      claimGeneration: r.claim_generation ?? 0,
       lastError: r.last_error ?? undefined,
       completedAt: r.completed_at ?? undefined,
       createdAt: r.created_at,
@@ -927,35 +992,57 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     runId: string,
     options?: { leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]> {
+    const leaseSec = normalizeOutboxLeaseSeconds(options?.leaseSeconds);
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_claim_outbox_effects', {
         p_run_id: runId,
-        p_lease_seconds: options?.leaseSeconds ?? 60,
+        p_lease_seconds: leaseSec,
         p_now: (options?.now ?? new Date()).toISOString(),
       });
     if (error) throw new AutopilotPersistenceError(`claimOutboxEffects failed: ${error.message}`);
     return (Array.isArray(data) ? data : []).map((r: any) => this.mapOutboxRow(r));
   }
 
-  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    if (!fencing?.leaseToken) {
+      throw new AutopilotPersistenceError('completeOutboxEffect requires a valid leaseToken.');
+    }
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_complete_outbox_effect', {
         p_effect_id: effectId,
+        p_lease_token: fencing.leaseToken,
         p_completed_at: (completedAt ?? new Date()).toISOString(),
+        p_expected_attempts: fencing.expectedAttempts ?? null,
+        p_expected_generation: fencing.expectedGeneration ?? null,
       });
     if (error) throw new AutopilotPersistenceError(`completeOutboxEffect failed: ${error.message}`);
     return data ? this.mapOutboxRow(data) : undefined;
   }
 
-  async failOutboxEffect(effectId: string, errMsg: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async failOutboxEffect(
+    effectId: string,
+    errMsg: string,
+    now?: Date,
+    fencing?: OutboxLeaseFencing,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    if (!fencing?.leaseToken) {
+      throw new AutopilotPersistenceError('failOutboxEffect requires a valid leaseToken.');
+    }
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_fail_outbox_effect', {
         p_effect_id: effectId,
+        p_lease_token: fencing.leaseToken,
         p_error: errMsg,
         p_now: (now ?? new Date()).toISOString(),
+        p_expected_attempts: fencing.expectedAttempts ?? null,
+        p_expected_generation: fencing.expectedGeneration ?? null,
       });
     if (error) throw new AutopilotPersistenceError(`failOutboxEffect failed: ${error.message}`);
     return data ? this.mapOutboxRow(data) : undefined;
@@ -964,11 +1051,12 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
   async claimPendingOutboxBatch(
     options?: { limit?: number; leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]> {
+    const leaseSec = normalizeOutboxLeaseSeconds(options?.leaseSeconds);
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_claim_pending_outbox_batch', {
         p_limit: options?.limit ?? 25,
-        p_lease_seconds: options?.leaseSeconds ?? 60,
+        p_lease_seconds: leaseSec,
         p_now: (options?.now ?? new Date()).toISOString(),
       });
     if (error) throw new AutopilotPersistenceError(`claimPendingOutboxBatch failed: ${error.message}`);
@@ -1494,6 +1582,7 @@ export async function runTopicAutopilot(
 
 export interface AutopilotApproveOptions extends PublicationOptions {
   leaseSeconds?: number;
+  revalidatePath?: (path: string) => void | Promise<void>;
   dispatchEffect?: (
     effect: AutopilotOutboxEntry,
     story: Story,
@@ -1546,9 +1635,14 @@ async function defaultDispatchOutboxEffect(
   story: Story,
   principal: Principal,
   gateResult?: PublicationGateResult,
+  options?: {
+    store?: TopicAutopilotStore;
+    now?: Date;
+    revalidatePath?: (path: string) => void | Promise<void>;
+  },
 ): Promise<void> {
   if (effect.effectType === 'event_bus_story_published') {
-    eventBus.publish({
+    await eventBus.publishAsync({
       type: 'story:published',
       idempotencyKey: effect.effectKey,
       payload: {
@@ -1562,21 +1656,34 @@ async function defaultDispatchOutboxEffect(
         effectKey: effect.effectKey,
       },
     });
+    await options?.store?.recordConsumerReceipt?.(
+      'autopilot:event_bus_story_published',
+      effect.effectKey,
+      effect.runId,
+      options?.now,
+    );
     return;
   }
 
   if (effect.effectType === 'isr_revalidate_paths') {
-    try {
-      const { revalidatePath } = await import('next/cache');
-      const paths = Array.isArray(effect.payload?.paths)
-        ? (effect.payload.paths as string[])
-        : ['/', '/stories', ...(story.slug ? [`/story/${story.slug}`] : [])];
-      for (const p of paths) {
-        revalidatePath(p);
+    const revalidate = options?.revalidatePath ?? (await import('next/cache')).revalidatePath;
+    const paths = Array.isArray(effect.payload?.paths)
+      ? (effect.payload.paths as string[])
+      : ['/', '/stories', ...(story.slug ? [`/story/${story.slug}`] : [])];
+    for (const p of paths) {
+      try {
+        await revalidate(p);
+      } catch (err) {
+        const msg = err instanceof Error ? err.message : String(err);
+        throw new Error(`ISR revalidation failed for path '${p}': ${msg}`);
       }
-    } catch {
-      // In test runners or worker contexts without Next.js request store, revalidatePath is a no-op
     }
+    await options?.store?.recordConsumerReceipt?.(
+      'autopilot:isr_revalidate_paths',
+      effect.effectKey,
+      effect.runId,
+      options?.now,
+    );
   }
 }
 
@@ -1589,25 +1696,39 @@ export async function dispatchDurableOutboxEffects(
   options: AutopilotApproveOptions = {},
 ): Promise<StoryProductionRun> {
   const claimed = await store.claimOutboxEffects(run.id, {
-    leaseSeconds: options.leaseSeconds ?? 60,
+    leaseSeconds: normalizeOutboxLeaseSeconds(options.leaseSeconds),
     now: options.now,
   });
 
+  const failures: string[] = [];
   for (const effect of claimed) {
+    const fencing: OutboxLeaseFencing = {
+      leaseToken: effect.leaseToken,
+      expectedAttempts: effect.attempts,
+      expectedGeneration: effect.claimGeneration,
+    };
     try {
       if (options.dispatchEffect) {
         await options.dispatchEffect(effect, story, principal, gateResult);
       } else if (options.executeEffects) {
         await options.executeEffects(story, principal, gateResult, effect.effectKey);
       } else {
-        await defaultDispatchOutboxEffect(effect, story, principal, gateResult);
+        await defaultDispatchOutboxEffect(effect, story, principal, gateResult, {
+          store,
+          now: options.now,
+          revalidatePath: options.revalidatePath,
+        });
       }
-      await store.completeOutboxEffect(effect.id);
+      await store.completeOutboxEffect(effect.id, options.now, fencing);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      await store.failOutboxEffect(effect.id, reason);
-      throw new AutopilotPersistenceError(`Outbox effect '${effect.effectType}' failed: ${reason}`);
+      await store.failOutboxEffect(effect.id, reason, options.now, fencing);
+      failures.push(`Outbox effect '${effect.effectType}' failed: ${reason}`);
     }
+  }
+
+  if (failures.length > 0) {
+    throw new AutopilotPersistenceError(failures.join('; '));
   }
 
   const refreshed = await store.getById(run.id);
@@ -1633,6 +1754,7 @@ export async function recoverPendingAutopilotOutbox(
     limit?: number;
     leaseSeconds?: number;
     now?: Date;
+    revalidatePath?: (path: string) => void | Promise<void>;
     dispatchEffect?: AutopilotApproveOptions['dispatchEffect'];
   } = {},
 ): Promise<OutboxRecoverySummary> {
@@ -1642,7 +1764,7 @@ export async function recoverPendingAutopilotOutbox(
 
   const claimed = await store.claimPendingOutboxBatch({
     limit: options.limit ?? 25,
-    leaseSeconds: options.leaseSeconds ?? 60,
+    leaseSeconds: normalizeOutboxLeaseSeconds(options.leaseSeconds),
     now: options.now,
   });
 
@@ -1651,6 +1773,11 @@ export async function recoverPendingAutopilotOutbox(
   let deadLettered = 0;
 
   for (const effect of claimed) {
+    const fencing: OutboxLeaseFencing = {
+      leaseToken: effect.leaseToken,
+      expectedAttempts: effect.attempts,
+      expectedGeneration: effect.claimGeneration,
+    };
     try {
       const story = await storyRepo.getStory(effect.storyId);
       if (!story) {
@@ -1658,6 +1785,7 @@ export async function recoverPendingAutopilotOutbox(
           effect.id,
           `Story '${effect.storyId}' not found for outbox recovery.`,
           options.now,
+          fencing,
         );
         if (res?.status === 'dead_letter') deadLettered++;
         else failed++;
@@ -1677,13 +1805,17 @@ export async function recoverPendingAutopilotOutbox(
       if (options.dispatchEffect) {
         await options.dispatchEffect(effect, story, systemPrincipal, undefined);
       } else {
-        await defaultDispatchOutboxEffect(effect, story, systemPrincipal, undefined);
+        await defaultDispatchOutboxEffect(effect, story, systemPrincipal, undefined, {
+          store,
+          now: options.now,
+          revalidatePath: options.revalidatePath,
+        });
       }
-      await store.completeOutboxEffect(effect.id, options.now);
+      await store.completeOutboxEffect(effect.id, options.now, fencing);
       completed++;
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      const res = await store.failOutboxEffect(effect.id, reason, options.now);
+      const res = await store.failOutboxEffect(effect.id, reason, options.now, fencing);
       if (res?.status === 'dead_letter') deadLettered++;
       else failed++;
     }

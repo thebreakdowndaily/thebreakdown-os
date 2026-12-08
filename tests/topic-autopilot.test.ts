@@ -1,4 +1,8 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('next/cache', () => ({
+  revalidatePath: () => {},
+}));
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
@@ -1029,13 +1033,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         claimOutboxEffects: baseStoreD.claimOutboxEffects.bind(baseStoreD),
         failOutboxEffect: baseStoreD.failOutboxEffect.bind(baseStoreD),
         transitionRun: baseStoreD.transitionRun.bind(baseStoreD),
-        completeOutboxEffect: async (effectId, completedAt) => {
+        completeOutboxEffect: async (effectId, completedAt, fencing) => {
           const box = await baseStoreD.getOutboxEffects(run.id);
           const target = box.find((e) => e.id === effectId);
           if (target?.effectType === 'isr_revalidate_paths') {
             throw new Error('HARD_KILL_BEFORE_SECOND_EFFECT_COMPLETE');
           }
-          return baseStoreD.completeOutboxEffect(effectId, completedAt);
+          return baseStoreD.completeOutboxEffect(effectId, completedAt, fencing);
         },
       };
       await expect(

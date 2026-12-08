@@ -311,8 +311,14 @@ function createPgSupabaseAdapter(client: Client, pgRole?: 'anon' | 'service_role
           }
           if (fnName === 'fn_autopilot_complete_outbox_effect') {
             const res = await client.query(
-              `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
-              [params.p_effect_id, params.p_completed_at],
+              `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::uuid,$3::timestamptz,$4::integer,$5::integer) AS res`,
+              [
+                params.p_effect_id,
+                params.p_lease_token ?? null,
+                params.p_completed_at,
+                params.p_expected_attempts ?? null,
+                params.p_expected_generation ?? null,
+              ],
             );
             return { data: res.rows[0]?.res ?? null, error: null };
           }
@@ -641,7 +647,7 @@ describe('Issue #156 Wave 2 (F-01 & F-02): End-to-End Production Composition Int
       EDITOR_PRINCIPAL,
       storyRepoWithVault,
       store2,
-      { vault: mockVaultPass as never },
+      { vault: mockVaultPass as never, revalidatePath: () => {} },
     );
     expect(pubRes.decision.error).toBeUndefined();
     expect(pubRes.decision.allowed).toBe(true);

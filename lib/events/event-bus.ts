@@ -9,6 +9,7 @@ export class EventBus {
   private handlers = new Map<string, Set<EventHandler>>();
   private history: Event[] = [];
   private seenIdempotencyKeys = new Set<string>();
+  private seenHandlerKeys = new WeakMap<EventHandler, Set<string>>();
 
   private constructor() {}
 
@@ -73,6 +74,59 @@ export class EventBus {
       Promise.all(asyncHandlers).catch((err) =>
         console.error('[EventBus] async handler error:', err)
       );
+    }
+  }
+
+  /**
+   * Awaits all synchronous and asynchronous subscribers and propagates any failures.
+   * Tracks idempotency per-handler so retries after partial subscriber failure do not
+   * duplicate already-completed subscribers while still retrying failed ones.
+   */
+  async publishAsync(event: Omit<Event, 'timestamp'>): Promise<void> {
+    const fullEvent: Event = { ...event, timestamp: new Date().toISOString() };
+
+    this.history.push(fullEvent);
+    if (this.history.length > MAX_HISTORY) {
+      this.history = this.history.slice(-MAX_HISTORY);
+    }
+
+    const subscribers: EventHandler[] = [
+      ...(this.handlers.get(event.type) ?? []),
+      ...(this.handlers.get('*') ?? []),
+    ];
+
+    const errors: unknown[] = [];
+
+    for (const handler of subscribers) {
+      let handlerKeys: Set<string> | undefined;
+      if (event.idempotencyKey) {
+        handlerKeys = this.seenHandlerKeys.get(handler);
+        if (handlerKeys?.has(event.idempotencyKey)) {
+          continue;
+        }
+      }
+
+      try {
+        await Promise.resolve(handler(fullEvent));
+        if (event.idempotencyKey) {
+          if (!handlerKeys) {
+            handlerKeys = new Set<string>();
+            this.seenHandlerKeys.set(handler, handlerKeys);
+          }
+          handlerKeys.add(event.idempotencyKey);
+          if (handlerKeys.size > MAX_HISTORY * 2) {
+            const first = handlerKeys.values().next().value;
+            if (first) handlerKeys.delete(first);
+          }
+        }
+      } catch (err) {
+        errors.push(err);
+      }
+    }
+
+    if (errors.length > 0) {
+      const messages = errors.map((e) => (e instanceof Error ? e.message : String(e))).join('; ');
+      throw new AggregateError(errors, `EventBus subscriber failure: ${messages}`);
     }
   }
 

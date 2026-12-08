@@ -199,6 +199,7 @@ module.exports = {
       'tests/topic-autopilot.test.ts',
       'tests/editorial/canonical-draft-recovery.test.ts',
       'tests/editorial/autopilot-runtime-e2e.test.ts',
+      'tests/editorial/autopilot-outbox-fencing.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],
