@@ -1846,4 +1846,137 @@ describe('Issue #156: Research restart hydration and resume idempotency', () => 
       fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
+
+  it('restores draft_compiled run using a newly initialized durable file-backed story repository across restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-durable-draft-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    const storiesFile = path.join(tmpDir, 'stories.json');
+
+    const createDurableStoryRepo = (filePath: string) => {
+      const initial = fs.existsSync(filePath)
+        ? (JSON.parse(fs.readFileSync(filePath, 'utf8')) as Awaited<ReturnType<MemoryStoryService['getStories']>>['data'])
+        : [];
+      const inner = new MemoryStoryService(initial);
+      const origSave = inner.saveStory.bind(inner);
+      inner.saveStory = async (
+        story: Parameters<MemoryStoryService['saveStory']>[0],
+        options?: Parameters<MemoryStoryService['saveStory']>[1],
+      ) => {
+        const saved = await origSave(story, options);
+        const all = await inner.getStories();
+        fs.writeFileSync(filePath, JSON.stringify(all.data, null, 2), 'utf8');
+        return saved;
+      };
+      return inner;
+    };
+
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo1 = createDurableStoryRepo(storiesFile);
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const initial = await runTopicAutopilot({
+        topic: 'India US Steel Tariff Negotiations',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core1,
+        storyRepo: storyRepo1,
+        store: store1,
+      });
+      expect(initial.stage).toBe('awaiting_human_approval');
+      expect(fs.existsSync(storiesFile)).toBe(true);
+
+      // Seed a run stopped at draft_compiled pointing to the durably persisted draft story
+      const nowIso = new Date().toISOString();
+      const { run: seeded } = await store1.claimOrCreateRun(
+        {
+          id: 'apr-durable-draft',
+          idempotencyKey: buildTopicIdempotencyKey('Durable Draft Restoration', 'analysis', 'economy', 'writer-1'),
+          topic: 'Durable Draft Restoration',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          stage: 'intake',
+          version: 1,
+          attempts: 1,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId: 'apr-durable-draft',
+          eventType: 'autopilot.intake',
+          actorId: 'writer-1',
+          fromStage: null,
+          toStage: 'intake',
+          createdAt: nowIso,
+        },
+      );
+      await store1.transitionRun(
+        seeded.id,
+        seeded.version,
+        {
+          stage: 'draft_compiled',
+          researchProjectId: initial.researchProjectId,
+          researchRunId: initial.researchRunId,
+          storyId: initial.storyId,
+          storySlug: initial.storySlug,
+          sourcesCount: initial.sourcesCount,
+          claimsCount: initial.claimsCount,
+        },
+        {
+          runId: seeded.id,
+          eventType: 'autopilot.draft_compiled',
+          actorId: 'writer-1',
+          fromStage: 'intake',
+          toStage: 'draft_compiled',
+          createdAt: nowIso,
+        },
+      );
+
+      const runsBefore = core1.getRuns(initial.researchProjectId!).length;
+
+      // Full simulated restart: brand-new durable storyRepo2, store2, and core2
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo2 = createDurableStoryRepo(storiesFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+
+      let saveStoryCalls = 0;
+      const origSave2 = storyRepo2.saveStory;
+      storyRepo2.saveStory = async (...args) => {
+        saveStoryCalls += 1;
+        return origSave2(...args);
+      };
+
+      const resumed = await runTopicAutopilot({
+        topic: 'Durable Draft Restoration',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo: storyRepo2,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.id).toBe('apr-durable-draft');
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      expect(saveStoryCalls).toBe(0);
+      const restoredDraft = await storyRepo2.getStory(initial.storyId!);
+      expect(restoredDraft?.id).toBe(initial.storyId);
+      await core2.ensureLoaded();
+      expect(core2.getRuns(initial.researchProjectId!)).toHaveLength(runsBefore);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
 });

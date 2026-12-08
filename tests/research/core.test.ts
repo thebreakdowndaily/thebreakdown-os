@@ -281,6 +281,114 @@ describe('Research Intelligence Core — persistence round-trips', () => {
     expect(savedProjects.at(-1)).toEqual([p1.id, p2.id]);
   });
 
+  it('rehydrates nested sources, claims, and evidence via ResearchSupabaseStateRepository and merges concurrent OCC writes', async () => {
+    const { ResearchSupabaseStateRepository, RESEARCH_SNAPSHOT_ROW_ID } = await import(
+      '../../services/intelligence/research/persistence/supabase'
+    );
+
+    let remoteRow: { id: string; metric_value: number; metadata: ResearchPersistedState } | null = null;
+    let failLoad = false;
+
+    const createMockClient = () => ({
+      from: (_table: string) => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => {
+              if (failLoad) return { data: null, error: { message: 'mock load error' } };
+              return { data: remoteRow ? structuredClone(remoteRow) : null, error: null };
+            },
+          }),
+        }),
+        insert: (row: { id: string; metric_value: number; metadata: ResearchPersistedState }) => ({
+          select: async () => {
+            if (remoteRow) return { data: [], error: null };
+            remoteRow = structuredClone(row);
+            return { data: [remoteRow], error: null };
+          },
+        }),
+        update: (patch: { metric_value: number; metadata: ResearchPersistedState }) => ({
+          eq: (_col1: string, idVal: string) => ({
+            eq: (_col2: string, expectedVer: number) => ({
+              select: async () => {
+                if (!remoteRow || remoteRow.id !== idVal || remoteRow.metric_value !== expectedVer) {
+                  return { data: [], error: null };
+                }
+                remoteRow = { id: idVal, ...structuredClone(patch) };
+                return { data: [remoteRow], error: null };
+              },
+            }),
+          }),
+        }),
+      }),
+    });
+
+    const repo1 = new ResearchSupabaseStateRepository();
+    (repo1 as unknown as { client: unknown }).client = createMockClient();
+    const core1 = ResearchIntelligenceCore.getInstance(repo1, [fixtureAdapter]);
+    await core1.ensureLoaded();
+    const project = core1.createProject({
+      title: 'India-US trade tariffs',
+      description: 'Supabase mock test',
+      createdBy: 'supa-test',
+    });
+    await runResearchPipeline(core1, project.id, {
+      triggeredBy: 'supa-test',
+      adapters: [fixtureAdapter],
+      now: () => FIXED_NOW,
+    });
+    expect(remoteRow?.id).toBe(RESEARCH_SNAPSHOT_ROW_ID);
+    expect(remoteRow?.metric_value).toBeGreaterThanOrEqual(1);
+
+    const sourcesBefore = core1.getSources(project.id).length;
+    const claimsBefore = core1.getClaims(project.id).length;
+    const evidenceBefore = core1.snapshot().evidence.filter((e) => e.projectId === project.id).length;
+    expect(sourcesBefore).toBeGreaterThan(0);
+    expect(claimsBefore).toBeGreaterThan(0);
+    expect(evidenceBefore).toBeGreaterThan(0);
+
+    // Simulate process restart with a fresh ResearchSupabaseStateRepository instance
+    ResearchIntelligenceCore.resetInstance();
+    const repo2 = new ResearchSupabaseStateRepository();
+    (repo2 as unknown as { client: unknown }).client = createMockClient();
+    const core2 = ResearchIntelligenceCore.getInstance(repo2, []);
+    await core2.ensureLoaded();
+    expect(core2.getProject(project.id)).toBeDefined();
+    expect(core2.getSources(project.id)).toHaveLength(sourcesBefore);
+    expect(core2.getClaims(project.id)).toHaveLength(claimsBefore);
+    expect(core2.snapshot().evidence.filter((e) => e.projectId === project.id)).toHaveLength(evidenceBefore);
+
+    // Simulate concurrent remote write advancing metric_value, then verify repo2 merges by id
+    const concurrentState = structuredClone(remoteRow!.metadata);
+    concurrentState.projects.push({
+      ...structuredClone(core2.getProject(project.id)!),
+      id: 'rp_concurrent_remote',
+      title: 'Concurrent Remote Project',
+      slug: 'concurrent-remote-project',
+    });
+    remoteRow = {
+      id: RESEARCH_SNAPSHOT_ROW_ID,
+      metric_value: remoteRow!.metric_value + 1,
+      metadata: concurrentState,
+    };
+
+    const localExtra = core2.createProject({
+      title: 'Local Concurrent Project',
+      description: 'Merged with remote',
+      createdBy: 'supa-test',
+    });
+    await core2.flush();
+    expect(remoteRow.metadata.projects.map((p) => p.id)).toContain('rp_concurrent_remote');
+    expect(remoteRow.metadata.projects.map((p) => p.id)).toContain(localExtra.id);
+
+    // Verify load error propagation
+    ResearchIntelligenceCore.resetInstance();
+    failLoad = true;
+    const repo3 = new ResearchSupabaseStateRepository();
+    (repo3 as unknown as { client: unknown }).client = createMockClient();
+    const core3 = ResearchIntelligenceCore.getInstance(repo3, []);
+    await expect(core3.ensureLoaded()).rejects.toThrow('Research state load failed: mock load error');
+  });
+
   it('rejects snapshot versions that do not match the canonical version', async () => {
     const state: ResearchPersistedState = { ...emptyPersistedState(), version: 999 };
     const repository = new MemoryStateRepository(state);
