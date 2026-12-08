@@ -196,6 +196,7 @@ module.exports = {
       'tests/editorial-remediation-quality.test.ts',
       'tests/story/minimum-narrative-gate.test.ts',
       'tests/image-intelligence/image-contract-regression.test.ts',
+      'tests/topic-autopilot.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

@@ -8,6 +8,7 @@ export class EventBus {
   private static instance: EventBus;
   private handlers = new Map<string, Set<EventHandler>>();
   private history: Event[] = [];
+  private seenIdempotencyKeys = new Set<string>();
 
   private constructor() {}
 
@@ -16,6 +17,11 @@ export class EventBus {
       EventBus.instance = new EventBus();
     }
     return EventBus.instance;
+  }
+
+  /** Creates an isolated EventBus instance (simulates a fresh process restart in tests). */
+  static createIsolated(): EventBus {
+    return new EventBus();
   }
 
   subscribe(type: EventType | '*', handler: EventHandler): () => void {
@@ -30,6 +36,16 @@ export class EventBus {
   }
 
   publish(event: Omit<Event, 'timestamp'>): void {
+    if (event.idempotencyKey) {
+      if (this.seenIdempotencyKeys.has(event.idempotencyKey)) {
+        return;
+      }
+      this.seenIdempotencyKeys.add(event.idempotencyKey);
+      if (this.seenIdempotencyKeys.size > MAX_HISTORY * 2) {
+        const first = this.seenIdempotencyKeys.values().next().value;
+        if (first) this.seenIdempotencyKeys.delete(first);
+      }
+    }
     const fullEvent: Event = { ...event, timestamp: new Date().toISOString() };
 
     this.history.push(fullEvent);
@@ -69,6 +85,7 @@ export class EventBus {
 
   clear(): void {
     this.history = [];
+    this.seenIdempotencyKeys.clear();
   }
 }
 

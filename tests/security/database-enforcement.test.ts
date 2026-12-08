@@ -490,6 +490,1243 @@ async function runDirectDatabaseTests() {
     assert(anonHistory.rowCount === 0, 'SEC-006: anon cannot read identity.reading_history');
     await client.query('ROLLBACK');
 
+    // Test G: Issue #156 newsroom.story_production_runs & audit_events RLS & cross-user isolation
+    const writerA = '77777777-7777-7777-7777-777777777777';
+    const writerB = '88888888-8888-8888-8888-888888888888';
+    const editorU = '99999999-9999-9999-9999-999999999999';
+    await client.query(`
+      INSERT INTO public.user_roles (user_id, role, status)
+      VALUES
+        ('${writerA}', 'reporter', 'active'),
+        ('${writerB}', 'reporter', 'active'),
+        ('${editorU}', 'editor', 'active')
+      ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, status = 'active';
+    `);
+
+    const runIdA = 'aaaa1111-1111-4111-8111-111111111111';
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    await client.query(`
+      INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
+      VALUES ('${runIdA}', 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}', 'awaiting_human_approval')
+    `);
+    await client.query(`
+      INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
+      VALUES ('${runIdA}', 'autopilot.intake', '${writerA}', NULL, 'intake', 1)
+    `);
+    await client.query('COMMIT');
+
+    // Writer B cannot read Writer A's run or audit events
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerB });
+    const bRuns = await client.query(`SELECT id FROM newsroom.story_production_runs WHERE id = '${runIdA}'`);
+    const bAudit = await client.query(`SELECT id FROM newsroom.story_production_audit_events WHERE run_id = '${runIdA}'`);
+    assert(bRuns.rowCount === 0, 'Issue #156: Writer B cannot read Writer A story_production_runs');
+    assert(bAudit.rowCount === 0, 'Issue #156: Writer B cannot read Writer A story_production_audit_events');
+    await client.query('ROLLBACK');
+
+    // Editor CAN read Writer A's run for editorial review
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: editorU });
+    const edRuns = await client.query(`SELECT id FROM newsroom.story_production_runs WHERE id = '${runIdA}'`);
+    assert(edRuns.rowCount === 1, 'Issue #156: Editor can read staff story_production_runs');
+    await client.query('ROLLBACK');
+
+    // Anonymous caller has 0 access (blocked at schema/RLS level)
+    await client.query('BEGIN');
+    await actAs(client, 'anon');
+    let anonDenied = false;
+    try {
+      const anonRuns = await client.query(`SELECT id FROM newsroom.story_production_runs`);
+      anonDenied = anonRuns.rowCount === 0;
+    } catch {
+      anonDenied = true;
+    }
+    assert(anonDenied, 'Issue #156: anon cannot read story_production_runs');
+    await client.query('ROLLBACK');
+
+    // Atomic RPCs: claim_or_create_run + transition_run (run + audit event in single tx)
+    const rpcRunId = 'bbbb2222-2222-4222-8222-222222222222';
+    const claim1 = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${rpcRunId}'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{"source":"rpc"}'::jsonb
+      ) AS res
+    `);
+    assert(claim1.rows[0].res.created === true, 'Issue #156: fn_autopilot_claim_or_create_run creates run');
+
+    const claimDupSameUser = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        'cccc3333-3333-4333-8333-333333333333'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+      ) AS res
+    `);
+    assert(
+      claimDupSameUser.rows[0].res.created === false && claimDupSameUser.rows[0].res.run.id === rpcRunId,
+      'Issue #156: fn_autopilot_claim_or_create_run deduplicates same user + same idempotency_key',
+    );
+
+    const writerBRunId = 'dddd4444-4444-4444-8444-444444444444';
+    const claimOtherUser = await client.query(`
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${writerBRunId}'::uuid, 'rpc-idem-1', 'RPC Topic', 'analysis', 'economy', '${writerB}',
+        'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerB}', '{}'::jsonb
+      ) AS res
+    `);
+    assert(
+      claimOtherUser.rows[0].res.created === true && claimOtherUser.rows[0].res.run.id === writerBRunId,
+      'Issue #156: fn_autopilot_claim_or_create_run isolates different users with same idempotency_key into separate runs',
+    );
+
+    const txOk = await client.query(`
+      SELECT newsroom.fn_autopilot_transition_run(
+        '${rpcRunId}'::uuid, 1, '{"stage":"research"}'::jsonb,
+        'autopilot.research_started', '${writerA}', 'intake', 'research', '{}'::jsonb, now()
+      ) AS res
+    `);
+    assert(txOk.rows[0].res?.version === 2 && txOk.rows[0].res?.stage === 'research', 'Issue #156: fn_autopilot_transition_run increments OCC version atomically');
+
+    const txStale = await client.query(`
+      SELECT newsroom.fn_autopilot_transition_run(
+        '${rpcRunId}'::uuid, 1, '{"stage":"published"}'::jsonb,
+        'autopilot.stale', '${writerA}', 'research', 'published', '{}'::jsonb, now()
+      ) AS res
+    `);
+    assert(txStale.rows[0].res === null, 'Issue #156: fn_autopilot_transition_run returns NULL on stale OCC version');
+
+    const rpcAuditCount = await client.query(`SELECT COUNT(*)::int AS cnt FROM newsroom.story_production_audit_events WHERE run_id = '${rpcRunId}'`);
+    assert(rpcAuditCount.rows[0].cnt === 2, 'Issue #156: atomic RPCs recorded exact 2 audit events (no duplicate or stale event)');
+
+    // Authenticated and anon callers cannot invoke service_role-only autopilot RPCs
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authTransitionDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_transition_run(
+          '${rpcRunId}'::uuid, 2, '{"stage":"published"}'::jsonb,
+          'autopilot.bypass', '${writerA}', 'research', 'published', '{}'::jsonb, now()
+        )
+      `);
+    } catch {
+      authTransitionDenied = true;
+    }
+    assert(authTransitionDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_transition_run');
+
+    let authClaimDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_claim_or_create_run(
+          'eeee5555-5555-4555-8555-555555555555'::uuid, 'rpc-idem-auth', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+          'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+        )
+      `);
+    } catch {
+      authClaimDenied = true;
+    }
+    assert(authClaimDenied, 'Issue #156: authenticated caller denied EXECUTE on fn_autopilot_claim_or_create_run');
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await actAs(client, 'anon');
+    let anonClaimDenied = false;
+    try {
+      await client.query(`
+        SELECT newsroom.fn_autopilot_claim_or_create_run(
+          'ffff6666-6666-4666-8666-666666666666'::uuid, 'rpc-idem-anon', 'RPC Topic', 'analysis', 'economy', '${writerA}',
+          'intake', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+        )
+      `);
+    } catch {
+      anonClaimDenied = true;
+    }
+    assert(anonClaimDenied, 'Issue #156: anon caller denied EXECUTE on fn_autopilot_claim_or_create_run');
+    await client.query('ROLLBACK');
+
+    // Verify SECURITY DEFINER + pinned search_path (pg_temp last) on both autopilot RPCs
+    const rpcMetaRes = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN ('fn_autopilot_claim_or_create_run', 'fn_autopilot_transition_run')
+      ORDER BY p.proname
+    `);
+    assert(rpcMetaRes.rows.length === 2, 'Issue #156: both autopilot RPCs exist in newsroom schema');
+    for (const row of rpcMetaRes.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(row.prosecdef === true, `Issue #156: ${row.proname} is SECURITY DEFINER`);
+      assert(
+        sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156: ${row.proname} pins search_path with pg_catalog first and pg_temp last (${sp})`,
+      );
+    }
+
+    // Exercise SupabaseTopicAutopilotStore against real EmbeddedPostgres (publishing -> published -> post_effects_completed_at)
+    const { SupabaseTopicAutopilotStore, ConcurrentAutopilotTransitionError } = await import(
+      '../../services/editorial/topic-autopilot'
+    );
+    const pgSupaClient = {
+      schema: (schemaName: string) => ({
+        from: (tableName: string) => {
+          const filters: Array<[string, unknown]> = [];
+          let orderCol: string | null = null;
+          let orderAsc = true;
+          let limitVal: number | null = null;
+          const execSelect = async (single: boolean) => {
+            const where = filters.map(([col], i) => `${col} = $${i + 1}`).join(' AND ');
+            const vals = filters.map(([, v]) => v);
+            const orderSql = orderCol ? ` ORDER BY ${orderCol} ${orderAsc ? 'ASC' : 'DESC'}` : '';
+            const limitSql = limitVal !== null ? ` LIMIT ${limitVal}` : '';
+            const res = await client.query(
+              `SELECT * FROM ${schemaName}.${tableName}${where ? ` WHERE ${where}` : ''}${orderSql}${limitSql}`,
+              vals,
+            );
+            return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
+          };
+          const builder: any = {
+            select: () => builder,
+            eq: (col: string, val: unknown) => {
+              filters.push([col, val]);
+              return builder;
+            },
+            order: (col: string, opts?: { ascending?: boolean }) => {
+              orderCol = col;
+              orderAsc = opts?.ascending ?? true;
+              return builder;
+            },
+            limit: (n: number) => {
+              limitVal = n;
+              return execSelect(false);
+            },
+            maybeSingle: () => execSelect(true),
+            then: (resolve: (v: unknown) => void, reject?: (e: unknown) => void) =>
+              execSelect(false).then(resolve, reject),
+          };
+          return builder;
+        },
+        rpc: async (fnName: string, params: Record<string, unknown>) => {
+          try {
+            if (fnName === 'fn_autopilot_claim_or_create_run') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_claim_or_create_run($1::uuid,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12::timestamptz,$13::timestamptz,$14,$15,$16::jsonb) AS res`,
+                [
+                  params.p_id,
+                  params.p_idempotency_key,
+                  params.p_topic,
+                  params.p_story_type,
+                  params.p_category,
+                  params.p_requested_by,
+                  params.p_stage,
+                  params.p_attempts,
+                  params.p_sources_count,
+                  params.p_claims_count,
+                  params.p_contradictions_count,
+                  params.p_created_at,
+                  params.p_updated_at,
+                  params.p_event_type,
+                  params.p_actor_id,
+                  JSON.stringify(params.p_payload ?? {}),
+                ],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_transition_run') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_transition_run($1::uuid,$2,$3::jsonb,$4,$5,$6,$7,$8::jsonb,$9::timestamptz,$10::jsonb) AS res`,
+                [
+                  params.p_run_id,
+                  params.p_expected_version,
+                  JSON.stringify(params.p_patch ?? {}),
+                  params.p_event_type,
+                  params.p_actor_id,
+                  params.p_from_stage,
+                  params.p_to_stage,
+                  JSON.stringify(params.p_payload ?? {}),
+                  params.p_created_at,
+                  params.p_outbox_effects ? JSON.stringify(params.p_outbox_effects) : null,
+                ],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_claim_outbox_effects') {
+              const res = await client.query(
+                `SELECT * FROM ${schemaName}.fn_autopilot_claim_outbox_effects($1::uuid,$2::integer,$3::timestamptz)`,
+                [params.p_run_id, params.p_lease_seconds ?? 60, params.p_now],
+              );
+              return { data: res.rows, error: null };
+            }
+            if (fnName === 'fn_autopilot_complete_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
+                [params.p_effect_id, params.p_completed_at],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_fail_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
+                [params.p_effect_id, params.p_error, params.p_now],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_claim_pending_outbox_batch') {
+              const res = await client.query(
+                `SELECT * FROM ${schemaName}.fn_autopilot_claim_pending_outbox_batch($1::integer,$2::integer,$3::timestamptz)`,
+                [params.p_limit ?? 25, params.p_lease_seconds ?? 60, params.p_now],
+              );
+              return { data: res.rows, error: null };
+            }
+            if (fnName === 'fn_autopilot_requeue_outbox_effect') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_requeue_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
+                [params.p_effect_id, params.p_actor_id, params.p_now],
+              );
+              return { data: res.rows[0]?.res ?? null, error: null };
+            }
+            if (fnName === 'fn_autopilot_record_consumer_receipt') {
+              const res = await client.query(
+                `SELECT ${schemaName}.fn_autopilot_record_consumer_receipt($1,$2,$3::uuid,$4::timestamptz) AS res`,
+                [params.p_consumer_name, params.p_effect_key, params.p_run_id ?? null, params.p_now],
+              );
+              return { data: res.rows[0]?.res ?? false, error: null };
+            }
+            return { data: null, error: { message: `Unknown RPC: ${fnName}` } };
+          } catch (err: any) {
+            return { data: null, error: { message: err?.message ?? String(err) } };
+          }
+        },
+      }),
+    };
+    const pgAutopilotStore = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const pgRunId = 'eeee1111-1111-4111-8111-111111111111';
+    const pgNow = new Date().toISOString();
+    const pgClaimed = await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgRunId,
+        idempotencyKey: 'pg-store-idem-1',
+        topic: 'PG Store Transaction Order',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'awaiting_human_approval',
+        version: 1,
+        attempts: 1,
+        storyId: 'story-pg-1',
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.awaiting_human_approval',
+        actorId: writerA,
+        fromStage: null,
+        toStage: 'awaiting_human_approval',
+        createdAt: pgNow,
+      },
+    );
+    assert(pgClaimed.created === true, 'Issue #156 PG Store: claimOrCreateRun persisted run');
+
+    const pgPublishing = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      1,
+      { stage: 'publishing', approvedBy: writerA, approvedDecision: 'approved', approvedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    assert(pgPublishing.stage === 'publishing' && pgPublishing.version === 2, 'Issue #156 PG Store: publishing claim persisted at v2');
+
+    let pgOccRejected = false;
+    try {
+      await pgAutopilotStore.transitionRun(
+        pgRunId,
+        1,
+        { stage: 'published' },
+        {
+          runId: pgRunId,
+          eventType: 'autopilot.stale',
+          actorId: writerA,
+          fromStage: 'publishing',
+          toStage: 'published',
+          createdAt: pgNow,
+        },
+      );
+    } catch (err) {
+      pgOccRejected = err instanceof ConcurrentAutopilotTransitionError;
+    }
+    assert(pgOccRejected, 'Issue #156 PG Store: stale OCC throws ConcurrentAutopilotTransitionError');
+
+    const pgPublished = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      2,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+    );
+    const pgCompleted = await pgAutopilotStore.transitionRun(
+      pgRunId,
+      3,
+      { postEffectsCompletedAt: pgNow },
+      {
+        runId: pgRunId,
+        eventType: 'autopilot.post_effects_completed',
+        actorId: writerA,
+        fromStage: 'published',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+    );
+    const pgFetched = await pgAutopilotStore.getById(pgRunId);
+    const pgEvents = await pgAutopilotStore.getAuditEvents(pgRunId);
+    assert(
+      pgPublished.stage === 'published' &&
+        pgCompleted.postEffectsCompletedAt !== undefined &&
+        pgFetched?.stage === 'published' &&
+        pgEvents.length === 4,
+      'Issue #156 PG Store: publishing -> published -> postEffectsCompletedAt persisted atomically with 4 audit events',
+    );
+
+    // Outbox security: service_role-only table + 3 outbox RPCs SECURITY DEFINER & pinned search_path
+    const outboxRpcMeta = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN (
+          'fn_autopilot_claim_outbox_effects',
+          'fn_autopilot_complete_outbox_effect',
+          'fn_autopilot_fail_outbox_effect'
+        )
+      ORDER BY p.proname
+    `);
+    assert(outboxRpcMeta.rows.length === 3, 'Issue #156 Outbox: all 3 outbox RPCs exist in newsroom schema');
+    for (const row of outboxRpcMeta.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(row.prosecdef === true, `Issue #156 Outbox: ${row.proname} is SECURITY DEFINER`);
+      assert(
+        sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156 Outbox: ${row.proname} pins search_path with pg_catalog first and pg_temp last (${sp})`,
+      );
+    }
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authOutboxDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.story_production_outbox`);
+    } catch {
+      authOutboxDenied = true;
+    }
+    assert(authOutboxDenied, 'Issue #156 Outbox: authenticated caller denied SELECT on story_production_outbox');
+
+    let authClaimOutboxDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.fn_autopilot_claim_outbox_effects('${pgRunId}'::uuid, 60, now())`);
+    } catch {
+      authClaimOutboxDenied = true;
+    }
+    assert(authClaimOutboxDenied, 'Issue #156 Outbox: authenticated caller denied EXECUTE on fn_autopilot_claim_outbox_effects');
+    await client.query('ROLLBACK');
+
+    // PostgreSQL Outbox Crash-Recovery Boundaries A, B, C, D, E
+    const {
+      approveAndPublishAutopilotRun,
+      buildPublicationOutboxEffects,
+      dispatchDurableOutboxEffects,
+    } = await import('../../services/editorial/topic-autopilot');
+    const { MemoryStoryService } = await import('../../services/repositories/memory/story');
+    const { createValidGoldStandardAudit } = await import('../../lib/editorial/gold-standard-review');
+    const { evaluatePublicationContractAsync } = await import('../../lib/editorial/canonical-publication');
+    const { eventBus } = await import('../../lib/events/event-bus');
+    const editorPrincipal = {
+      userId: writerA,
+      email: 'editor@thebreakdown.in',
+      name: 'PG Editor',
+      role: 'editor' as const,
+      isSuperAdmin: false,
+      status: 'active' as const,
+      organizationId: null,
+    };
+
+    // Boundary A & C & D: Outbox entries created atomically with 'published'; partial completion & retryable failure
+    const pgOutboxRunId = 'ffff1111-1111-4111-8111-111111111111';
+    const storyRepoPg = new MemoryStoryService();
+    const pgStoryId = `story-${pgOutboxRunId}`;
+    const pgBaseStory = {
+      id: pgStoryId,
+      title: 'PG Outbox Recovery Story',
+      slug: 'pg-outbox-recovery-story',
+      headline: 'PG Outbox Recovery Story',
+      summary: 'Comprehensive editorial summary for PG outbox crash-recovery testing.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers.',
+      author: writerA,
+      category: 'economy',
+      status: 'review' as const,
+      publicationStatus: 'draft' as const,
+      storyType: 'standard' as const,
+      evidenceScore: 85,
+      readingTime: 2,
+      publishedAt: '',
+      createdAt: pgNow,
+      updatedAt: pgNow,
+      tags: ['economy'],
+      blocks: [{ id: 'b1', type: 'paragraph' as const, data: { text: 'Body' } }],
+      sources: [
+        {
+          id: 'src-pg-1',
+          title: 'Ministry Release',
+          url: 'https://commerce.gov.in/pg-outbox',
+          accessedAt: pgNow,
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-pg-1',
+          claim: 'Verified claim.',
+          data: 'Verified data.',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/pg-outbox',
+          archiveId: 'arch-pg-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-pg-1',
+        },
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    const pgAudit = createValidGoldStandardAudit(pgBaseStory);
+    const pgReadyStory = { ...pgBaseStory, goldStandardAudit: pgAudit, contentFingerprint: pgAudit.contentFingerprint };
+    await storyRepoPg.saveStory(pgReadyStory);
+    const pgDec = await evaluatePublicationContractAsync(
+      pgReadyStory,
+      { ...pgReadyStory, status: 'published', publishedAt: pgNow },
+      editorPrincipal,
+      {
+        now: new Date(pgNow),
+        vault: {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 2048,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never,
+      },
+    );
+    assert(pgDec.allowed === true && Boolean(pgDec.updatedStory), `Issue #156 Outbox: pgDec allowed (${pgDec.error ?? 'ok'})`);
+    await storyRepoPg.saveStory(pgDec.updatedStory!, { publicationToken: pgDec.publicationToken! });
+    const pgStory = (await storyRepoPg.getStory(pgStoryId))!;
+
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgOutboxRunId,
+        idempotencyKey: 'pg-outbox-idem-1',
+        topic: 'PG Outbox Recovery Story',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        storyId: pgStoryId,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgOutboxRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+
+    // Boundary A: Transition to 'published' with atomic outbox insertion (both pending, none dispatched yet)
+    const outboxInputs = buildPublicationOutboxEffects(pgOutboxRunId, pgStory, editorPrincipal);
+    const pgOutboxPublished = await pgAutopilotStore.transitionRun(
+      pgOutboxRunId,
+      1,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgOutboxRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      outboxInputs,
+    );
+    const initialOutbox = await pgAutopilotStore.getOutboxEffects(pgOutboxRunId);
+    assert(
+      initialOutbox.length === 2 && initialOutbox.every((e) => e.status === 'pending'),
+      'Issue #156 Outbox Boundary A: 2 pending outbox entries created atomically with published transition',
+    );
+
+    // Boundary C & D: Restarted dispatcher completes 1st effect, fails on 2nd effect, then retries ONLY 2nd effect
+    const restartedPgStore1 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const dispatchedPgEffects: string[] = [];
+    let failedOnce = false;
+    let threwOnSecond = false;
+    try {
+      await dispatchDurableOutboxEffects(pgOutboxPublished, pgStory, editorPrincipal, restartedPgStore1, undefined, {
+        dispatchEffect: (eff) => {
+          if (eff.effectType === 'isr_revalidate_paths' && !failedOnce) {
+            failedOnce = true;
+            throw new Error('TRANSIENT_ISR_FAILURE');
+          }
+          dispatchedPgEffects.push(eff.effectType);
+        },
+      });
+    } catch {
+      threwOnSecond = true;
+    }
+    const midOutboxPg = await restartedPgStore1.getOutboxEffects(pgOutboxRunId);
+    assert(
+      threwOnSecond &&
+        midOutboxPg.find((e) => e.effectType === 'event_bus_story_published')?.status === 'completed' &&
+        midOutboxPg.find((e) => e.effectType === 'isr_revalidate_paths')?.status === 'failed',
+      'Issue #156 Outbox Boundary C/D: partial completion preserved and failed effect remains retryable',
+    );
+
+    // Restarted dispatcher retries ONLY the failed effect and stamps run.postEffectsCompletedAt
+    const restartedPgStore2 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const recoveredOutboxRun = await dispatchDurableOutboxEffects(
+      pgOutboxPublished,
+      pgStory,
+      editorPrincipal,
+      restartedPgStore2,
+      undefined,
+      {
+        dispatchEffect: (eff) => {
+          dispatchedPgEffects.push(eff.effectType);
+        },
+      },
+    );
+    assert(
+      dispatchedPgEffects.join(',') === 'event_bus_story_published,isr_revalidate_paths' &&
+        recoveredOutboxRun.postEffectsCompletedAt !== undefined,
+      'Issue #156 Outbox Boundary C/D: retry completes remaining effect without duplicating completed effect',
+    );
+
+    // Boundary B: Lease expiry recovery when effect was claimed/dispatched before completion recorded + EventBus dedup
+    const pgLeaseRunId = 'ffff2222-2222-4222-8222-222222222222';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgLeaseRunId,
+        idempotencyKey: 'pg-outbox-lease-1',
+        topic: 'PG Lease Recovery',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        storyId: pgStoryId,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgLeaseRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      pgLeaseRunId,
+      1,
+      { stage: 'published', publishedAt: pgNow },
+      {
+        runId: pgLeaseRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      buildPublicationOutboxEffects(pgLeaseRunId, pgStory, editorPrincipal),
+    );
+    // Claim with 0-second lease (immediately expired) & simulate crash after eventBus.publish before completeOutboxEffect
+    const expiredClaim = await pgAutopilotStore.claimOutboxEffects(pgLeaseRunId, {
+      leaseSeconds: 0,
+      now: new Date(Date.now() - 5000),
+    });
+    assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
+    eventBus.clear();
+    let busDeliveries = 0;
+    const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
+    eventBus.publish({
+      type: 'story:published',
+      idempotencyKey: expiredClaim.find((e) => e.effectType === 'event_bus_story_published')!.effectKey,
+      payload: { storyId: pgStory.id },
+    });
+    // Restarted dispatcher re-claims expired lease & EventBus deduplicates same idempotencyKey
+    const leaseRunObj = (await restartedPgStore2.getById(pgLeaseRunId))!;
+    const leaseRecovered = await dispatchDurableOutboxEffects(leaseRunObj, pgStory, editorPrincipal, restartedPgStore2, undefined);
+    unsubBus();
+    assert(
+      busDeliveries === 1 && leaseRecovered.postEffectsCompletedAt !== undefined,
+      'Issue #156 Outbox Boundary B: expired lease recovered and EventBus deduplicated by effect_key',
+    );
+
+    // Boundary E: Canonical story already saved ('published') via evaluatePublicationContractAsync, run still 'publishing' with 0 outbox rows
+    const pgReconRunId = 'ffff3333-3333-4333-8333-333333333333';
+    const pgReconStoryId = `story-${pgReconRunId}`;
+    const baseReconStory = {
+      id: pgReconStoryId,
+      title: 'PG Boundary E Recovery',
+      slug: 'pg-boundary-e-recovery',
+      headline: 'PG Boundary E Recovery',
+      summary: 'Comprehensive editorial summary for Boundary E PostgreSQL recovery.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Port cargo containers.',
+      author: writerA,
+      category: 'economy',
+      status: 'review' as const,
+      publicationStatus: 'draft' as const,
+      storyType: 'standard' as const,
+      evidenceScore: 85,
+      readingTime: 2,
+      publishedAt: '',
+      createdAt: pgNow,
+      updatedAt: pgNow,
+      tags: ['economy'],
+      blocks: [{ id: 'b-e', type: 'paragraph' as const, data: { text: 'Body' } }],
+      sources: [
+        {
+          id: 'src-e-1',
+          title: 'Ministry Release',
+          url: 'https://commerce.gov.in/e-recovery',
+          accessedAt: pgNow,
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: 'clm-e-1',
+          claim: 'Verified claim.',
+          data: 'Verified data.',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/e-recovery',
+          archiveId: 'arch-e-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: 'src-e-1',
+        },
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    const auditE = createValidGoldStandardAudit(baseReconStory);
+    const readyE = { ...baseReconStory, goldStandardAudit: auditE, contentFingerprint: auditE.contentFingerprint };
+    await storyRepoPg.saveStory(readyE);
+    const decE = await evaluatePublicationContractAsync(
+      readyE,
+      { ...readyE, status: 'published', publishedAt: pgNow },
+      editorPrincipal,
+      {
+        now: new Date(pgNow),
+        vault: {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 2048,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never,
+      },
+    );
+    await storyRepoPg.saveStory(decE.updatedStory!, { publicationToken: decE.publicationToken! });
+
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: pgReconRunId,
+        idempotencyKey: 'pg-outbox-recon-e',
+        topic: 'PG Boundary E Recovery',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'intake',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: pgReconRunId,
+        eventType: 'autopilot.intake',
+        actorId: writerA,
+        fromStage: null,
+        toStage: 'intake',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      pgReconRunId,
+      1,
+      { stage: 'publishing', storyId: pgReconStoryId },
+      {
+        runId: pgReconRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    let reconSaveCalls = 0;
+    const spiedReconRepo = {
+      ...storyRepoPg,
+      getStory: storyRepoPg.getStory.bind(storyRepoPg),
+      saveStory: async () => { reconSaveCalls++; },
+    } as unknown as InstanceType<typeof MemoryStoryService>;
+    const reconRes = await approveAndPublishAutopilotRun(pgReconRunId, editorPrincipal, spiedReconRepo, restartedPgStore2);
+    const reconOutbox = await restartedPgStore2.getOutboxEffects(pgReconRunId);
+    assert(
+      reconSaveCalls === 0 &&
+        reconRes.run.stage === 'published' &&
+        reconRes.run.postEffectsCompletedAt !== undefined &&
+        reconOutbox.length === 2 &&
+        reconOutbox.every((e) => e.status === 'completed'),
+      'Issue #156 Outbox Boundary E: reconciled published run and reconstructed + completed 2 outbox entries without republishing story',
+    );
+
+    // Operational Readiness: Separate EventBus + Restarted Dispatcher + Durable Consumer Deduplication
+    const { recoverPendingAutopilotOutbox } = await import('../../services/editorial/topic-autopilot');
+    const { EventBus } = await import('../../lib/events/event-bus');
+
+    // Verify new RPC security (batch claim, requeue, consumer receipt, consumptions table)
+    const opsRpcMeta = await client.query(`
+      SELECT p.proname, p.prosecdef, p.proconfig
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE n.nspname = 'newsroom'
+        AND p.proname IN (
+          'fn_autopilot_claim_pending_outbox_batch',
+          'fn_autopilot_requeue_outbox_effect',
+          'fn_autopilot_record_consumer_receipt'
+        )
+      ORDER BY p.proname
+    `);
+    assert(opsRpcMeta.rows.length === 3, 'Issue #156 Ops: all 3 operational outbox/consumer RPCs exist');
+    for (const row of opsRpcMeta.rows) {
+      const cfg: string[] = row.proconfig ?? [];
+      const sp = cfg.find((c) => c.startsWith('search_path=')) ?? '';
+      assert(
+        row.prosecdef === true && sp.includes('pg_catalog') && sp.endsWith('pg_temp'),
+        `Issue #156 Ops: ${row.proname} is SECURITY DEFINER with pinned search_path (${sp})`,
+      );
+    }
+
+    await client.query('BEGIN');
+    await actAs(client, 'authenticated', { sub: writerA });
+    let authConsumptionsDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.story_production_outbox_consumptions`);
+    } catch {
+      authConsumptionsDenied = true;
+    }
+    assert(authConsumptionsDenied, 'Issue #156 Ops: authenticated denied SELECT on story_production_outbox_consumptions');
+    let authBatchDenied = false;
+    try {
+      await client.query(`SELECT * FROM newsroom.fn_autopilot_claim_pending_outbox_batch(10, 60, now())`);
+    } catch {
+      authBatchDenied = true;
+    }
+    assert(authBatchDenied, 'Issue #156 Ops: authenticated denied EXECUTE on fn_autopilot_claim_pending_outbox_batch');
+    await client.query('ROLLBACK');
+
+    // Process-Restart Test with Separate EventBus & Restarted Dispatcher:
+    // Distinguish duplicate transport delivery (2) vs duplicate business-side effect (1)
+    const restartRunId = 'ffff4444-4444-4444-8444-444444444444';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: restartRunId,
+        idempotencyKey: 'pg-ops-restart-1',
+        topic: 'PG Ops Restart Test',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: restartRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      restartRunId,
+      1,
+      { stage: 'published', storyId: pgStoryId, publishedAt: pgNow },
+      {
+        runId: restartRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      buildPublicationOutboxEffects(restartRunId, pgStory, editorPrincipal),
+    );
+
+    let transportDeliveries = 0;
+    let businessEffects = 0;
+
+    // Process 1: Dispatcher 1 + EventBus 1
+    const bus1 = EventBus.createIsolated();
+    bus1.subscribe('story:published', async (evt) => {
+      transportDeliveries++;
+      const firstTime = await pgAutopilotStore.recordConsumerReceipt(
+        'webhook-notifier',
+        evt.idempotencyKey ?? String(evt.payload.effectKey),
+        restartRunId,
+      );
+      if (firstTime) businessEffects++;
+    });
+    const claimed1 = await pgAutopilotStore.claimOutboxEffects(restartRunId, {
+      leaseSeconds: 0,
+      now: new Date(Date.now() - 5000),
+    });
+    const ev1 = claimed1.find((e) => e.effectType === 'event_bus_story_published')!;
+    bus1.publish({
+      type: 'story:published',
+      idempotencyKey: ev1.effectKey,
+      payload: { storyId: pgStory.id, effectKey: ev1.effectKey },
+    });
+    await new Promise((r) => setTimeout(r, 20));
+    // Process 1 terminates BEFORE completeOutboxEffect is committed!
+
+    // Process 2: Fresh Dispatcher (restartedPgStore3) + Fresh EventBus (bus2)
+    const restartedPgStore3 = new SupabaseTopicAutopilotStore(pgSupaClient as never);
+    const bus2 = EventBus.createIsolated();
+    bus2.subscribe('story:published', async (evt) => {
+      transportDeliveries++;
+      const firstTime = await restartedPgStore3.recordConsumerReceipt(
+        'webhook-notifier',
+        evt.idempotencyKey ?? String(evt.payload.effectKey),
+        restartRunId,
+      );
+      if (firstTime) businessEffects++;
+    });
+
+    // Recover via background sweeper WITHOUT any new approval request
+    const sweepRes = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+      now: new Date(Date.now() + 5000),
+      dispatchEffect: async (eff) => {
+        if (eff.effectType === 'event_bus_story_published') {
+          bus2.publish({
+            type: 'story:published',
+            idempotencyKey: eff.effectKey,
+            payload: { storyId: pgStory.id, effectKey: eff.effectKey },
+          });
+          await new Promise((r) => setTimeout(r, 20));
+        }
+      },
+    });
+    assert(
+      sweepRes.completed === 2 && transportDeliveries === 2 && businessEffects === 1,
+      `Issue #156 Ops Restart: at-least-once transport (${transportDeliveries}) deduplicated to 1 business effect (${businessEffects}) across fresh EventBus & restarted dispatcher`,
+    );
+
+    // Concurrent claims & Max-attempts Dead-Letter + Manual Requeue
+    const dlqRunId = 'ffff5555-5555-4555-8555-555555555555';
+    await pgAutopilotStore.claimOrCreateRun(
+      {
+        id: dlqRunId,
+        idempotencyKey: 'pg-ops-dlq-1',
+        topic: 'PG Ops DLQ Test',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: writerA,
+        stage: 'publishing',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 1,
+        claimsCount: 1,
+        contradictionsCount: 0,
+        createdAt: pgNow,
+        updatedAt: pgNow,
+      },
+      {
+        runId: dlqRunId,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: writerA,
+        fromStage: 'intake',
+        toStage: 'publishing',
+        createdAt: pgNow,
+      },
+    );
+    await pgAutopilotStore.transitionRun(
+      dlqRunId,
+      1,
+      { stage: 'published', storyId: pgStoryId, publishedAt: pgNow },
+      {
+        runId: dlqRunId,
+        eventType: 'autopilot.published',
+        actorId: writerA,
+        fromStage: 'publishing',
+        toStage: 'published',
+        createdAt: pgNow,
+      },
+      [
+        {
+          storyId: pgStoryId,
+          effectType: 'isr_revalidate_paths',
+          effectKey: `autopilot:${dlqRunId}:isr_revalidate_paths:${pgStoryId}`,
+          payload: { paths: ['/'] },
+        },
+      ],
+    );
+
+    // Concurrent claims: only one worker claims the pending row
+    const [cA, cB] = await Promise.all([
+      restartedPgStore3.claimPendingOutboxBatch({ limit: 10 }),
+      pgAutopilotStore.claimPendingOutboxBatch({ limit: 10 }),
+    ]);
+    assert(
+      cA.length + cB.length === 1,
+      `Issue #156 Ops Concurrency: concurrent batch claims yielded exactly 1 owner (${cA.length} + ${cB.length})`,
+    );
+    const dlqEntry = cA[0] ?? cB[0];
+    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1');
+
+    // Exhaust remaining 4 attempts (total 5) -> transitions to dead_letter + audit event
+    for (let attempt = 2; attempt <= 5; attempt++) {
+      const s = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+        dispatchEffect: () => { throw new Error(`err-${attempt}`); },
+      });
+      if (attempt === 5) {
+        assert(s.deadLettered === 1, 'Issue #156 Ops DLQ: 5th failed attempt moves entry to dead_letter');
+      }
+    }
+    const dlqList = await restartedPgStore3.listDeadLetterOutboxEffects();
+    assert(
+      dlqList.some((e) => e.id === dlqEntry.id && e.status === 'dead_letter' && e.attempts === 5),
+      'Issue #156 Ops DLQ: dead-lettered entry observable via listDeadLetterOutboxEffects',
+    );
+    const dlqEvents = await restartedPgStore3.getAuditEvents(dlqRunId);
+    assert(
+      dlqEvents.some((e) => e.eventType === 'autopilot.outbox_dead_lettered'),
+      'Issue #156 Ops DLQ: autopilot.outbox_dead_lettered audit event recorded',
+    );
+
+    // Manual requeue -> recovered by worker
+    const requeued = await restartedPgStore3.requeueOutboxEffect(dlqEntry.id, writerA);
+    assert(requeued?.status === 'pending' && requeued.attempts === 0, 'Issue #156 Ops DLQ: requeueOutboxEffect resets status & attempts');
+    const afterRequeue = await recoverPendingAutopilotOutbox(storyRepoPg, restartedPgStore3, {
+      dispatchEffect: () => {},
+    });
+    assert(
+      afterRequeue.completed === 1 && (await restartedPgStore3.getById(dlqRunId))?.postEffectsCompletedAt !== undefined,
+      'Issue #156 Ops DLQ: requeued entry recovered and run stamped postEffectsCompletedAt',
+    );
+
+    // Consumer Receipt Atomicity Failure Windows (A, B, C, D) in Real PostgreSQL
+    await client.query(`
+      CREATE TEMP TABLE tmp_business_mutations (
+        id serial PRIMARY KEY,
+        effect_key text NOT NULL,
+        worker_id text NOT NULL
+      )
+    `);
+
+    const atomicEffectKey = `autopilot:${restartRunId}:atomic-db-consumer`;
+    const runAtomicDbConsumer = async (
+      conn: InstanceType<typeof Client>,
+      consumerName: string,
+      effectKey: string,
+      workerId: string,
+      opts?: { crashBeforeMutation?: boolean; crashBeforeCommit?: boolean },
+    ): Promise<boolean> => {
+      await conn.query('BEGIN');
+      try {
+        const recRes = await conn.query(
+          `SELECT newsroom.fn_autopilot_record_consumer_receipt($1, $2, $3::uuid, now()) AS inserted`,
+          [consumerName, effectKey, restartRunId],
+        );
+        const inserted = Boolean(recRes.rows[0]?.inserted);
+        if (!inserted) {
+          await conn.query('COMMIT');
+          return false;
+        }
+        if (opts?.crashBeforeMutation) {
+          throw new Error('CRASH_WINDOW_A_BEFORE_MUTATION');
+        }
+        await conn.query(
+          `INSERT INTO tmp_business_mutations (effect_key, worker_id) VALUES ($1, $2)`,
+          [effectKey, workerId],
+        );
+        if (opts?.crashBeforeCommit) {
+          throw new Error('CRASH_WINDOW_B_BEFORE_COMMIT');
+        }
+        await conn.query('COMMIT');
+        return true;
+      } catch (err) {
+        await conn.query('ROLLBACK');
+        throw err;
+      }
+    };
+
+    // Window A: Crash after receipt insert, before business mutation -> both roll back -> retry succeeds once
+    let winAThrew = false;
+    try {
+      await runAtomicDbConsumer(client, 'db-projection', atomicEffectKey, 'w1', { crashBeforeMutation: true });
+    } catch {
+      winAThrew = true;
+    }
+    const winACountAfterCrash = (
+      await client.query(`SELECT COUNT(*)::int AS cnt FROM tmp_business_mutations WHERE effect_key = $1`, [atomicEffectKey])
+    ).rows[0].cnt;
+    assert(winAThrew && winACountAfterCrash === 0, 'Issue #156 Receipt Window A: crash before mutation rolled back receipt and mutation');
+
+    // Window B: Business mutation runs, crash before commit -> both roll back
+    let winBThrew = false;
+    try {
+      await runAtomicDbConsumer(client, 'db-projection', atomicEffectKey, 'w1', { crashBeforeCommit: true });
+    } catch {
+      winBThrew = true;
+    }
+    const winBCountAfterCrash = (
+      await client.query(`SELECT COUNT(*)::int AS cnt FROM tmp_business_mutations WHERE effect_key = $1`, [atomicEffectKey])
+    ).rows[0].cnt;
+    assert(winBThrew && winBCountAfterCrash === 0, 'Issue #156 Receipt Window B: crash before commit rolled back mutation and receipt');
+
+    // Window C: Two concurrent workers receive the same effect concurrently (2 separate PG connections)
+    const workerConn2 = pg.getPgClient();
+    await workerConn2.connect();
+    try {
+      // Note: tmp_business_mutations is session-local, so use newsroom.story_production_audit_events or a real table?
+      // Use a real table in public schema for cross-connection concurrency verification!
+      await client.query(`
+        CREATE TABLE IF NOT EXISTS public.test_consumer_business_log (
+          id serial PRIMARY KEY,
+          effect_key text NOT NULL,
+          worker_id text NOT NULL
+        )
+      `);
+      const runConcurrentDbConsumer = async (conn: InstanceType<typeof Client>, workerId: string): Promise<boolean> => {
+        await conn.query('BEGIN');
+        try {
+          const recRes = await conn.query(
+            `SELECT newsroom.fn_autopilot_record_consumer_receipt($1, $2, $3::uuid, now()) AS inserted`,
+            ['db-projection', atomicEffectKey, restartRunId],
+          );
+          if (!recRes.rows[0]?.inserted) {
+            await conn.query('COMMIT');
+            return false;
+          }
+          await conn.query(
+            `INSERT INTO public.test_consumer_business_log (effect_key, worker_id) VALUES ($1, $2)`,
+            [atomicEffectKey, workerId],
+          );
+          await conn.query('COMMIT');
+          return true;
+        } catch (err) {
+          await conn.query('ROLLBACK');
+          throw err;
+        }
+      };
+
+      const [resW1, resW2] = await Promise.all([
+        runConcurrentDbConsumer(client, 'worker-1'),
+        runConcurrentDbConsumer(workerConn2, 'worker-2'),
+      ]);
+      const concCount = (
+        await client.query(`SELECT COUNT(*)::int AS cnt FROM public.test_consumer_business_log WHERE effect_key = $1`, [atomicEffectKey])
+      ).rows[0].cnt;
+      assert(
+        ((resW1 && !resW2) || (!resW1 && resW2)) && concCount === 1,
+        `Issue #156 Receipt Window C: concurrent workers serialized to exactly 1 business mutation (w1=${resW1}, w2=${resW2}, count=${concCount})`,
+      );
+
+      // Window D: Process restarts with fresh EventBus and receives the same effect
+      const freshBus = EventBus.createIsolated();
+      let busDeliveriesD = 0;
+      let dbAppliedD = false;
+      freshBus.subscribe('story:published', async (evt) => {
+        busDeliveriesD++;
+        dbAppliedD = await runConcurrentDbConsumer(workerConn2, 'worker-restart');
+      });
+      freshBus.publish({
+        type: 'story:published',
+        idempotencyKey: atomicEffectKey,
+        payload: { effectKey: atomicEffectKey },
+      });
+      await new Promise((r) => setTimeout(r, 30));
+      const countAfterRestart = (
+        await client.query(`SELECT COUNT(*)::int AS cnt FROM public.test_consumer_business_log WHERE effect_key = $1`, [atomicEffectKey])
+      ).rows[0].cnt;
+      assert(
+        busDeliveriesD === 1 && dbAppliedD === false && countAfterRestart === 1,
+        `Issue #156 Receipt Window D: fresh EventBus transport delivered (${busDeliveriesD}), DB receipt blocked duplicate (${countAfterRestart})`,
+      );
+      await client.query(`DROP TABLE IF EXISTS public.test_consumer_business_log`);
+    } finally {
+      await workerConn2.end().catch(() => {});
+    }
+
     // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────

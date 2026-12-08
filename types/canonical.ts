@@ -943,6 +943,7 @@ export interface Event {
   payload: Record<string, unknown>;
   timestamp: string;
   userId?: string;
+  idempotencyKey?: string;
 }
 
 // ─── Knowledge Lifecycle & Editorial Workflow ─────────────────────────────────
