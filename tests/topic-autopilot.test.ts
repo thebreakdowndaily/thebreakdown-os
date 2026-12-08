@@ -13,9 +13,9 @@ import {
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
-import { handleAutopilotPost } from '@/app/api/v2/newsroom/autopilot/route';
-import { handleAutopilotApprovePost } from '@/app/api/v2/newsroom/autopilot/[id]/approve/route';
-import { handleAutopilotOutboxRecoverGet } from '@/app/api/v2/newsroom/autopilot/outbox/recover/route';
+import { handleAutopilotPost } from '@/app/api/v2/newsroom/autopilot/handlers';
+import { handleAutopilotApprovePost } from '@/app/api/v2/newsroom/autopilot/[id]/approve/handlers';
+import { handleAutopilotOutboxRecoverGet } from '@/app/api/v2/newsroom/autopilot/outbox/recover/handlers';
 import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
