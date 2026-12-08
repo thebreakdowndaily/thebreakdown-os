@@ -398,6 +398,340 @@ describe('Research Intelligence Core — persistence round-trips', () => {
   });
 });
 
+describe('ResearchSupabaseStateRepository — concurrency and merge hardening', () => {
+  beforeEach(() => {
+    ResearchIntelligenceCore.resetInstance();
+  });
+
+  function createSupabaseMockHarness(options?: { failUpdatesCount?: number }) {
+    let remoteRow: { id: string; metric_value: number; metadata: ResearchPersistedState } | null = null;
+    let remainingUpdateConflicts = options?.failUpdatesCount ?? 0;
+
+    const createMockClient = () => ({
+      from: (_table: string) => ({
+        select: () => ({
+          eq: () => ({
+            maybeSingle: async () => ({
+              data: remoteRow ? structuredClone(remoteRow) : null,
+              error: null,
+            }),
+          }),
+        }),
+        insert: (row: { id: string; metric_value: number; metadata: ResearchPersistedState }) => ({
+          select: async () => {
+            if (remoteRow) return { data: [], error: null };
+            remoteRow = structuredClone(row);
+            return { data: [structuredClone(remoteRow)], error: null };
+          },
+        }),
+        update: (patch: { metric_value: number; metadata: ResearchPersistedState }) => ({
+          eq: (_col1: string, idVal: string) => ({
+            eq: (_col2: string, expectedVer: number) => ({
+              select: async () => {
+                if (remainingUpdateConflicts > 0) {
+                  remainingUpdateConflicts -= 1;
+                  return { data: [], error: null };
+                }
+                if (!remoteRow || remoteRow.id !== idVal || remoteRow.metric_value !== expectedVer) {
+                  return { data: [], error: null };
+                }
+                remoteRow = { id: idVal, ...structuredClone(patch) };
+                return { data: [structuredClone(remoteRow)], error: null };
+              },
+            }),
+          }),
+        }),
+      }),
+    });
+
+    const makeRepo = async () => {
+      const { ResearchSupabaseStateRepository } = await import(
+        '../../services/intelligence/research/persistence/supabase'
+      );
+      const repo = new ResearchSupabaseStateRepository();
+      (repo as unknown as { client: unknown }).client = createMockClient();
+      return repo;
+    };
+
+    return {
+      makeRepo,
+      getRemoteRow: () => remoteRow,
+      setRemoteConflicts: (count: number) => {
+        remainingUpdateConflicts = count;
+      },
+    };
+  }
+
+  it('preserves both sources and project relationship IDs when two workers concurrently save to the same project, and survives a second local save', async () => {
+    const harness = createSupabaseMockHarness();
+
+    // Seed initial shared project
+    const seedRepo = await harness.makeRepo();
+    const seedCore = ResearchIntelligenceCore.getInstance(seedRepo, []);
+    await seedCore.ensureLoaded();
+    const seededProject = seedCore.createProject({
+      id: 'rp_shared_156',
+      title: 'Shared Project',
+      description: 'Concurrency test',
+      createdBy: 'seed',
+    });
+    await seedCore.flush();
+
+    // Worker A loads initial state
+    ResearchIntelligenceCore.resetInstance();
+    const repoA = await harness.makeRepo();
+    const coreA = ResearchIntelligenceCore.getInstance(repoA, []);
+    await coreA.ensureLoaded();
+
+    // Worker B loads initial state independently
+    ResearchIntelligenceCore.resetInstance();
+    const repoB = await harness.makeRepo();
+    const coreB = ResearchIntelligenceCore.getInstance(repoB, []);
+    await coreB.ensureLoaded();
+
+    // Worker A adds source A and updates project A
+    const projA = coreA.getProject(seededProject.id)!;
+    coreA.addSource({
+      id: 'src_worker_a',
+      projectId: projA.id,
+      title: 'Source A',
+      discoveredAt: '2026-12-08T10:00:00.000Z',
+      url: 'https://example.org/a',
+      canonicalUrl: 'https://example.org/a',
+      sourceType: 'GOVERNMENT',
+      sourceClass: 'OFFICIAL',
+      adapter: 'fixture',
+      relevanceScore: 0.9,
+      authorityScore: 0.9,
+      freshnessScore: 0.9,
+      status: 'VERIFIED',
+      syndicatedCopies: [],
+    });
+    projA.sourceIds.push('src_worker_a');
+    projA.runIds.push('run_a');
+    projA.updatedAt = '2026-12-08T10:00:01.000Z';
+
+    // Worker B adds source B independently using its stale snapshot
+    const projB = coreB.getProject(seededProject.id)!;
+    coreB.addSource({
+      id: 'src_worker_b',
+      projectId: projB.id,
+      title: 'Source B',
+      discoveredAt: '2026-12-08T10:00:02.000Z',
+      url: 'https://example.org/b',
+      canonicalUrl: 'https://example.org/b',
+      sourceType: 'NEWS',
+      sourceClass: 'HIGH_QUALITY_SECONDARY',
+      adapter: 'fixture',
+      relevanceScore: 0.8,
+      authorityScore: 0.7,
+      freshnessScore: 0.9,
+      status: 'VERIFIED',
+      syndicatedCopies: [],
+    });
+    projB.sourceIds.push('src_worker_b');
+    projB.runIds.push('run_b');
+    projB.updatedAt = '2026-12-08T10:00:03.000Z';
+
+    // Worker A saves first, then Worker B saves with its stale snapshot
+    await coreA.flush();
+    await coreB.flush();
+
+    // Subsequent second save by Worker B (reproduces 991a633e path where remoteVersion === lastLoadedVersion)
+    projB.updatedAt = '2026-12-08T10:00:04.000Z';
+    await coreB.flush();
+
+    // Reload through a third fresh repository instance (no cache)
+    ResearchIntelligenceCore.resetInstance();
+    const repoC = await harness.makeRepo();
+    const coreC = ResearchIntelligenceCore.getInstance(repoC, []);
+    await coreC.ensureLoaded();
+
+    const reloadedProj = coreC.getProject(seededProject.id)!;
+    expect(coreC.getSources(seededProject.id).map((s) => s.id)).toEqual(
+      expect.arrayContaining(['src_worker_a', 'src_worker_b']),
+    );
+    expect(reloadedProj.sourceIds).toEqual(expect.arrayContaining(['src_worker_a', 'src_worker_b']));
+    expect(reloadedProj.runIds).toEqual(expect.arrayContaining(['run_a', 'run_b']));
+  });
+
+  it('merges concurrent updates to the same ResearchClaim, ResearchSource, and CorroborationCluster without losing evidence or membership', async () => {
+    const harness = createSupabaseMockHarness();
+
+    const seedState: ResearchPersistedState = {
+      ...emptyPersistedState(),
+      sources: [
+        {
+          id: 'src_shared',
+          projectId: 'rp_1',
+          title: 'Shared Source',
+          discoveredAt: '2026-12-08T10:00:00.000Z',
+          url: 'https://commerce.gov.in/release',
+          canonicalUrl: 'https://commerce.gov.in/release',
+          sourceType: 'GOVERNMENT',
+          sourceClass: 'OFFICIAL',
+          adapter: 'fixture',
+          relevanceScore: 0.8,
+          authorityScore: 0.9,
+          freshnessScore: 0.9,
+          status: 'DISCOVERED',
+          syndicatedCopies: [],
+        },
+      ],
+      claims: [
+        {
+          id: 'clm_shared',
+          projectId: 'rp_1',
+          claimText: 'Tariffs reduced by 10%.',
+          normalizedClaim: 'tariffs reduced by 10%',
+          documentId: 'doc_1',
+          sourceId: 'src_shared',
+          evidenceSpan: 'Tariffs reduced by 10%.',
+          claimType: 'FACT',
+          entityMentions: ['India'],
+          extractionConfidence: 0.85,
+          attribution: { isAttributed: true, attributionSource: 'Ministry', statement: 'Tariffs reduced by 10%.' },
+          verificationState: 'UNVERIFIED',
+          contradictionIds: [],
+          firstSeenAt: '2026-12-08T10:00:00.000Z',
+        },
+      ],
+      clusters: [
+        {
+          id: 'clu_tariffs_reduced',
+          projectId: 'rp_1',
+          claimIds: ['clm_shared'],
+          proposition: 'tariffs reduced by 10%',
+          status: 'UNVERIFIED',
+          sourceCount: 1,
+          independentSourceCount: 1,
+          primarySourceCount: 1,
+          hasPrimarySource: true,
+          firstSeenAt: '2026-12-08T10:00:00.000Z',
+        },
+      ],
+    };
+
+    const seedRepo = await harness.makeRepo();
+    await seedRepo.save(seedState);
+
+    // Worker A verifies source, corroborates claim, adds contradiction c_a and cluster claim clm_a
+    const stateA = structuredClone(seedState);
+    stateA.sources[0].status = 'VERIFIED';
+    stateA.sources[0].contentHash = 'sha256_abc';
+    stateA.sources[0].syndicatedCopies.push('src_copy_a');
+    stateA.claims[0].verificationState = 'PRIMARY_SOURCE_CONFIRMED';
+    stateA.claims[0].lastVerifiedAt = '2026-12-08T10:05:00.000Z';
+    stateA.claims[0].contradictionIds.push('ctr_a');
+    stateA.claims[0].entityMentions.push('US');
+    stateA.clusters[0].claimIds.push('clm_a');
+    stateA.clusters[0].sourceCount = 2;
+    stateA.clusters[0].independentSourceCount = 2;
+    stateA.clusters[0].status = 'PRIMARY_SOURCE_CONFIRMED';
+
+    // Worker B has stale source status DISCOVERED, adds copy_b, contradiction ctr_b, cluster claim clm_b
+    const stateB = structuredClone(seedState);
+    stateB.sources[0].syndicatedCopies.push('src_copy_b');
+    stateB.claims[0].contradictionIds.push('ctr_b');
+    stateB.claims[0].lastVerifiedAt = '2026-12-08T10:01:00.000Z';
+    stateB.clusters[0].claimIds.push('clm_b');
+    stateB.clusters[0].sourceCount = 2;
+
+    const repoA = await harness.makeRepo();
+    const repoB = await harness.makeRepo();
+    await repoA.load();
+    await repoB.load();
+    await repoA.save(stateA);
+    await repoB.save(stateB);
+
+    // Verify through a fresh repository instance
+    const repoVerify = await harness.makeRepo();
+    const loaded = await repoVerify.load();
+    expect(loaded).not.toBeNull();
+    expect(loaded!.sources[0].status).toBe('VERIFIED');
+    expect(loaded!.sources[0].contentHash).toBe('sha256_abc');
+    expect(loaded!.sources[0].syndicatedCopies).toEqual(expect.arrayContaining(['src_copy_a', 'src_copy_b']));
+    expect(loaded!.claims[0].verificationState).toBe('PRIMARY_SOURCE_CONFIRMED');
+    expect(loaded!.claims[0].contradictionIds).toEqual(expect.arrayContaining(['ctr_a', 'ctr_b']));
+    expect(loaded!.claims[0].entityMentions).toEqual(expect.arrayContaining(['India', 'US']));
+    expect(loaded!.clusters[0].claimIds).toEqual(expect.arrayContaining(['clm_shared', 'clm_a', 'clm_b']));
+    expect(loaded!.clusters[0].sourceCount).toBe(3);
+    expect(loaded!.clusters[0].independentSourceCount).toBe(2);
+    expect(loaded!.clusters[0].status).toBe('PRIMARY_SOURCE_CONFIRMED');
+  });
+
+  it('retries on CAS conflict, and does not poison cachedState when retries are exhausted', async () => {
+    const harness = createSupabaseMockHarness();
+    const repo = await harness.makeRepo();
+
+    const initialState: ResearchPersistedState = {
+      ...emptyPersistedState(),
+      projects: [
+        {
+          id: 'rp_cas_1',
+          title: 'Initial',
+          slug: 'initial',
+          description: 'Initial',
+          status: 'DRAFT',
+          priority: 'P2',
+          createdBy: 'test',
+          createdAt: '2026-12-08T10:00:00.000Z',
+          updatedAt: '2026-12-08T10:00:00.000Z',
+          monitoringEnabled: false,
+          monitoringFrequency: 'DAILY',
+          scope: { geographicScope: [], languages: ['en'] },
+          sourcePolicy: { allowSocial: true, sourceClasses: ['OFFICIAL'] },
+          topics: null,
+          queries: [],
+          sourceIds: [],
+          documentIds: [],
+          claimIds: [],
+          evidenceIds: [],
+          entityIds: [],
+          contradictionIds: [],
+          gapIds: [],
+          timelineEventIds: [],
+          questionIds: [],
+          socialSignalIds: [],
+          clusterIds: [],
+          runIds: [],
+          version: 1,
+        },
+      ],
+    };
+    await repo.save(initialState);
+
+    // 1 CAS conflict followed by retry success
+    harness.setRemoteConflicts(1);
+    const updatedState = structuredClone(initialState);
+    updatedState.projects[0].title = 'After Retry';
+    updatedState.projects[0].updatedAt = '2026-12-08T10:01:00.000Z';
+    await expect(repo.save(updatedState)).resolves.toBeUndefined();
+    expect(harness.getRemoteRow()?.metadata.projects[0].title).toBe('After Retry');
+
+    // Exhaust all 3 retries: must throw and NOT poison cachedState
+    harness.setRemoteConflicts(5);
+    const failedState = structuredClone(updatedState);
+    failedState.projects[0].title = 'Unsaved Poison';
+    failedState.projects[0].updatedAt = '2026-12-08T10:02:00.000Z';
+    await expect(repo.save(failedState)).rejects.toThrow('Database write concurrency limit exceeded');
+
+    const cachedAfterFailure = await repo.load();
+    expect(cachedAfterFailure?.projects[0].title).toBe('After Retry');
+
+    // Subsequent recovery save succeeds and persists cleanly for a fresh reader
+    harness.setRemoteConflicts(0);
+    const recoveredState = structuredClone(updatedState);
+    recoveredState.projects[0].title = 'Recovered';
+    recoveredState.projects[0].updatedAt = '2026-12-08T10:03:00.000Z';
+    await expect(repo.save(recoveredState)).resolves.toBeUndefined();
+
+    const freshRepo = await harness.makeRepo();
+    const freshLoaded = await freshRepo.load();
+    expect(freshLoaded?.projects[0].title).toBe('Recovered');
+  });
+});
+
 describe('Research Intelligence Runtime — bootstrap', () => {
   beforeEach(async () => {
     ResearchIntelligenceCore.resetInstance();
