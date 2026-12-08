@@ -13,6 +13,8 @@ import { fixtureAdapter } from '../../services/intelligence/research/adapters/fi
 import {
   MemoryStateRepository,
   ResearchFileStateRepository,
+  ResearchSupabaseStateRepository,
+  createResearchStateRepository,
 } from '../../services/intelligence/research/persistence';
 import { ensureResearchRuntime } from '../../lib/intelligence/research-bootstrap';
 import type { ResearchPersistedState } from '../../services/intelligence/research/persistence';
@@ -920,5 +922,288 @@ describe('Research Intelligence Runtime — bootstrap', () => {
 
     const second = await ensureResearchRuntime();
     expect(second.adaptersProvisioned).toBe(result.adaptersProvisioned);
+  });
+});
+
+describe('Wave 3 (F-04): Warm-worker consistency, merge sync, and fail-closed persistence', () => {
+  function createSharedMockSupabaseHarness() {
+    let remoteRow: { id: string; metric_name: string; metric_value: number; metadata: ResearchPersistedState } | null = null;
+    let failNextLoad = false;
+    let failNextSave = false;
+
+    const createClient = () => ({
+      from: () => ({
+        select: () => ({
+          eq: (_col: string, idVal: string) => ({
+            maybeSingle: async () => {
+              if (failNextLoad) {
+                failNextLoad = false;
+                return { data: null, error: { message: 'simulated load failure' } };
+              }
+              if (remoteRow && remoteRow.id === idVal) {
+                return { data: structuredClone(remoteRow), error: null };
+              }
+              return { data: null, error: null };
+            },
+          }),
+        }),
+        insert: (row: { id: string; metric_name: string; metric_value: number; metadata: ResearchPersistedState }) => ({
+          select: async () => {
+            if (failNextSave) {
+              failNextSave = false;
+              return { data: null, error: { message: 'simulated insert failure' } };
+            }
+            if (remoteRow) return { data: [], error: null };
+            remoteRow = structuredClone(row);
+            return { data: [structuredClone(remoteRow)], error: null };
+          },
+        }),
+        update: (patch: { metric_value: number; metadata: ResearchPersistedState }) => ({
+          eq: (_col1: string, idVal: string) => ({
+            eq: (_col2: string, expectedVer: number) => ({
+              select: async () => {
+                if (failNextSave) {
+                  failNextSave = false;
+                  return { data: null, error: { message: 'simulated update failure' } };
+                }
+                if (!remoteRow || remoteRow.id !== idVal || remoteRow.metric_value !== expectedVer) {
+                  return { data: [], error: null };
+                }
+                remoteRow = { ...remoteRow, ...structuredClone(patch) };
+                return { data: [structuredClone(remoteRow)], error: null };
+              },
+            }),
+          }),
+        }),
+      }),
+    });
+
+    return {
+      createRepo: () => {
+        const repo = new ResearchSupabaseStateRepository();
+        (repo as unknown as { client: unknown }).client = createClient();
+        return repo;
+      },
+      setFailNextLoad: (v: boolean) => { failNextLoad = v; },
+      setFailNextSave: (v: boolean) => { failNextSave = v; },
+      getRemoteVersion: () => remoteRow?.metric_value ?? 0,
+    };
+  }
+
+  it('synchronizes warm workers on refresh, merges concurrent project additions into core.state, and verifies via a third fresh instance', async () => {
+    const harness = createSharedMockSupabaseHarness();
+
+    // Seed initial project from Worker A
+    ResearchIntelligenceCore.resetInstance();
+    const coreA = ResearchIntelligenceCore.getInstance(harness.createRepo(), []);
+    await coreA.ensureLoaded();
+    const project = coreA.createProject({
+      id: 'rp_wave3_shared',
+      title: 'Shared Warm Worker Project',
+      description: 'Initial seed',
+      createdBy: 'worker-a',
+    });
+    await coreA.flush();
+
+    // Warm Worker B loads initial state
+    ResearchIntelligenceCore.resetInstance();
+    const coreB = ResearchIntelligenceCore.getInstance(harness.createRepo(), []);
+    await coreB.ensureLoaded();
+    expect(coreB.getProject(project.id)?.title).toBe('Shared Warm Worker Project');
+
+    // Worker A adds source A and saves
+    coreA.addSource({
+      id: 'src_worker_a',
+      projectId: project.id,
+      url: 'https://pib.gov.in/a',
+      canonicalUrl: 'https://pib.gov.in/a',
+      domain: 'pib.gov.in',
+      title: 'Source A',
+      publisher: 'PIB',
+      sourceType: 'GOVERNMENT',
+      sourceClass: 'OFFICIAL',
+      authorityScore: 95,
+      status: 'VERIFIED',
+      discoveredAt: '2026-12-08T10:00:00.000Z',
+    });
+    coreA.getProject(project.id)!.sourceIds.push('src_worker_a');
+    coreA.persist();
+    await coreA.flush();
+
+    // Warm Worker B refreshes via ensureLoaded({ refresh: true }) and observes A's source
+    await coreB.ensureLoaded({ refresh: true });
+    expect(coreB.getSources(project.id).map((s) => s.id)).toContain('src_worker_a');
+
+    // Worker A adds source A2; concurrently Worker B (without refreshing first) adds source B and flushes
+    coreA.addSource({
+      id: 'src_worker_a2',
+      projectId: project.id,
+      url: 'https://pib.gov.in/a2',
+      canonicalUrl: 'https://pib.gov.in/a2',
+      domain: 'pib.gov.in',
+      title: 'Source A2',
+      publisher: 'PIB',
+      sourceType: 'GOVERNMENT',
+      sourceClass: 'OFFICIAL',
+      authorityScore: 95,
+      status: 'VERIFIED',
+      discoveredAt: '2026-12-08T10:01:00.000Z',
+    });
+    coreA.getProject(project.id)!.sourceIds.push('src_worker_a2');
+    coreA.persist();
+    await coreA.flush();
+
+    coreB.addSource({
+      id: 'src_worker_b',
+      projectId: project.id,
+      url: 'https://rbi.org.in/b',
+      canonicalUrl: 'https://rbi.org.in/b',
+      domain: 'rbi.org.in',
+      title: 'Source B',
+      publisher: 'RBI',
+      sourceType: 'REGULATORS',
+      sourceClass: 'REGULATORY',
+      authorityScore: 96,
+      status: 'VERIFIED',
+      discoveredAt: '2026-12-08T10:02:00.000Z',
+    });
+    coreB.getProject(project.id)!.sourceIds.push('src_worker_b');
+    coreB.persist();
+    await coreB.flush();
+
+    // F-04B: Worker B's local core.state now contains remotely-merged src_worker_a2
+    expect(coreB.getSources(project.id).map((s) => s.id).sort()).toEqual([
+      'src_worker_a',
+      'src_worker_a2',
+      'src_worker_b',
+    ]);
+
+    // Subsequent save from Worker B preserves all three sources
+    coreB.addSource({
+      id: 'src_worker_b2',
+      projectId: project.id,
+      url: 'https://rbi.org.in/b2',
+      canonicalUrl: 'https://rbi.org.in/b2',
+      domain: 'rbi.org.in',
+      title: 'Source B2',
+      publisher: 'RBI',
+      sourceType: 'REGULATORS',
+      sourceClass: 'REGULATORY',
+      authorityScore: 96,
+      status: 'VERIFIED',
+      discoveredAt: '2026-12-08T10:03:00.000Z',
+    });
+    coreB.getProject(project.id)!.sourceIds.push('src_worker_b2');
+    coreB.persist();
+    await coreB.flush();
+
+    // Verify final persisted state through a third, fresh repository instance
+    ResearchIntelligenceCore.resetInstance();
+    const coreC = ResearchIntelligenceCore.getInstance(harness.createRepo(), []);
+    await coreC.ensureLoaded();
+    expect(coreC.getSources(project.id).map((s) => s.id).sort()).toEqual([
+      'src_worker_a',
+      'src_worker_a2',
+      'src_worker_b',
+      'src_worker_b2',
+    ]);
+  });
+
+  it('preserves unsaved local changes across failed save, failed refresh, and subsequent recovery', async () => {
+    const harness = createSharedMockSupabaseHarness();
+    ResearchIntelligenceCore.resetInstance();
+    const core = ResearchIntelligenceCore.getInstance(harness.createRepo(), []);
+    await core.ensureLoaded();
+
+    const project = core.createProject({
+      id: 'rp_wave3_fail_recover',
+      title: 'Failure Recovery Project',
+      description: 'Test dirty preservation',
+      createdBy: 'worker-fail',
+    });
+    await core.flush();
+    expect(core.hasUnsavedChanges()).toBe(false);
+
+    // Mutate locally and fail save -> dirty must remain true
+    core.addSource({
+      id: 'src_unsaved_1',
+      projectId: project.id,
+      url: 'https://cag.gov.in/report',
+      canonicalUrl: 'https://cag.gov.in/report',
+      domain: 'cag.gov.in',
+      title: 'CAG Report',
+      publisher: 'CAG',
+      sourceType: 'GOVERNMENT',
+      sourceClass: 'OFFICIAL',
+      authorityScore: 98,
+      status: 'VERIFIED',
+      discoveredAt: '2026-12-08T11:00:00.000Z',
+    });
+    core.getProject(project.id)!.sourceIds.push('src_unsaved_1');
+    // Trigger failed save via flush() (or persist() + flush() with persistent failure)
+    harness.setFailNextSave(true);
+    await expect(core.flush()).rejects.toThrow(/Research state write failed/);
+    expect(core.hasUnsavedChanges()).toBe(true);
+
+    // Failed refresh must preserve unsaved local changes
+    harness.setFailNextLoad(true);
+    await expect(core.refresh()).rejects.toThrow(/Research state load failed/);
+    expect(core.hasUnsavedChanges()).toBe(true);
+    expect(core.getSources(project.id).map((s) => s.id)).toContain('src_unsaved_1');
+
+    // Recovery flush succeeds and clears dirty flag
+    await core.flush();
+    expect(core.hasUnsavedChanges()).toBe(false);
+
+    ResearchIntelligenceCore.resetInstance();
+    const freshCore = ResearchIntelligenceCore.getInstance(harness.createRepo(), []);
+    await freshCore.ensureLoaded();
+    expect(freshCore.getSources(project.id).map((s) => s.id)).toContain('src_unsaved_1');
+  });
+
+  it('fails closed when Supabase credentials are missing while keeping explicit memory mode working', async () => {
+    const prevUrl = process.env.NEXT_PUBLIC_SUPABASE_URL;
+    const prevKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
+    try {
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+      const unconfigured = new ResearchSupabaseStateRepository();
+      await expect(unconfigured.load()).rejects.toThrow(/NEXT_PUBLIC_SUPABASE_URL/);
+      await expect(unconfigured.save({
+        version: 1,
+        savedAt: new Date().toISOString(),
+        projects: [],
+        queries: [],
+        sources: [],
+        documents: [],
+        claims: [],
+        evidence: [],
+        events: [],
+        questions: [],
+        contradictions: [],
+        gaps: [],
+        socialSignals: [],
+        clusters: [],
+        runs: [],
+        changeEvents: [],
+        storyBriefs: [],
+      })).rejects.toThrow(/NEXT_PUBLIC_SUPABASE_URL/);
+
+      // Explicit development/test memory mode continues to work
+      const memRepo = createResearchStateRepository({ provider: 'memory' });
+      expect(memRepo.kind).toBe('memory');
+      ResearchIntelligenceCore.resetInstance();
+      const memCore = ResearchIntelligenceCore.getInstance(memRepo, []);
+      await memCore.ensureLoaded();
+      const p = memCore.createProject({ title: 'Dev Memory Project', description: 'Local', createdBy: 'dev' });
+      await memCore.flush();
+      expect(memCore.getProject(p.id)?.title).toBe('Dev Memory Project');
+    } finally {
+      if (prevUrl === undefined) delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      else process.env.NEXT_PUBLIC_SUPABASE_URL = prevUrl;
+      if (prevKey === undefined) delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      else process.env.SUPABASE_SERVICE_ROLE_KEY = prevKey;
+    }
   });
 });

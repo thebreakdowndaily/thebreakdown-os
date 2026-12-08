@@ -48,8 +48,8 @@ const CLAIM_VERIFICATION_RANK: Record<ResearchClaimVerificationState, number> = 
   SIGNAL_ONLY: 0,
 };
 
-function mergeUniqueStrings(remote: string[], local: string[]): string[] {
-  return Array.from(new Set([...remote, ...local]));
+function mergeUniqueStrings(remote: string[] = [], local: string[] = []): string[] {
+  return Array.from(new Set([...(remote ?? []), ...(local ?? [])]));
 }
 
 function preferNewerIso(local?: string, remote?: string): string | undefined {
@@ -219,7 +219,7 @@ function mergeCluster(local: CorroborationCluster, remote: CorroborationCluster)
   };
 }
 
-function mergeStates(
+export function mergeStates(
   local: ResearchPersistedState,
   remote: ResearchPersistedState
 ): ResearchPersistedState {
@@ -264,8 +264,9 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
   }
 
   async load(): Promise<ResearchPersistedState | null> {
-    if (this.cachedState) return this.cachedState;
-    if (!this.client) return null;
+    if (!this.client) {
+      throw new Error('ResearchSupabaseStateRepository requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
+    }
 
     try {
       const { data, error } = await this.client
@@ -280,7 +281,11 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
       }
 
       if (data && data.metadata) {
-        this.lastLoadedVersion = Number(data.metric_value) || 0;
+        const remoteVersion = Number(data.metric_value) || 0;
+        if (this.cachedState && remoteVersion === this.lastLoadedVersion) {
+          return this.cachedState;
+        }
+        this.lastLoadedVersion = remoteVersion;
         this.cachedState = data.metadata as ResearchPersistedState;
         return this.cachedState;
       }
@@ -292,10 +297,13 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
     return null;
   }
 
+  getLastSavedState(): ResearchPersistedState | null {
+    return this.cachedState;
+  }
+
   async save(state: ResearchPersistedState): Promise<void> {
     if (!this.client) {
-      this.cachedState = state;
-      return;
+      throw new Error('ResearchSupabaseStateRepository requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.');
     }
 
     let retries = 3;
@@ -353,7 +361,12 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
           resData = data;
         }
 
-        if (!resError && resData && (resData as unknown[]).length > 0) {
+        if (resError) {
+          const msg = (resError as { message?: string }).message ?? String(resError);
+          throw new Error(`Research state write failed: ${msg}`);
+        }
+
+        if (resData && (resData as unknown[]).length > 0) {
           this.cachedState = stateToSave;
           this.lastLoadedVersion = nextVersion;
           return;
@@ -369,5 +382,6 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
         throw err;
       }
     }
+    throw new Error('Database write concurrency limit exceeded');
   }
 }

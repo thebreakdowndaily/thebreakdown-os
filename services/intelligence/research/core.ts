@@ -35,6 +35,7 @@ import type { ResearchSourceAdapter } from './adapters/interface';
 import type { ResearchPersistedState, ResearchStateRepository } from './persistence/state';
 import { emptyPersistedState, RESEARCH_STATE_VERSION } from './persistence/state';
 import { createResearchStateRepository } from './persistence';
+import { mergeStates } from './persistence/supabase';
 import { ResearchAdapterRegistry } from './adapters/registry';
 import { createProjectId, createQuestionId, createStoryBriefId } from '@/lib/intel/research/ids';
 import { toSlug } from '@/lib/intel/research/normalization';
@@ -61,6 +62,8 @@ export class ResearchIntelligenceCore {
   private loaded = false;
   private loadingPromise: Promise<void> | null = null;
   private persistQueue: Promise<void> = Promise.resolve();
+  private dirty = false;
+  private localMutationSeq = 0;
   private readonly adapterRegistry = new ResearchAdapterRegistry();
 
   private constructor(repository?: ResearchStateRepository, adapters?: ResearchSourceAdapter[]) {
@@ -87,20 +90,51 @@ export class ResearchIntelligenceCore {
     ResearchIntelligenceCore.instance = null;
   }
 
-  public async ensureLoaded(): Promise<void> {
-    if (this.loaded) return;
-    if (!this.loadingPromise) {
-      this.loadingPromise = (async () => {
-        const persisted = await this.repository.load();
-        if (persisted && persisted.version === RESEARCH_STATE_VERSION) {
-          this.state = { ...emptyPersistedState(), ...persisted };
-        }
-        this.loaded = true;
-      })().finally(() => {
-        this.loadingPromise = null;
-      });
+  public async ensureLoaded(options?: { refresh?: boolean }): Promise<void> {
+    if (!this.loaded) {
+      if (!this.loadingPromise) {
+        this.loadingPromise = (async () => {
+          const persisted = await this.repository.load();
+          if (persisted && persisted.version === RESEARCH_STATE_VERSION) {
+            this.state = this.dirty
+              ? { ...emptyPersistedState(), ...mergeStates(this.state, persisted) }
+              : { ...emptyPersistedState(), ...persisted };
+          }
+          this.loaded = true;
+        })().finally(() => {
+          this.loadingPromise = null;
+        });
+      }
+      await this.loadingPromise;
+      return;
     }
-    await this.loadingPromise;
+    if (options?.refresh) {
+      await this.refresh();
+    }
+  }
+
+  /**
+   * Refresh state from the durable repository without overwriting unpersisted local changes.
+   * Returns true if a valid repository snapshot was loaded/merged.
+   */
+  public async refresh(): Promise<boolean> {
+    if (this.loadingPromise) {
+      await this.loadingPromise;
+    }
+    const persisted = await this.repository.load();
+    if (!persisted || persisted.version !== RESEARCH_STATE_VERSION) {
+      this.loaded = true;
+      return false;
+    }
+    this.state = this.dirty
+      ? { ...emptyPersistedState(), ...mergeStates(this.state, persisted) }
+      : { ...emptyPersistedState(), ...persisted };
+    this.loaded = true;
+    return true;
+  }
+
+  public hasUnsavedChanges(): boolean {
+    return this.dirty;
   }
 
   /** Current authoritative state (read-only view for exports/audits). */
@@ -111,9 +145,18 @@ export class ResearchIntelligenceCore {
   /** Persist the current authoritative state durably, serialized to prevent stale overwrites. */
   public persistAsync(): Promise<void> {
     const runWrite = async (): Promise<void> => {
+      this.dirty = true;
+      const seqAtStart = this.localMutationSeq;
       this.state.savedAt = new Date().toISOString();
       const snapshot = structuredClone(this.state);
       await Promise.resolve(this.repository.save(snapshot));
+      const merged = this.repository.getLastSavedState?.();
+      if (merged && merged.version === RESEARCH_STATE_VERSION) {
+        applyStateInPlace(this.state, mergeStates(this.state, merged));
+      }
+      if (this.localMutationSeq === seqAtStart) {
+        this.dirty = false;
+      }
     };
 
     const writePromise = this.persistQueue.then(runWrite, runWrite);
@@ -128,6 +171,8 @@ export class ResearchIntelligenceCore {
 
   /** Persist the current authoritative state to the durable repository (queued). */
   public persist(): void {
+    this.localMutationSeq += 1;
+    this.dirty = true;
     void this.persistAsync().catch((err) => {
       console.error('[ResearchIntelligenceCore] persist failed:', err);
     });
@@ -273,6 +318,8 @@ export class ResearchIntelligenceCore {
   }
 
   public addSource(source: ResearchSource): void {
+    this.localMutationSeq += 1;
+    this.dirty = true;
     this.state.sources.push(source);
   }
 
@@ -913,3 +960,40 @@ function buildPackContent(
 }
 
 export const researchIntelligenceCore = ResearchIntelligenceCore.getInstance();
+
+const STATE_ARRAY_KEYS = [
+  'projects',
+  'queries',
+  'sources',
+  'documents',
+  'claims',
+  'evidence',
+  'events',
+  'questions',
+  'contradictions',
+  'gaps',
+  'socialSignals',
+  'clusters',
+  'runs',
+  'changeEvents',
+  'storyBriefs',
+] as const;
+
+function applyStateInPlace(target: ResearchPersistedState, incoming: ResearchPersistedState): void {
+  target.savedAt = incoming.savedAt;
+  for (const key of STATE_ARRAY_KEYS) {
+    const targetArr = target[key] as Array<{ id: string }>;
+    const incomingArr = (incoming[key] as Array<{ id: string }>) ?? [];
+    const byId = new Map(targetArr.map((item) => [item.id, item]));
+    for (const item of incomingArr) {
+      const existing = byId.get(item.id);
+      if (existing) {
+        Object.assign(existing, structuredClone(item));
+      } else {
+        const cloned = structuredClone(item);
+        targetArr.push(cloned);
+        byId.set(item.id, cloned);
+      }
+    }
+  }
+}

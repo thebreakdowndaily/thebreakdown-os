@@ -522,6 +522,10 @@ describe('Issue #156 Wave 2 (F-01 & F-02): End-to-End Production Composition Int
     expect(anonPublicList.data.some((s) => s.id === run.storyId)).toBe(false);
     const anonBySlug = await storyRepo1.getPublicStoryBySlug(persistedDraft!.slug);
     expect(anonBySlug).toBeUndefined();
+    const anonAllList = await storyRepo1.getStories();
+    expect(anonAllList.data.some((s) => s.id === run.storyId)).toBe(false);
+    const anonDirectSlug = await storyRepo1.getStoryBySlug(persistedDraft!.slug);
+    expect(anonDirectSlug).toBeUndefined();
 
     // 6–7. Simulate restart & resume through public API contract (no duplicate story or extra fetch)
     const countBeforeResume = await client.query('SELECT COUNT(*)::int AS cnt FROM public.stories WHERE id = $1', [run.storyId]);

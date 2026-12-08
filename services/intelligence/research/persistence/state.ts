@@ -75,4 +75,5 @@ export interface ResearchStateRepository {
   readonly kind: 'memory' | 'file' | 'supabase';
   load(): ResearchPersistedState | null | Promise<ResearchPersistedState | null>;
   save(state: ResearchPersistedState): void | Promise<void>;
+  getLastSavedState?(): ResearchPersistedState | null;
 }

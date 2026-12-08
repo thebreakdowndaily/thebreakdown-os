@@ -1199,7 +1199,7 @@ export async function runTopicAutopilot(
 
   const core = input.researchCore ?? ResearchIntelligenceCore.getInstance();
   try {
-    await core.ensureLoaded();
+    await core.ensureLoaded({ refresh: true });
 
     let projectId = run.researchProjectId;
     if (projectId) {
