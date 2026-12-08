@@ -124,7 +124,7 @@ export class ResearchSupabaseStateRepository implements ResearchStateRepository 
         const remoteState = remoteRow?.metadata as ResearchPersistedState | null;
 
         let stateToSave = state;
-        if (remoteState && remoteVersion > this.lastLoadedVersion) {
+        if (remoteState) {
           stateToSave = mergeStates(state, remoteState);
         }
 
