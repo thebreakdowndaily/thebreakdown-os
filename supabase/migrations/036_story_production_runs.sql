@@ -1,4 +1,4 @@
--- Migration 035: Durable StoryProductionRun Ledger & Audit Events (Issue #156)
+-- Migration 036: Durable StoryProductionRun Ledger & Audit Events (Issue #156)
 -- Purpose:
 --   1. Durable newsroom.story_production_runs table with unique idempotency_key,
 --      optimistic concurrency control (version), and resumable stage tracking.
