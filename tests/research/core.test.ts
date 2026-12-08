@@ -732,6 +732,182 @@ describe('ResearchSupabaseStateRepository — concurrency and merge hardening', 
   });
 });
 
+describe('Research Pipeline — source retry and corroboration cluster updates', () => {
+  beforeEach(() => {
+    ResearchIntelligenceCore.resetInstance();
+  });
+
+  it('retries previously ACCESS_UNAVAILABLE sources on a subsequent run without duplicating source records', async () => {
+    let shouldFailFetch = true;
+    const transientAdapter = {
+      id: 'transient-test',
+      name: 'Transient Test Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => ({
+        items: [
+          {
+            title: 'India-US Tariff Circular',
+            publisher: 'Ministry of Commerce',
+            publishedAt: '2026-12-01T00:00:00.000Z',
+            url: 'https://commerce.gov.in/tariff-circular-2026',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'Ministry of Commerce announced a 15% tariff quota exemption on specialty steel in 2026.',
+            adapter: 'transient-test',
+            relevanceScore: 0.95,
+          },
+        ],
+        errors: [],
+      }),
+      fetch: async (url: string) => {
+        if (shouldFailFetch) {
+          throw new Error('503 Service Unavailable');
+        }
+        return {
+          url,
+          format: 'HTML' as const,
+          title: 'India-US Tariff Circular',
+          publishedAt: '2026-12-01T00:00:00.000Z',
+          text: 'Ministry of Commerce announced a 15% tariff quota exemption on specialty steel in 2026. The Ministry of Commerce notification applies to bilateral trade.',
+        };
+      },
+    };
+
+    const repository = new MemoryStateRepository();
+    const core = ResearchIntelligenceCore.getInstance(repository, [transientAdapter as never]);
+    await core.ensureLoaded();
+    const project = core.createProject({
+      title: 'India-US trade tariffs',
+      description: 'Transient source retry test',
+      createdBy: 'retry-test',
+    });
+
+    const run1 = await runResearchPipeline(core, project.id, {
+      triggeredBy: 'retry-test',
+      adapters: [transientAdapter as never],
+      now: () => FIXED_NOW,
+    });
+    expect(run1.status).toBe('PARTIAL');
+    expect(core.getSources(project.id)).toHaveLength(1);
+    const failedSource = core.getSources(project.id)[0];
+    expect(failedSource.status).toBe('ACCESS_UNAVAILABLE');
+    expect(failedSource.failureReason).toContain('503 Service Unavailable');
+    expect(core.getDocuments(project.id)).toHaveLength(0);
+
+    // Run 2: transient failure resolves
+    shouldFailFetch = false;
+    const run2 = await runResearchPipeline(core, project.id, {
+      triggeredBy: 'retry-test',
+      adapters: [transientAdapter as never],
+      now: () => new Date('2026-08-15T13:00:00.000Z'),
+    });
+    expect(run2.status).toBe('COMPLETED');
+    expect(core.getSources(project.id)).toHaveLength(1);
+    const retriedSource = core.getSources(project.id)[0];
+    expect(retriedSource.id).toBe(failedSource.id);
+    expect(retriedSource.status).toBe('VERIFIED');
+    expect(retriedSource.failureReason).toBeUndefined();
+    expect(core.getDocuments(project.id)).toHaveLength(1);
+    expect(core.getClaims(project.id).length).toBeGreaterThan(0);
+  });
+
+  it('updates existing CorroborationCluster membership and status when a new source corroborates a claim in a later run', async () => {
+    let phase = 1;
+    const phasedAdapter = {
+      id: 'phased-cluster',
+      name: 'Phased Cluster Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => {
+        if (phase === 1) {
+          return {
+            items: [
+              {
+                title: 'Business Daily Steel Report',
+                publisher: 'Business Daily',
+                publishedAt: '2026-12-01T00:00:00.000Z',
+                url: 'https://businessdaily.example.com/steel-tariff',
+                sourceType: 'NEWS' as const,
+                sourceClass: 'HIGH_QUALITY_SECONDARY' as const,
+                snippet: 'India-US steel tariff quota exemption covers 15% of specialty steel imports in 2026.',
+                adapter: 'phased-cluster',
+                relevanceScore: 0.9,
+              },
+            ],
+            errors: [],
+          };
+        }
+        return {
+          items: [
+            {
+              title: 'Ministry of Commerce Gazette',
+              publisher: 'Ministry of Commerce',
+              publishedAt: '2026-12-02T00:00:00.000Z',
+              url: 'https://commerce.gov.in/steel-tariff-gazette',
+              sourceType: 'GOVERNMENT' as const,
+              sourceClass: 'OFFICIAL' as const,
+              snippet: 'India-US steel tariff quota exemption covers 15% of specialty steel imports in 2026.',
+              adapter: 'phased-cluster',
+              relevanceScore: 0.95,
+            },
+          ],
+          errors: [],
+        };
+      },
+      fetch: async (url: string) => ({
+        url,
+        format: 'HTML' as const,
+        title: url.includes('commerce.gov.in') ? 'Ministry of Commerce Gazette' : 'Business Daily Steel Report',
+        publishedAt: '2026-12-01T00:00:00.000Z',
+        text: url.includes('commerce.gov.in')
+          ? 'India-US steel tariff quota exemption covers 15% of specialty steel imports in 2026. Official gazette issued by Ministry of Commerce.'
+          : 'India-US steel tariff quota exemption covers 15% of specialty steel imports in 2026.',
+      }),
+    };
+
+    const repository = new MemoryStateRepository();
+    const core = ResearchIntelligenceCore.getInstance(repository, [phasedAdapter as never]);
+    await core.ensureLoaded();
+    const project = core.createProject({
+      title: 'India-US steel tariff',
+      description: 'Cluster update across runs',
+      createdBy: 'cluster-test',
+    });
+
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'cluster-test',
+      adapters: [phasedAdapter as never],
+      now: () => FIXED_NOW,
+    });
+
+    const clustersAfterRun1 = core.getClusters(project.id);
+    expect(clustersAfterRun1.length).toBeGreaterThan(0);
+    const initialCluster = clustersAfterRun1[0];
+    expect(initialCluster.sourceCount).toBe(1);
+    expect(initialCluster.hasPrimarySource).toBe(false);
+    expect(initialCluster.status).toBe('PARTIALLY_CORROBORATED');
+
+    // Run 2 introduces an independent OFFICIAL source making the exact same claim
+    phase = 2;
+    await runResearchPipeline(core, project.id, {
+      triggeredBy: 'cluster-test',
+      adapters: [phasedAdapter as never],
+      now: () => new Date('2026-08-15T14:00:00.000Z'),
+    });
+
+    const clustersAfterRun2 = core.getClusters(project.id);
+    expect(clustersAfterRun2.filter((c) => c.id === initialCluster.id)).toHaveLength(1);
+    const updatedCluster = core.getCluster(initialCluster.id)!;
+    expect(updatedCluster.claimIds).toHaveLength(2);
+    expect(updatedCluster.sourceCount).toBe(2);
+    expect(updatedCluster.independentSourceCount).toBe(2);
+    expect(updatedCluster.primarySourceCount).toBe(1);
+    expect(updatedCluster.hasPrimarySource).toBe(true);
+    expect(updatedCluster.status).toBe('PRIMARY_SOURCE_CONFIRMED');
+  });
+});
+
 describe('Research Intelligence Runtime — bootstrap', () => {
   beforeEach(async () => {
     ResearchIntelligenceCore.resetInstance();

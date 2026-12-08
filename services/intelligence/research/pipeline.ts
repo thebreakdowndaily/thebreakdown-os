@@ -361,14 +361,21 @@ export async function runResearchPipeline(
 
   // ── 5. Document fetch ─────────────────────────────────────────────────────
   await runStage('document-fetch', async () => {
-    const existingKeys = new Set(project.sourceIds.map((sid) => {
+    const existingByUrl = new Map<string, ResearchSource>();
+    for (const sid of project.sourceIds) {
       const s = core.getSource(sid);
-      return s ? urlKey(s.url) : '';
-    }).filter((k) => k.length > 0));
+      if (!s) continue;
+      const k = urlKey(s.url);
+      if (k.length > 0) existingByUrl.set(k, s);
+    }
 
     for (const item of acceptedItems.slice(0, maxSources)) {
       const key = urlKey(item.url);
-      if (existingKeys.has(key)) {
+      const existingSource = existingByUrl.get(key);
+      const isRetryableFailure =
+        existingSource &&
+        (existingSource.status === 'ACCESS_UNAVAILABLE' || existingSource.status === 'FAILED');
+      if (existingSource && !isRetryableFailure) {
         run.duplicatesRemoved += 1;
         stage('document-fetch').counts.skippedExisting = (stage('document-fetch').counts.skippedExisting ?? 0) + 1;
         continue;
@@ -382,29 +389,47 @@ export async function runResearchPipeline(
       const adapter = adapters.find((a) => a.id === item.adapter);
       if (!adapter) continue;
 
-      const sourceId = createSourceId();
-      const source: ResearchSource = {
-        id: sourceId,
-        projectId,
-        title: item.title,
-        publisher: item.publisher,
-        publishedAt: item.publishedAt,
-        discoveredAt: nowIso,
-        url: item.url,
-        canonicalUrl: canonicalizeUrl(item.url),
-        sourceType: item.sourceType,
-        sourceClass: item.sourceClass,
-        snippet: item.snippet,
-        queryId: item.queryId,
-        queryText: item.discoveryPath,
-        queryCategory: item.queryCategory,
-        adapter: adapter.id,
-        relevanceScore: item.relevanceScore,
-        authorityScore: 0,
-        freshnessScore: 0,
-        status: 'DISCOVERED',
-        syndicatedCopies: [],
-      };
+      const sourceId = existingSource ? existingSource.id : createSourceId();
+      const source: ResearchSource = existingSource
+        ? Object.assign(existingSource, {
+            title: item.title,
+            publisher: item.publisher,
+            publishedAt: item.publishedAt,
+            discoveredAt: nowIso,
+            canonicalUrl: canonicalizeUrl(item.url),
+            sourceType: item.sourceType,
+            sourceClass: item.sourceClass,
+            snippet: item.snippet,
+            queryId: item.queryId,
+            queryText: item.discoveryPath,
+            queryCategory: item.queryCategory,
+            adapter: adapter.id,
+            relevanceScore: item.relevanceScore,
+            status: 'DISCOVERED' as const,
+            failureReason: undefined,
+          })
+        : {
+            id: sourceId,
+            projectId,
+            title: item.title,
+            publisher: item.publisher,
+            publishedAt: item.publishedAt,
+            discoveredAt: nowIso,
+            url: item.url,
+            canonicalUrl: canonicalizeUrl(item.url),
+            sourceType: item.sourceType,
+            sourceClass: item.sourceClass,
+            snippet: item.snippet,
+            queryId: item.queryId,
+            queryText: item.discoveryPath,
+            queryCategory: item.queryCategory,
+            adapter: adapter.id,
+            relevanceScore: item.relevanceScore,
+            authorityScore: 0,
+            freshnessScore: 0,
+            status: 'DISCOVERED',
+            syndicatedCopies: [],
+          };
 
       let fetched = false;
       try {
@@ -424,11 +449,14 @@ export async function runResearchPipeline(
           run.duplicatesRemoved += 1;
           stage('document-fetch').counts.contentDup = (stage('document-fetch').counts.contentDup ?? 0) + 1;
           source.status = 'VERIFIED';
+          source.failureReason = undefined;
           source.contentHash = hash;
           source.syndicatedFrom = isSyndicated(rawText, item.publisher) ? existingDoc.sourceId : undefined;
-          core.addSource(source);
-          existingKeys.add(key);
-          project.sourceIds.push(sourceId);
+          if (!existingSource) {
+            core.addSource(source);
+            project.sourceIds.push(sourceId);
+            existingByUrl.set(key, source);
+          }
           // The shared document is already in project.documentIds; adding it
           // again would surface the same document twice via getDocuments.
           continue;
@@ -470,6 +498,7 @@ export async function runResearchPipeline(
         };
 
         source.status = document.parseStatus === 'PARSED' ? 'VERIFIED' : 'FAILED';
+        source.failureReason = undefined;
         source.contentHash = hash;
         source.syndicatedFrom = syndicatedFrom?.id;
         if (syndicatedFrom) {
@@ -477,10 +506,12 @@ export async function runResearchPipeline(
         }
         source.authorityScore = computeSourceQuality(source).authority;
 
-        core.addSource(source);
+        if (!existingSource) {
+          core.addSource(source);
+          project.sourceIds.push(sourceId);
+          existingByUrl.set(key, source);
+        }
         core.addDocument(document);
-        existingKeys.add(key);
-        project.sourceIds.push(sourceId);
         project.documentIds.push(document.id);
         stage('document-fetch').counts.documents = (stage('document-fetch').counts.documents ?? 0) + 1;
       } catch (err) {
@@ -488,9 +519,10 @@ export async function runResearchPipeline(
         source.failureReason = err instanceof Error ? err.message : String(err);
         run.errors.push(`fetch:${item.url}: ${source.failureReason}`);
         stage('document-fetch').errors.push(`${item.url}: ${source.failureReason}`);
-        if (!fetched) {
+        if (!fetched && !existingSource) {
           core.addSource(source);
           project.sourceIds.push(sourceId);
+          existingByUrl.set(key, source);
         }
       }
     }
@@ -662,9 +694,23 @@ export async function runResearchPipeline(
 
     const existingClusters = new Set(project.clusterIds);
     for (const cluster of clusters) {
-      if (existingClusters.has(cluster.id)) continue;
+      const existing = core.getCluster(cluster.id);
+      if (existing) {
+        existing.claimIds = cluster.claimIds;
+        existing.status = cluster.status;
+        existing.sourceCount = cluster.sourceCount;
+        existing.independentSourceCount = cluster.independentSourceCount;
+        existing.primarySourceCount = cluster.primarySourceCount;
+        existing.hasPrimarySource = cluster.hasPrimarySource;
+        if (!existingClusters.has(cluster.id)) {
+          project.clusterIds.push(cluster.id);
+          existingClusters.add(cluster.id);
+        }
+        continue;
+      }
       core.addCluster(cluster);
       project.clusterIds.push(cluster.id);
+      existingClusters.add(cluster.id);
     }
     void independentCounts;
     void primarySourceCounts;
