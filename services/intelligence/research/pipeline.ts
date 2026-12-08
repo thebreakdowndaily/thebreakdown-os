@@ -817,7 +817,7 @@ export async function runResearchPipeline(
   project.runIds.push(run.id);
   project.updatedAt = nowIso;
   project.version += 1;
-  core.persist();
+  await core.flush();
 
   return run;
 }

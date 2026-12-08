@@ -58,6 +58,8 @@ export class ResearchIntelligenceCore {
   private repository: ResearchStateRepository;
   private state: ResearchPersistedState;
   private loaded = false;
+  private loadingPromise: Promise<void> | null = null;
+  private persistQueue: Promise<void> = Promise.resolve();
   private readonly adapterRegistry = new ResearchAdapterRegistry();
 
   private constructor(repository?: ResearchStateRepository, adapters?: ResearchSourceAdapter[]) {
@@ -86,11 +88,18 @@ export class ResearchIntelligenceCore {
 
   public async ensureLoaded(): Promise<void> {
     if (this.loaded) return;
-    const persisted = await this.repository.load();
-    if (persisted && persisted.version === RESEARCH_STATE_VERSION) {
-      this.state = { ...emptyPersistedState(), ...persisted };
+    if (!this.loadingPromise) {
+      this.loadingPromise = (async () => {
+        const persisted = await this.repository.load();
+        if (persisted && persisted.version === RESEARCH_STATE_VERSION) {
+          this.state = { ...emptyPersistedState(), ...persisted };
+        }
+        this.loaded = true;
+      })().finally(() => {
+        this.loadingPromise = null;
+      });
     }
-    this.loaded = true;
+    await this.loadingPromise;
   }
 
   /** Current authoritative state (read-only view for exports/audits). */
@@ -98,10 +107,27 @@ export class ResearchIntelligenceCore {
     return this.state;
   }
 
-  /** Persist the current authoritative state to the durable repository. */
+  /** Persist the current authoritative state durably, serialized to prevent stale overwrites. */
+  public persistAsync(): Promise<void> {
+    const runWrite = async (): Promise<void> => {
+      this.state.savedAt = new Date().toISOString();
+      const snapshot = structuredClone(this.state);
+      await Promise.resolve(this.repository.save(snapshot));
+    };
+
+    const writePromise = this.persistQueue.then(runWrite, runWrite);
+    this.persistQueue = writePromise.catch(() => {});
+    return writePromise;
+  }
+
+  /** Flush all pending writes and durably persist the current authoritative state. */
+  public async flush(): Promise<void> {
+    await this.persistAsync();
+  }
+
+  /** Persist the current authoritative state to the durable repository (queued). */
   public persist(): void {
-    this.state.savedAt = new Date().toISOString();
-    void Promise.resolve(this.repository.save(this.state)).catch((err) => {
+    void this.persistAsync().catch((err) => {
       console.error('[ResearchIntelligenceCore] persist failed:', err);
     });
   }

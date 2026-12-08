@@ -1123,64 +1123,145 @@ export async function runTopicAutopilot(
     return run;
   }
 
-  // If resuming an interrupted/failed run, increment attempts atomically via OCC
-  if (!claimed.created) {
-    run = await input.store.transitionRun(
-      run.id,
-      run.version,
-      { stage: 'research', attempts: run.attempts + 1, lastError: undefined },
-      {
-        runId: run.id,
-        eventType: 'autopilot.resume',
-        actorId: input.requestedBy,
-        fromStage: run.stage,
-        toStage: 'research',
-        payload: { attempt: run.attempts + 1 },
-        createdAt: new Date().toISOString(),
-      },
-    );
-  } else {
-    run = await input.store.transitionRun(
-      run.id,
-      run.version,
-      { stage: 'research' },
-      {
-        runId: run.id,
-        eventType: 'autopilot.research_started',
-        actorId: input.requestedBy,
-        fromStage: 'intake',
-        toStage: 'research',
-        createdAt: new Date().toISOString(),
-      },
-    );
+  // Stage-aware resume for draft_compiled: do not rerun research or recompile/resave the draft.
+  if (!claimed.created && run.stage === 'draft_compiled') {
+    try {
+      if (!run.storyId) {
+        throw new Error(`Cannot resume draft_compiled run ${run.id} without a persisted storyId.`);
+      }
+      const existingDraft = await input.storyRepo.getStory(run.storyId);
+      if (!existingDraft) {
+        throw new Error(`Persisted draft story ${run.storyId} not found for draft_compiled resume.`);
+      }
+      const gateResult: PublicationGateResult = validateStoryForPublication(
+        { storyId: run.storyId, triggeredBy: 'manual' },
+        existingDraft,
+        now,
+      );
+      return await input.store.transitionRun(
+        run.id,
+        run.version,
+        {
+          stage: 'awaiting_human_approval',
+          attempts: run.attempts + 1,
+          lastError: undefined,
+          gatePreview: {
+            passed: gateResult.passed,
+            failedChecks: gateResult.checks.filter((c) => !c.passed).map((c) => c.name),
+            checkedAt: gateResult.checkedAt,
+          },
+        },
+        {
+          runId: run.id,
+          eventType: 'autopilot.awaiting_human_approval',
+          actorId: input.requestedBy,
+          fromStage: 'draft_compiled',
+          toStage: 'awaiting_human_approval',
+          payload: { gatePreviewPassed: gateResult.passed, resumedFromDraftCompiled: true },
+          createdAt: new Date().toISOString(),
+        },
+      );
+    } catch (err) {
+      if (err instanceof AutopilotPersistenceError || err instanceof ConcurrentAutopilotTransitionError) {
+        throw err;
+      }
+      const reason = err instanceof Error ? err.message : String(err);
+      return await input.store.transitionRun(
+        run.id,
+        run.version,
+        { stage: 'failed', lastError: reason },
+        {
+          runId: run.id,
+          eventType: 'autopilot.failed',
+          actorId: input.requestedBy,
+          fromStage: run.stage,
+          toStage: 'failed',
+          payload: { reason },
+          createdAt: new Date().toISOString(),
+        },
+      );
+    }
   }
 
   const core = input.researchCore ?? ResearchIntelligenceCore.getInstance();
   try {
+    await core.ensureLoaded();
+
     let projectId = run.researchProjectId;
-    if (!projectId || !core.getProject(projectId)) {
+    if (projectId) {
+      if (!core.getProject(projectId)) {
+        throw new Error(
+          `Referenced research project ${projectId} not found after loading research state.`,
+        );
+      }
+    } else {
       const project = core.createProject({
         title: topic,
         description: `Autopilot research dossier for topic: ${topic}`,
         createdBy: input.requestedBy,
       });
       projectId = project.id;
+      await core.flush();
     }
 
-    const researchRun = await runResearchPipeline(core, projectId, {
-      triggeredBy: input.requestedBy,
-      trigger: 'MANUAL',
-      adapters: input.adapters,
-      maxQueries: 6,
-      maxSources: 12,
-      maxDocuments: 12,
-    });
+    // Persist researchProjectId on the run before starting the research pipeline.
+    if (!claimed.created) {
+      run = await input.store.transitionRun(
+        run.id,
+        run.version,
+        { stage: 'research', attempts: run.attempts + 1, lastError: undefined, researchProjectId: projectId },
+        {
+          runId: run.id,
+          eventType: 'autopilot.resume',
+          actorId: input.requestedBy,
+          fromStage: run.stage,
+          toStage: 'research',
+          payload: { attempt: run.attempts + 1, researchProjectId: projectId },
+          createdAt: new Date().toISOString(),
+        },
+      );
+    } else {
+      run = await input.store.transitionRun(
+        run.id,
+        run.version,
+        { stage: 'research', researchProjectId: projectId },
+        {
+          runId: run.id,
+          eventType: 'autopilot.research_started',
+          actorId: input.requestedBy,
+          fromStage: 'intake',
+          toStage: 'research',
+          payload: { researchProjectId: projectId },
+          createdAt: new Date().toISOString(),
+        },
+      );
+    }
+
+    const existingRuns = core.getRuns(projectId);
+    const existingSources = core.getSources(projectId);
+    const existingClaims = core.getClaims(projectId);
+    const completedPriorRun =
+      existingSources.length > 0 && existingClaims.length > 0
+        ? existingRuns.find((r) => r.status === 'COMPLETED' || r.status === 'PARTIAL')
+        : undefined;
+
+    const researchRun =
+      completedPriorRun ??
+      (await runResearchPipeline(core, projectId, {
+        triggeredBy: input.requestedBy,
+        trigger: 'MANUAL',
+        adapters: input.adapters,
+        maxQueries: 6,
+        maxSources: 12,
+        maxDocuments: 12,
+      }));
 
     const sources = core.getSources(projectId);
     const claims = core.getClaims(projectId);
     const contradictions = core.getContradictions(projectId);
     const gaps = core.getGaps(projectId);
     const brief = core.generateStoryBrief(projectId, input.requestedBy);
+    await core.flush();
 
     if (researchRun.status === 'FAILED' || sources.length === 0 || claims.length === 0) {
       const reason =

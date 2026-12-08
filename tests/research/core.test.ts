@@ -165,6 +165,85 @@ describe('Research Intelligence Core — persistence round-trips', () => {
     await fs.rm(dir, { recursive: true, force: true });
   });
 
+  it('coalesces concurrent ensureLoaded calls and retries cleanly after a load failure', async () => {
+    let loadAttempts = 0;
+    let shouldFail = true;
+    const state = emptyPersistedState();
+    const flakyRepo = {
+      kind: 'memory' as const,
+      async load() {
+        loadAttempts += 1;
+        await new Promise((r) => setTimeout(r, 15));
+        if (shouldFail) {
+          throw new Error('transient load failure');
+        }
+        return state;
+      },
+      async save() {},
+    };
+
+    const core = ResearchIntelligenceCore.getInstance(flakyRepo, []);
+    await expect(Promise.all([core.ensureLoaded(), core.ensureLoaded()])).rejects.toThrow(
+      'transient load failure'
+    );
+    expect(loadAttempts).toBe(1);
+
+    shouldFail = false;
+    await Promise.all([core.ensureLoaded(), core.ensureLoaded()]);
+    expect(loadAttempts).toBe(2);
+
+    // Subsequent calls after successful load do not hit repository.load() again
+    await core.ensureLoaded();
+    expect(loadAttempts).toBe(2);
+  });
+
+  it('serializes overlapping flush/persistAsync calls to prevent stale overwrites', async () => {
+    const savedSnapshots: ResearchPersistedState[] = [];
+    let activeSaves = 0;
+    let maxConcurrentSaves = 0;
+    const slowRepo = {
+      kind: 'memory' as const,
+      load: () => null,
+      async save(snapshot: ResearchPersistedState) {
+        activeSaves += 1;
+        maxConcurrentSaves = Math.max(maxConcurrentSaves, activeSaves);
+        try {
+          // First save is slower than subsequent saves if unserialized
+          const delay = savedSnapshots.length === 0 ? 30 : 5;
+          await new Promise((r) => setTimeout(r, delay));
+          savedSnapshots.push(structuredClone(snapshot));
+        } finally {
+          activeSaves -= 1;
+        }
+      },
+    };
+
+    const core = ResearchIntelligenceCore.getInstance(slowRepo, []);
+    await core.ensureLoaded();
+
+    const p1 = core.createProject({
+      title: 'First Project',
+      description: 'First',
+      createdBy: 'test',
+    });
+    const firstWrite = core.flush();
+
+    const p2 = core.createProject({
+      title: 'Second Project',
+      description: 'Second',
+      createdBy: 'test',
+    });
+    const secondWrite = core.flush();
+
+    await Promise.all([firstWrite, secondWrite]);
+    expect(maxConcurrentSaves).toBe(1);
+    expect(savedSnapshots.length).toBeGreaterThanOrEqual(2);
+    expect(savedSnapshots[savedSnapshots.length - 1].projects.map((p) => p.id)).toEqual([
+      p1.id,
+      p2.id,
+    ]);
+  });
+
   it('rejects snapshot versions that do not match the canonical version', async () => {
     const state: ResearchPersistedState = { ...emptyPersistedState(), version: 999 };
     const repository = new MemoryStateRepository(state);

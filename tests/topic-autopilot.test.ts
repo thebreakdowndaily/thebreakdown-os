@@ -10,6 +10,7 @@ import {
   InMemoryTopicAutopilotStore,
   SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
+  buildTopicIdempotencyKey,
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
@@ -1188,6 +1189,444 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
     } finally {
       if (prevSecret === undefined) delete process.env.CRON_SECRET;
       else process.env.CRON_SECRET = prevSecret;
+    }
+  });
+});
+
+describe('Issue #156: Research restart hydration and resume idempotency', () => {
+  it('Test A: reuses persisted researchProjectId across process restart without creating a duplicate project', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-restart-a-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const failedRun = await runTopicAutopilot({
+        topic: 'Restart Hydration Project Reuse',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [],
+        researchCore: core1,
+        storyRepo,
+        store: store1,
+      });
+      expect(failedRun.stage).toBe('failed');
+      expect(failedRun.researchProjectId).toBeDefined();
+
+      // Simulate full process restart: new store, reset singleton, new file repo
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+
+      const resumed = await runTopicAutopilot({
+        topic: 'Restart Hydration Project Reuse',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+      });
+
+      expect(resumed.id).toBe(failedRun.id);
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      expect(resumed.researchProjectId).toBe(failedRun.researchProjectId);
+      expect(core2.getProjects()).toHaveLength(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Test B: resumes run interrupted at research stage without duplicating project or completed research work', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-restart-b-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+      const { runResearchPipeline } = await import('@/services/intelligence/research/pipeline');
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      await core1.ensureLoaded();
+      const project = core1.createProject({
+        title: 'Interrupted Research Stage Topic',
+        description: 'Pre-created project',
+        createdBy: 'writer-1',
+      });
+      await runResearchPipeline(core1, project.id, {
+        triggeredBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+      });
+      await core1.flush();
+      expect(core1.getRuns(project.id)).toHaveLength(1);
+
+      const nowIso = new Date().toISOString();
+      const { run: seeded } = await store1.claimOrCreateRun(
+        {
+          id: 'apr-restart-b',
+          idempotencyKey: buildTopicIdempotencyKey('Interrupted Research Stage Topic', 'analysis', 'economy', 'writer-1'),
+          topic: 'Interrupted Research Stage Topic',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          stage: 'intake',
+          version: 1,
+          attempts: 1,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId: 'apr-restart-b',
+          eventType: 'autopilot.intake',
+          actorId: 'writer-1',
+          fromStage: null,
+          toStage: 'intake',
+          createdAt: nowIso,
+        },
+      );
+      await store1.transitionRun(
+        seeded.id,
+        seeded.version,
+        { stage: 'research', researchProjectId: project.id },
+        {
+          runId: seeded.id,
+          eventType: 'autopilot.research_started',
+          actorId: 'writer-1',
+          fromStage: 'intake',
+          toStage: 'research',
+          createdAt: nowIso,
+        },
+      );
+
+      // Simulate restart at research stage
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+
+      const resumed = await runTopicAutopilot({
+        topic: 'Interrupted Research Stage Topic',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.id).toBe('apr-restart-b');
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      expect(resumed.researchProjectId).toBe(project.id);
+      expect(core2.getProjects()).toHaveLength(1);
+      // Should reuse completed prior research run rather than duplicating it
+      expect(core2.getRuns(project.id)).toHaveLength(1);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Test C: resumes draft_compiled run to awaiting_human_approval without rerunning research or resaving draft', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-restart-c-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const initial = await runTopicAutopilot({
+        topic: 'Draft Compiled Resume Topic',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core1,
+        storyRepo,
+        store: store1,
+      });
+      expect(initial.stage).toBe('awaiting_human_approval');
+
+      // Seed a run stopped at draft_compiled
+      const nowIso = new Date().toISOString();
+      const { run: seeded } = await store1.claimOrCreateRun(
+        {
+          id: 'apr-restart-c',
+          idempotencyKey: buildTopicIdempotencyKey('Draft Compiled Only', 'analysis', 'economy', 'writer-1'),
+          topic: 'Draft Compiled Only',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          stage: 'intake',
+          version: 1,
+          attempts: 1,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId: 'apr-restart-c',
+          eventType: 'autopilot.intake',
+          actorId: 'writer-1',
+          fromStage: null,
+          toStage: 'intake',
+          createdAt: nowIso,
+        },
+      );
+      await store1.transitionRun(
+        seeded.id,
+        seeded.version,
+        {
+          stage: 'draft_compiled',
+          researchProjectId: initial.researchProjectId,
+          researchRunId: initial.researchRunId,
+          storyId: initial.storyId,
+          storySlug: initial.storySlug,
+          sourcesCount: initial.sourcesCount,
+          claimsCount: initial.claimsCount,
+        },
+        {
+          runId: seeded.id,
+          eventType: 'autopilot.draft_compiled',
+          actorId: 'writer-1',
+          fromStage: 'intake',
+          toStage: 'draft_compiled',
+          createdAt: nowIso,
+        },
+      );
+
+      let saveStoryCalls = 0;
+      const origSave = storyRepo.saveStory.bind(storyRepo);
+      storyRepo.saveStory = async (...args) => {
+        saveStoryCalls += 1;
+        return origSave(...args);
+      };
+      const runsBefore = core1.getRuns(initial.researchProjectId!).length;
+
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+
+      const resumed = await runTopicAutopilot({
+        topic: 'Draft Compiled Only',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.id).toBe('apr-restart-c');
+      expect(resumed.stage).toBe('awaiting_human_approval');
+      expect(saveStoryCalls).toBe(0);
+      await core2.ensureLoaded();
+      expect(core2.getRuns(initial.researchProjectId!)).toHaveLength(runsBefore);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Test D: does not republish or rerun research for an already published run', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-restart-d-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const researchFile = path.join(tmpDir, 'research.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      ResearchIntelligenceCore.resetInstance();
+      const core1 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+      const run = await runTopicAutopilot({
+        topic: 'Already Published Idempotency',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core1,
+        storyRepo,
+        store: store1,
+      });
+
+      const draft = (await storyRepo.getStory(run.storyId!))!;
+      const enriched = {
+        ...draft,
+        summary: 'Comprehensive editorial summary covering published idempotency verification and primary sources.',
+        heroImage: '/images/stories/india-us-steel.webp',
+        heroImageAlt: 'Port cargo containers representing India-US steel trade.',
+        author: 'writer-1',
+        readingTime: 2,
+        sources: [
+          {
+            id: 'src-pub-d1',
+            title: 'Ministry of Commerce Official Release',
+            url: 'https://commerce.gov.in/steel-tariff-2026',
+            accessedAt: new Date().toISOString(),
+            tier: 1 as const,
+            publisher: 'Ministry of Commerce',
+            sourceType: 'official' as const,
+          },
+        ],
+        claims: [
+          {
+            id: 'clm-pub-d1',
+            claim: 'India and US negotiated quota exemptions on specialty steel.',
+            data: '25% tariff quota exemption',
+            source: 'Ministry of Commerce',
+            sourceUrl: 'https://commerce.gov.in/steel-tariff-2026',
+            archiveId: 'arch-commerce-001',
+            isLegacy: false,
+            tier: 1 as const,
+            confidence: 95,
+            status: 'verified' as const,
+            sourceId: 'src-pub-d1',
+          },
+        ],
+      };
+      const audit = createValidGoldStandardAudit(enriched);
+      await storyRepo.saveStory({
+        ...enriched,
+        goldStandardAudit: audit,
+        contentFingerprint: audit.contentFingerprint,
+      });
+
+      const mockVaultPass = {
+        getArtifactMetadata: async (id: string) => ({
+          id,
+          byteLength: 2048,
+          preservationState: 'preserved' as const,
+          retentionState: 'verified' as const,
+        }),
+        verifyCryptographicIntegrity: async () => true,
+      };
+
+      const { run: published } = await approveAndPublishAutopilotRun(
+        run.id,
+        EDITOR_PRINCIPAL,
+        storyRepo,
+        store1,
+        { now: new Date(), vault: mockVaultPass },
+      );
+      expect(published.stage).toBe('published');
+      const runsBefore = core1.getRuns(run.researchProjectId!).length;
+
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(researchFile));
+
+      const retried = await runTopicAutopilot({
+        topic: 'Already Published Idempotency',
+        storyType: 'standard',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(retried.id).toBe(published.id);
+      expect(retried.stage).toBe('published');
+      expect(retried.version).toBe(published.version);
+      await core2.ensureLoaded();
+      expect(core2.getRuns(run.researchProjectId!)).toHaveLength(runsBefore);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  it('Test E: fails safely with a recoverable error when referenced researchProjectId is missing after restart', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'tbos-restart-e-'));
+    const storeFile = path.join(tmpDir, 'autopilot.json');
+    const emptyResearchFile = path.join(tmpDir, 'research-missing.json');
+    try {
+      const store1 = new FileTopicAutopilotStore(storeFile);
+      const storyRepo = new MemoryStoryService();
+      const { ResearchFileStateRepository } = await import('@/services/intelligence/research/persistence');
+
+      const nowIso = new Date().toISOString();
+      const { run: seeded } = await store1.claimOrCreateRun(
+        {
+          id: 'apr-restart-e',
+          idempotencyKey: buildTopicIdempotencyKey('Missing Research Project', 'analysis', 'economy', 'writer-1'),
+          topic: 'Missing Research Project',
+          storyType: 'analysis',
+          category: 'economy',
+          requestedBy: 'writer-1',
+          stage: 'intake',
+          version: 1,
+          attempts: 1,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId: 'apr-restart-e',
+          eventType: 'autopilot.intake',
+          actorId: 'writer-1',
+          fromStage: null,
+          toStage: 'intake',
+          createdAt: nowIso,
+        },
+      );
+      await store1.transitionRun(
+        seeded.id,
+        seeded.version,
+        { stage: 'failed', researchProjectId: 'rp_nonexistent_123', lastError: 'prior crash' },
+        {
+          runId: seeded.id,
+          eventType: 'autopilot.failed',
+          actorId: 'writer-1',
+          fromStage: 'intake',
+          toStage: 'failed',
+          createdAt: nowIso,
+        },
+      );
+
+      ResearchIntelligenceCore.resetInstance();
+      const store2 = new FileTopicAutopilotStore(storeFile);
+      const core2 = ResearchIntelligenceCore.getInstance(new ResearchFileStateRepository(emptyResearchFile));
+
+      const resumed = await runTopicAutopilot({
+        topic: 'Missing Research Project',
+        storyType: 'analysis',
+        category: 'economy',
+        requestedBy: 'writer-1',
+        adapters: [new FixtureAdapter()],
+        researchCore: core2,
+        storyRepo,
+        store: store2,
+        resume: true,
+      });
+
+      expect(resumed.id).toBe('apr-restart-e');
+      expect(resumed.stage).toBe('failed');
+      expect(resumed.researchProjectId).toBe('rp_nonexistent_123');
+      expect(resumed.lastError).toContain('rp_nonexistent_123');
+      expect(core2.getProjects()).toHaveLength(0);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
     }
   });
 });
