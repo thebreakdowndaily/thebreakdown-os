@@ -2,68 +2,194 @@
   {
     "id": "breaking-news",
     "file": ".opencode/workflows/breaking-news.yaml",
-    "triggers": ["news", "breaking", "event", "update"],
+    "triggers": [
+      "news",
+      "breaking",
+      "event",
+      "update"
+    ],
     "description": "Fastest path from event to publication"
   },
   {
     "id": "daily-briefing",
     "file": ".opencode/workflows/daily-briefing.yaml",
-    "triggers": ["briefing", "daily", "roundup", "summary"],
+    "triggers": [
+      "briefing",
+      "daily",
+      "roundup",
+      "summary"
+    ],
     "description": "Multi-story daily news briefing"
   },
   {
     "id": "fact-check",
     "file": ".opencode/workflows/fact-check.yaml",
-    "triggers": ["fact-check", "claim", "verify", "true", "false", "misleading"],
+    "triggers": [
+      "fact-check",
+      "claim",
+      "verify",
+      "true",
+      "false",
+      "misleading"
+    ],
     "description": "Verify a specific claim or set of claims"
   },
   {
     "id": "timeline",
     "file": ".opencode/workflows/timeline.yaml",
-    "triggers": ["timeline", "chronology", "history", "evolution"],
+    "triggers": [
+      "timeline",
+      "chronology",
+      "history",
+      "evolution"
+    ],
     "description": "Chronological narrative of events"
   },
   {
     "id": "profile",
     "file": ".opencode/workflows/profile.yaml",
-    "triggers": ["profile", "biography", "who-is", "backgrounder"],
+    "triggers": [
+      "profile",
+      "biography",
+      "who-is",
+      "backgrounder"
+    ],
     "description": "Profile of a person, organization, or institution"
   },
   {
     "id": "investigation",
     "file": ".opencode/workflows/investigation.yaml",
-    "triggers": ["corruption", "scandal", "systemic", "investigation", "probe"],
+    "triggers": [
+      "corruption",
+      "scandal",
+      "systemic",
+      "investigation",
+      "probe"
+    ],
     "description": "Deep investigation with maximum verification"
   },
   {
     "id": "explainer",
     "file": ".opencode/workflows/explainer.yaml",
-    "triggers": ["explainer", "explained", "background", "context"],
+    "triggers": [
+      "explainer",
+      "explained",
+      "background",
+      "context"
+    ],
     "description": "Standard explainer with research, context, and analysis"
   },
   {
     "id": "policy-analysis",
     "file": ".opencode/workflows/policy-analysis.yaml",
-    "triggers": ["budget", "bill", "regulation", "reform", "policy", "law", "scheme"],
+    "triggers": [
+      "budget",
+      "bill",
+      "regulation",
+      "reform",
+      "policy",
+      "law",
+      "scheme"
+    ],
     "description": "Deep policy analysis with data visualization"
   },
   {
     "id": "data-story",
     "file": ".opencode/workflows/data-story.yaml",
-    "triggers": ["data", "statistics", "survey", "report", "analysis", "numbers"],
+    "triggers": [
+      "data",
+      "statistics",
+      "survey",
+      "report",
+      "analysis",
+      "numbers"
+    ],
     "description": "Data-driven storytelling with charts and analysis"
   },
   {
     "id": "the-fix",
     "file": ".opencode/workflows/the-fix.yaml",
-    "triggers": ["solution", "reform", "fix", "what-can-be-done"],
+    "triggers": [
+      "solution",
+      "reform",
+      "fix",
+      "what-can-be-done"
+    ],
     "description": "Solutions-focused storytelling with actionable fixes"
   },
   {
     "id": "update-story",
     "file": ".opencode/workflows/update-story.yaml",
-    "triggers": ["change_detected", "monitor", "update", "republish", "story-update"],
+    "triggers": [
+      "change_detected",
+      "monitor",
+      "update",
+      "republish",
+      "story-update"
+    ],
     "description": "Minimal update workflow — reuses verified data, re-runs visuals/website/publishing",
     "source": "monitoring-agent"
+  },
+  {
+    "id": "business-weekly-review",
+    "file": ".opencode/workflows/business-weekly-review.yaml",
+    "triggers": [
+      "business review",
+      "weekly review",
+      "finance",
+      "operating review",
+      "run the company"
+    ],
+    "description": "Cross-functional weekly review of audience, finance, membership and operations"
+  },
+  {
+    "id": "audience-insights",
+    "file": ".opencode/workflows/audience-insights.yaml",
+    "triggers": [
+      "audience",
+      "readers",
+      "reader analytics",
+      "traffic insights",
+      "newsletter insights",
+      "growth experiment"
+    ],
+    "description": "Privacy-safe reader analytics and audience growth experiments"
+  },
+  {
+    "id": "membership-operations",
+    "file": ".opencode/workflows/membership-operations.yaml",
+    "triggers": [
+      "membership",
+      "subscription",
+      "renewal",
+      "churn",
+      "reader revenue"
+    ],
+    "description": "Membership value, reader support, retention and unit economics"
+  },
+  {
+    "id": "partnerships-development",
+    "file": ".opencode/workflows/partnerships-development.yaml",
+    "triggers": [
+      "partnership",
+      "institution",
+      "university",
+      "library",
+      "licensing",
+      "institutional research"
+    ],
+    "description": "Sourced institutional opportunities and non-binding commercial proposals"
+  },
+  {
+    "id": "platform-health",
+    "file": ".opencode/workflows/platform-health.yaml",
+    "triggers": [
+      "platform health",
+      "incident",
+      "uptime",
+      "deployment health",
+      "security review"
+    ],
+    "description": "Evidence-backed platform reliability and risk review"
   }
 ]
