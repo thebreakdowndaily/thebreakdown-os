@@ -62,10 +62,11 @@ export async function handleAutopilotOutboxRecoverGet(
         { status: 503 },
       );
     }
+    console.error('[OutboxRecover] Unexpected error:', err);
     return NextResponse.json(
       {
         ok: false,
-        error: err instanceof Error ? err.message : 'Unknown error',
+        error: 'Internal recovery error',
         timestamp: new Date().toISOString(),
       },
       { status: 500 },

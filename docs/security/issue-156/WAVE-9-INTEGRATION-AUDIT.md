@@ -1,7 +1,7 @@
 # Wave 9 — Repository & Integration Audit (Issue #156)
 
-**Branch Audited:** `fix/issue-156-wave9-staging-readiness` (branched from Wave 8 `fix/issue-156-wave8-security-review` @ `e5d896089f09e45e1cc95ec42261cfc93fae5af6`)  
-**Integration Target:** `origin/main` (`ce7f004157a356229fd458cbbb9ae175efafc688`)  
+**Branch Audited:** `fix/issue-156-wave9-staging-readiness` (revalidated after Wave 9 commit `5d2d078135ab5d311a27282e9cb1f7c527c6f635` and `git fetch origin`)  
+**Integration Target:** `origin/main` (`ce7f004157a356229fd458cbbb9ae175efafc688` — confirmed unmoved)
 
 ---
 
@@ -10,7 +10,7 @@
 - **Merge-Base:** `git merge-base HEAD origin/main` = `ce7f004157a356229fd458cbbb9ae175efafc688` (identical to `origin/main`).
 - **CE Acceptance Worktree:** `C:/newsjack-content/thebreakdown-os` (`feature/ce-live-001-acceptance` @ `ebec5249`) preserved completely untouched.
 - **Wave 1–8 Worktrees:** All prior remediation worktrees (`tbos-issue-156-research-resume` through `tbos-issue-156-wave8-sec`) preserved untouched.
-- **Non-Mutating Conflict Check:** `git merge-tree --write-tree origin/main HEAD` exited `0` (`79538e45ad7d15c34b8d7306d29794b7093e31fe`), confirming **0 merge conflicts**.
+- **Non-Mutating Conflict Check:** `git merge-tree --write-tree origin/main HEAD` on `5d2d0781` exited `0` (`abde1e38aa70282305ef41d1a795b5a01b4ac59e`), confirming **0 merge conflicts**.
 
 ---
 
@@ -31,7 +31,8 @@
 13. `5edaaeda` — `fix(research): reject empty/whitespace documents and prevent sha256('') content-dup source promotion (F-07)` (Wave 5)
 14. `3af0940d` — `fix(issue-156): close remaining F-01 and P1 F-09 to F-12 security and runtime gaps` (Wave 6)
 15. `b20bb863` — `fix(issue-156): add connection-level DNS-rebinding and SSRF TOCTOU protection` (Wave 7)
-16. `e5d89608` — `fix(issue-156): harden fetch fallback, IANA IP ranges, and deadline timeout with Wave 8 verification` (Wave 8)
+16. `e5d89608` — `fix(issue-156): harden fetch fallback, IANA IP ranges, and deadline timeout with Wave 8 verification`
+17. `5d2d0781` — `chore(issue-156): harden CRON_SECRET timingSafeEqual, schedule outbox recovery cron, and add Wave 9 staging readiness docs` (Wave 9) (Wave 8)
 
 ---
 

@@ -1110,6 +1110,24 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       expect((await handleAutopilotOutboxRecoverGet(reqWrong)).status).toBe(401);
       process.env.CRON_SECRET = 'test-cron-secret';
 
+      // Unexpected non-persistence errors must not leak internal details
+      const failStore = {
+        ...new InMemoryTopicAutopilotStore(),
+        listPendingOutboxEffects: async () => {
+          throw new Error('sensitive-internal-db-host-10.0.0.5');
+        },
+      };
+      const unexpectedRes = await handleAutopilotOutboxRecoverGet(
+        new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot/outbox/recover', {
+          headers: { authorization: 'Bearer test-cron-secret' },
+        }),
+        { getStore: () => failStore as never, getStoryRepo: async () => new MemoryStoryService() },
+      );
+      expect(unexpectedRes.status).toBe(500);
+      const unexpectedBody = await unexpectedRes.json();
+      expect(unexpectedBody.error).toBe('Internal recovery error');
+      expect(JSON.stringify(unexpectedBody)).not.toContain('10.0.0.5');
+
       const store = new InMemoryTopicAutopilotStore();
       const storyRepo = new MemoryStoryService();
       const nowIso = new Date().toISOString();
