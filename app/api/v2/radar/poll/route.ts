@@ -2,6 +2,8 @@ import { NextRequest, NextResponse } from 'next/server';
 import { RadarPipeline } from '@/services/radar/pipeline';
 import { MP_RADAR_SOURCES } from '@/data/radar/sources-mp';
 import { isValidCronRequest } from '@/lib/security/cron-auth';
+import { getEvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+import { ensureNewsroomResearchBridgeInitialized } from '@/services/intelligence/newsroom/research-wiring';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -48,8 +50,11 @@ async function handlePoll(req: NextRequest): Promise<NextResponse> {
   }
 
   try {
+    ensureNewsroomResearchBridgeInitialized();
     const forceAll = req.nextUrl.searchParams.get('force') === 'true';
-    const pipeline = new RadarPipeline(MP_RADAR_SOURCES);
+    const pipeline = new RadarPipeline(MP_RADAR_SOURCES, {
+      evidenceVault: getEvidenceVaultService(),
+    });
     const metrics = await pipeline.poll({ forceAll });
 
     const responsePayload = {

@@ -257,6 +257,8 @@ export interface RadarPipelineRunRecord {
   cycleDurationMs: number;
   sourcesConsidered: number;
   sourcesPolled: number;
+  skippedUnapproved?: number;
+  archiveFailures?: number;
   successful: number;
   failed: number;
   newArtifacts: number;

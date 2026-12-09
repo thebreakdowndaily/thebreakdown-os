@@ -5,6 +5,8 @@ import {
   pullPibObservations,
   DEFAULT_PIB_FEED_URL,
 } from '@/lib/intelligence/pib-adapter';
+import { getEvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+import { ensureNewsroomResearchBridgeInitialized } from '@/services/intelligence/newsroom/research-wiring';
 import { isValidCronRequest } from '@/lib/security/cron-auth';
 
 export const maxDuration = 60;
@@ -31,9 +33,12 @@ async function handlePull(req: NextRequest): Promise<NextResponse> {
 
   try {
     await newsroomIntelligenceCore.ensureLoaded();
+    ensureNewsroomResearchBridgeInitialized();
     const result = await pullPibObservations(newsroomIntelligenceCore, {
       feedUrl: process.env.PIB_FEED_URL || DEFAULT_PIB_FEED_URL,
+      evidenceVault: getEvidenceVaultService(),
     });
+    await newsroomIntelligenceCore.persistAsync();
     return NextResponse.json({
       ...result,
       timestamp: new Date().toISOString(),

@@ -23,6 +23,7 @@ import { XMLParser } from 'fast-xml-parser';
 import { NewsroomObservation } from '@/types/newsroom-intelligence';
 import { NewsroomIntelligenceCore } from '@/services/intelligence/newsroom';
 import { getCanonicalEntityLexicon } from '@/services/intelligence/newsroom/beat-routing-service';
+import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 
 export const PIB_SOURCE_ID = 'pib';
 export const DEFAULT_PIB_FEED_URL = 'https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3';
@@ -57,6 +58,8 @@ export interface PibAdapterOptions {
    * the feed is a fixed fixture.
    */
   detectRotationGap?: boolean;
+  /** Optional Evidence Vault for archiving ingested PIB releases. */
+  evidenceVault?: EvidenceVaultService;
 }
 
 export interface PibCoverageWindow {
@@ -81,6 +84,10 @@ export interface PullPibResult {
   coverage?: PibCoverageWindow;
   /** Ids of source gaps registered during this pull (retries exhausted / rotation). */
   registeredGapIds: string[];
+  /** Number of observations whose Evidence Vault archival failed (fail-safe). */
+  archiveFailures?: number;
+  /** Ids of open PIB source gaps resolved during this pull. */
+  resolvedGapIds?: string[];
 }
 
 export class PibFeedError extends Error {
@@ -395,6 +402,8 @@ export async function pullPibObservations(
     errors: [],
     observations: [],
     registeredGapIds: [],
+    archiveFailures: 0,
+    resolvedGapIds: [],
   };
 
   try {
@@ -489,6 +498,40 @@ export async function pullPibObservations(
         continue;
       }
 
+      if (opts.evidenceVault) {
+        try {
+          const archiveRecord = await opts.evidenceVault.archiveArtifact(
+            {
+              sourceId: obs.sourceId,
+              url: obs.canonicalUrl || feedUrl,
+              retrievedAt: obs.ingestionTimestamp,
+              publishedAt: obs.publicationTimestamp,
+              title: obs.title,
+              content: `${obs.title}\n${obs.snippet}`,
+              contentHash: obs.contentHash,
+              contentLength: obs.title.length + obs.snippet.length + 1,
+              mimeType: 'application/rss+xml',
+              rawPayload: `${obs.title}\n${obs.snippet}\n${obs.canonicalUrl ?? ''}`,
+              metadata: { externalId: release.externalId, pibFeed: true },
+            },
+            {
+              sourceRevisionId: `rev-${obs.id}`,
+              observationId: obs.id,
+              captureProvenance: {
+                changeType: 'new',
+                detectedAt: obs.ingestionTimestamp,
+              },
+            }
+          );
+          obs.archiveId = archiveRecord.id;
+          obs.archivalState = 'staged';
+        } catch (vaultErr) {
+          console.error('[PibAdapter] Evidence Vault archival notice (fail-safe):', vaultErr);
+          obs.archivalState = 'archive_failed';
+          result.archiveFailures = (result.archiveFailures ?? 0) + 1;
+        }
+      }
+
       core.ingestObservation(obs);
       existingKeys.add(key);
 
@@ -558,4 +601,77 @@ export async function pullPibObservations(
   }
 
   return result;
+}
+
+export interface RecoverPibGapsResult {
+  checkedGaps: number;
+  resolvedGapIds: string[];
+  remainingGapIds: string[];
+  pullResult?: PullPibResult;
+}
+
+/**
+ * Attempts deterministic recovery of open PIB source gaps:
+ * - Re-runs `pullPibObservations` when fetch-failed gaps exist; if the feed
+ *   succeeds, marks open `gap-source-pib-fetch-failed-*` gaps as `resolved`.
+ * - Resolves `gap-source-pib-rotation-*` only if observations covering the
+ *   gap window exist in `core`; otherwise keeps them `open` for backfill.
+ */
+export async function recoverPibCoverageGaps(
+  core: NewsroomIntelligenceCore,
+  opts: PibAdapterOptions = {}
+): Promise<RecoverPibGapsResult> {
+  const openPibGaps = core
+    .getCoverageGaps()
+    .filter((g) => g.status === 'open' && g.monitoredEntityOrTopic === PIB_SOURCE_ID);
+
+  if (openPibGaps.length === 0) {
+    return { checkedGaps: 0, resolvedGapIds: [], remainingGapIds: [] };
+  }
+
+  let pullResult: PullPibResult | undefined;
+  const hasFetchFailure = openPibGaps.some((g) => g.id.startsWith('gap-source-pib-fetch-failed-'));
+  if (hasFetchFailure || opts.fetcher || opts.feedUrl) {
+    pullResult = await pullPibObservations(core, opts);
+  }
+
+  const pibObsTimes = core
+    .getObservations()
+    .filter((o) => o.sourceId === PIB_SOURCE_ID)
+    .map((o) => Date.parse(o.publicationTimestamp || o.ingestionTimestamp))
+    .filter((t) => !Number.isNaN(t));
+
+  const resolvedGapIds: string[] = [];
+  const remainingGapIds: string[] = [];
+
+  for (const gap of openPibGaps) {
+    if (gap.id.startsWith('gap-source-pib-fetch-failed-') && pullResult) {
+      core.registerCoverageGap({ ...gap, status: 'resolved' });
+      resolvedGapIds.push(gap.id);
+      continue;
+    }
+
+    if (gap.id.startsWith('gap-source-pib-rotation-') && gap.lastCoveredAt) {
+      const gapStartMs = Date.parse(gap.lastCoveredAt);
+      const hasBackfill = !Number.isNaN(gapStartMs) && pibObsTimes.some((t) => t > gapStartMs && t < Date.parse(gap.detectedAt));
+      if (hasBackfill) {
+        core.registerCoverageGap({ ...gap, status: 'resolved' });
+        resolvedGapIds.push(gap.id);
+        continue;
+      }
+    }
+
+    remainingGapIds.push(gap.id);
+  }
+
+  if (pullResult) {
+    pullResult.resolvedGapIds = resolvedGapIds;
+  }
+
+  return {
+    checkedGaps: openPibGaps.length,
+    resolvedGapIds,
+    remainingGapIds,
+    ...(pullResult ? { pullResult } : {}),
+  };
 }

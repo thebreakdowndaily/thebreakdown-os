@@ -59,6 +59,7 @@ export interface RadarPipelineOptions {
   alertDispatcher?: AlertDispatcher;
   evidenceVault?: EvidenceVaultService;
   forceAllSources?: boolean; // Override scheduler (e.g. for testing)
+  allowUnapprovedSources?: boolean; // Explicit test/sandbox opt-in; production enforces APPROVED/ACTIVE
   lockTtlMs?: number;        // Default 120,000ms (2 minutes)
 }
 
@@ -75,6 +76,7 @@ export class RadarPipeline {
   private lifecycleImpactAnalyzer = new ImpactAnalyzer();
   private alertDispatcher: AlertDispatcher;
   private evidenceVault?: EvidenceVaultService;
+  private allowUnapprovedSources: boolean;
   private isInitialized = false;
 
   constructor(
@@ -87,6 +89,7 @@ export class RadarPipeline {
     this.healthMonitor = new RadarSourceHealthMonitor(this.repository);
     this.alertDispatcher = options?.alertDispatcher || createAlertDispatcher();
     this.evidenceVault = options?.evidenceVault;
+    this.allowUnapprovedSources = options?.allowUnapprovedSources ?? false;
   }
 
   /**
@@ -184,6 +187,7 @@ export class RadarPipeline {
     }
 
     let sourcesPolled = 0;
+    let archiveFailures = 0;
     let successful = 0;
     let failed = 0;
     let newArtifacts = 0;
@@ -193,9 +197,24 @@ export class RadarPipeline {
     const latencyRecords: number[] = [];
 
     try {
-      // 2. Source Scheduling & Eligibility
+      // 2. Source Scheduling & Eligibility (enforce editorial approval unless explicitly opted in for tests)
       const healthMap = this.healthMonitor.getHealthMap();
-      const activeSources = this.sources.filter((s) => s.enabled);
+      const enabledSources = this.sources.filter((s) => s.enabled);
+      const activeSources = this.allowUnapprovedSources
+        ? enabledSources
+        : enabledSources.filter(
+            (s) => s.approvalStatus === 'APPROVED' || s.approvalStatus === 'ACTIVE'
+          );
+      const skippedUnapproved = enabledSources.length - activeSources.length;
+      if (skippedUnapproved > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'radar_unapproved_sources_skipped',
+            skippedUnapproved,
+            totalEnabled: enabledSources.length,
+          })
+        );
+      }
       const { dueSources } = SourceScheduler.getDueSources(activeSources, healthMap, new Date());
 
       const sourcesToPoll = options?.forceAll ? activeSources : dueSources;
@@ -215,7 +234,7 @@ export class RadarPipeline {
             failed++;
             this.healthMonitor.recordFailure(
               source.id,
-              result.httpStatus || 500,
+              result.httpStatus,
               result.errors.join('; '),
               undefined,
               source
@@ -344,6 +363,7 @@ export class RadarPipeline {
               } catch (vaultErr) {
                 console.error('[RadarPipeline] Evidence Vault preservation notice (fail-safe):', vaultErr);
                 archivalState = 'archive_failed';
+                archiveFailures++;
               }
             }
 
@@ -515,6 +535,8 @@ export class RadarPipeline {
         cycleDurationMs,
         sourcesConsidered: this.sources.length,
         sourcesPolled,
+        skippedUnapproved,
+        archiveFailures,
         successful,
         failed,
         newArtifacts,

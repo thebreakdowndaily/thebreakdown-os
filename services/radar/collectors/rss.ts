@@ -1,8 +1,12 @@
 import { XMLParser } from 'fast-xml-parser';
 import { createHash } from 'node:crypto';
-import { RadarCollector, sanitizeHtml } from './interface';
+import {
+  RadarCollector,
+  sanitizeHtml,
+  CollectorHttpError,
+  fetchWithSafeRedirectsAndRetries,
+} from './interface';
 import { RadarSourceDefinition, CollectorResult, RawArtifact, CollectorConfig, DEFAULT_COLLECTOR_CONFIG } from '../types';
-import { isSafeExternalUrl } from './security';
 
 export class RssCollector implements RadarCollector {
   readonly type = 'rss';
@@ -18,67 +22,15 @@ export class RssCollector implements RadarCollector {
     };
 
     try {
-      const abortController = new AbortController();
-      const timeoutId = setTimeout(() => abortController.abort(), this.config.timeoutMs);
-
-      if (!this.config.allowPrivateIps) {
-        const check = isSafeExternalUrl(source.url);
-        if (!check.safe) {
-          throw new Error(`SSRF blocked: ${check.reason}`);
-        }
-      }
-
-      const response = await fetch(source.url, {
-        signal: abortController.signal,
-        headers: {
-          'User-Agent': this.config.userAgent,
-          'Accept': 'application/rss+xml, application/atom+xml, application/xml, text/xml'
-        }
+      const fetched = await fetchWithSafeRedirectsAndRetries(source.url, {
+        accept: 'application/rss+xml, application/atom+xml, application/xml, text/xml',
+        config: this.config,
       });
 
-      clearTimeout(timeoutId);
-      result.httpStatus = response.status;
-      result.fetchDurationMs = Date.now() - startTime;
+      result.httpStatus = fetched.httpStatus;
+      result.fetchDurationMs = fetched.fetchDurationMs;
 
-      if (!response.ok) {
-        throw new Error(`HTTP error ${response.status}: ${response.statusText}`);
-      }
-
-      // Check content length header as early warning, but don't trust it
-      const contentLengthHeader = response.headers.get('content-length');
-      if (contentLengthHeader && parseInt(contentLengthHeader, 10) > this.config.maxResponseBytes) {
-        throw new Error('Response exceeds maximum allowed size based on Content-Length header');
-      }
-
-      // Read response chunks to enforce maxResponseBytes
-      const reader = response.body?.getReader();
-      if (!reader) {
-        throw new Error('Response body is null');
-      }
-
-      let bytesReceived = 0;
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          bytesReceived += value.length;
-          if (bytesReceived > this.config.maxResponseBytes) {
-            throw new Error(`Response exceeds maximum allowed size of ${this.config.maxResponseBytes} bytes`);
-          }
-          chunks.push(value);
-        }
-      }
-
-      const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-      const combined = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        combined.set(chunk, offset);
-        offset += chunk.length;
-      }
-
-      const xmlContent = new TextDecoder('utf-8').decode(combined);
+      const xmlContent = new TextDecoder('utf-8').decode(fetched.bytes);
       
       const parser = new XMLParser({
         ignoreAttributes: false,
@@ -141,6 +93,9 @@ export class RssCollector implements RadarCollector {
       }
 
     } catch (error) {
+      if (error instanceof CollectorHttpError) {
+        result.httpStatus = error.httpStatus;
+      }
       if (error instanceof Error && error.name === 'AbortError') {
         result.errors.push('Request timed out');
       } else {
