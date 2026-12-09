@@ -201,6 +201,7 @@ module.exports = {
       'tests/editorial/autopilot-runtime-e2e.test.ts',
       'tests/editorial/autopilot-outbox-fencing.test.ts',
       'tests/security/wave14-remediation.test.ts',
+      'tests/security/wave16-story-access-hardening.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

@@ -1537,7 +1537,11 @@ export async function runTopicAutopilot(
             : undefined,
     };
 
-    await input.storyRepo.saveStory(draftStory);
+    if (typeof input.storyRepo.saveStoryPrivileged === 'function') {
+      await input.storyRepo.saveStoryPrivileged(draftStory);
+    } else {
+      await input.storyRepo.saveStory(draftStory);
+    }
 
     run = await input.store.transitionRun(
       run.id,
@@ -2117,8 +2121,16 @@ export async function approveAndPublishAutopilotRun(
 
   // Step 2: Durably persist canonical published story with OCC when supported
   try {
-    if (typeof storyRepo.saveStoryOCC === 'function') {
+    if (typeof storyRepo.saveStoryOCCPrivileged === 'function') {
+      await storyRepo.saveStoryOCCPrivileged(decision.updatedStory, evidenceVersion, {
+        publicationToken: decision.publicationToken,
+      });
+    } else if (typeof storyRepo.saveStoryOCC === 'function') {
       await storyRepo.saveStoryOCC(decision.updatedStory, evidenceVersion, {
+        publicationToken: decision.publicationToken,
+      });
+    } else if (typeof storyRepo.saveStoryPrivileged === 'function') {
+      await storyRepo.saveStoryPrivileged(decision.updatedStory, {
         publicationToken: decision.publicationToken,
       });
     } else {

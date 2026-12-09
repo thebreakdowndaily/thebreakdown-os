@@ -45,7 +45,10 @@ export async function applyTabularReviewDecision(
   }
 
   // 2. Load latest story for OCC safety
-  const story = await storyService.getStory(storyId);
+  const story =
+    (typeof storyService.getStoryPrivileged === 'function'
+      ? await storyService.getStoryPrivileged(storyId)
+      : undefined) ?? (await storyService.getStory(storyId));
   if (!story) {
     return { outcome: 'REJECTED', errorReason: `Story ${storyId} not found.` };
   }

@@ -80,6 +80,9 @@ export async function requireRole(minRole: IntelRole): Promise<Principal> {
   if (!principal) {
     throw new UnauthorizedError();
   }
+  if (principal.status === 'suspended') {
+    throw new ForbiddenError('Account is suspended');
+  }
 
   if (intelRoleRank(principal.role) < intelRoleRank(minRole)) {
     throw new ForbiddenError(`Requires at least ${minRole} role`);

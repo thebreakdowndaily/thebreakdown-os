@@ -71,6 +71,16 @@ export class SupabaseStoryRepository implements StoryService {
     return data ? rowToStory(data) : undefined;
   }
 
+  private getPrivilegedWriteClient(options?: { client?: any }): any {
+    if (options?.client || this.clientOverride) {
+      return options?.client || this.clientOverride;
+    }
+    if (typeof window !== 'undefined') {
+      throw new Error('Privileged story write cannot be invoked in a browser context.');
+    }
+    return getServiceClient();
+  }
+
   async saveStory(story: Story, options?: { publicationToken?: string; client?: any }) {
     // Repository Publication Guard: Direct saves to 'published' must present a valid server-side publication token
     if (story.status === 'published' || story.publicationStatus === 'published') {
@@ -82,10 +92,14 @@ export class SupabaseStoryRepository implements StoryService {
       }
     }
 
-    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const client = this.getPrivilegedWriteClient(options);
     const { data, error } = await client.from('stories').upsert(rowFromStory(story)).select().single();
     if (error) throw error;
     return rowToStory(data);
+  }
+
+  async saveStoryPrivileged(story: Story, options?: { publicationToken?: string; client?: any }) {
+    return this.saveStory(story, options);
   }
 
   async saveStoryOCC(
@@ -105,7 +119,7 @@ export class SupabaseStoryRepository implements StoryService {
     const row = rowFromStory(story);
     row.version = (expectedVersion || 0) + 1;
 
-    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const client = this.getPrivilegedWriteClient(options);
     const { data, error } = await client
       .from('stories')
       .update(row)
@@ -122,14 +136,26 @@ export class SupabaseStoryRepository implements StoryService {
     return rowToStory(data);
   }
 
+  async saveStoryOCCPrivileged(
+    story: Story,
+    expectedVersion: number,
+    options?: { publicationToken?: string; client?: any },
+  ): Promise<Story> {
+    return this.saveStoryOCC(story, expectedVersion, options);
+  }
+
   async deleteStory(id: string, options?: { client?: any }) {
-    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const client = this.getPrivilegedWriteClient(options);
     const { error } = await client.from('stories').delete().eq('id', id);
     if (error) throw error;
   }
+
+  async deleteStoryPrivileged(id: string, options?: { client?: any }) {
+    return this.deleteStory(id, options);
+  }
   
   async publishStory(id: string, options?: { client?: any }) {
-    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const client = this.getPrivilegedWriteClient(options);
     const story = await this.getStory(id, { client });
     if (!story) return undefined;
 

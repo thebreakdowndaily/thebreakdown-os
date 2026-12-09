@@ -17,7 +17,13 @@ export class CanonicalStoryService implements StoryService {
   }
 
   private privilegedClient(options?: { client?: any }): any {
-    return options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    if (options?.client || this.clientOverride) {
+      return options?.client || this.clientOverride;
+    }
+    if (typeof window !== 'undefined') {
+      throw new Error('Privileged story operation cannot be invoked in a browser context.');
+    }
+    return getServiceClient();
   }
 
   public setEvidenceVault(vault: EvidenceVaultService): void {
@@ -39,9 +45,22 @@ export class CanonicalStoryService implements StoryService {
   }
 
   async getStory(id: string, options?: { client?: any }): Promise<Story | undefined> {
-    const { data, error } = await this.privilegedClient(options).from('stories').select('*').eq('id', id).single();
+    const client = options?.client || this.clientOverride || db();
+    const { data, error } = await client.from('stories').select('*').eq('id', id).single();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? rowToStory(data) : undefined;
+  }
+
+  /**
+   * Explicit server-only privileged lookup using the service-role client for
+   * authorized editorial, autopilot, and outbox workflows. Fails closed in browser.
+   */
+  async getStoryPrivileged(id: string, options?: { client?: any }): Promise<Story | undefined> {
+    if (typeof window !== 'undefined') {
+      throw new Error('getStoryPrivileged() cannot be invoked in a browser context.');
+    }
+    const client = options?.client || this.clientOverride || getServiceClient();
+    return this.getStory(id, { client });
   }
 
   async getStoryBySlug(slug: string): Promise<Story | undefined> {
@@ -104,7 +123,7 @@ export class CanonicalStoryService implements StoryService {
   }
 
   async publishStory(id: string): Promise<Story | undefined> {
-    const story = await this.getStory(id);
+    const story = await this.getStoryPrivileged(id);
     if (!story) return undefined;
 
     // Phase 4B-2E: Evidence Provenance Publication Guard

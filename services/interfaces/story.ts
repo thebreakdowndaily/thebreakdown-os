@@ -7,8 +7,11 @@ export interface StoryService {
   getStoryPrivileged?(id: string): Promise<Story | undefined>;
   getStoryBySlug(slug: string): Promise<Story | undefined>;
   saveStory(story: Story, options?: { publicationToken?: string }): Promise<Story>;
+  saveStoryPrivileged?(story: Story, options?: { publicationToken?: string }): Promise<Story>;
   saveStoryOCC?(story: Story, expectedVersion: number, options?: { publicationToken?: string }): Promise<Story>;
+  saveStoryOCCPrivileged?(story: Story, expectedVersion: number, options?: { publicationToken?: string }): Promise<Story>;
   deleteStory(id: string): Promise<void>;
+  deleteStoryPrivileged?(id: string): Promise<void>;
   publishStory(id: string): Promise<Story | undefined>;
   count(): Promise<number>;
   refresh(id?: string): Promise<void>;

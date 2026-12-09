@@ -13,6 +13,22 @@ export async function saveStoryAction(cmsStory: CMSStory) {
   if (!principal) {
     return { success: false, error: 'Unauthorized: Authentication required to edit stories.' };
   }
+  if (principal.status === 'suspended') {
+    return { success: false, error: 'Forbidden: Suspended principals cannot edit or publish stories.' };
+  }
+  if (!cmsStory || typeof cmsStory.id !== 'string' || !cmsStory.id.trim()) {
+    return { success: false, error: 'Invalid story identifier.' };
+  }
+  if (cmsStory.status === 'published') {
+    if (!can(principal, 'story.publish')) {
+      return {
+        success: false,
+        error: `Forbidden: Principal with role '${principal.role}' cannot publish stories. Editor role or higher required.`,
+      };
+    }
+  } else if (!can(principal, 'story.create') && !can(principal, 'story.update')) {
+    return { success: false, error: 'Forbidden: Insufficient privileges to edit stories.' };
+  }
 
   const services = await bootstrapServices();
   
