@@ -1102,8 +1102,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       const reqNoAuth = new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot/outbox/recover');
       expect((await handleAutopilotOutboxRecoverGet(reqNoAuth)).status).toBe(500);
 
-      process.env.CRON_SECRET = 'test-cron-secret';
+      process.env.CRON_SECRET = 'test-cron-secret\n';
       expect((await handleAutopilotOutboxRecoverGet(reqNoAuth)).status).toBe(401);
+      const reqWrong = new NextRequest('https://thebreakdown.in/api/v2/newsroom/autopilot/outbox/recover', {
+        headers: { authorization: 'Bearer wrong-secret' },
+      });
+      expect((await handleAutopilotOutboxRecoverGet(reqWrong)).status).toBe(401);
+      process.env.CRON_SECRET = 'test-cron-secret';
 
       const store = new InMemoryTopicAutopilotStore();
       const storyRepo = new MemoryStoryService();

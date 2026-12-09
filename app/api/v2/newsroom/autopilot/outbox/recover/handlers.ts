@@ -1,3 +1,4 @@
+import * as crypto from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/services/bootstrap';
 import {
@@ -13,11 +14,22 @@ export interface OutboxRecoverDeps {
   getStoryRepo?: () => Promise<StoryService>;
 }
 
+function constantTimeEqual(a: string, b: string): boolean {
+  const aBuf = Buffer.from(a, 'utf8');
+  const bBuf = Buffer.from(b, 'utf8');
+  if (aBuf.length !== bBuf.length) {
+    // Compare against self to keep constant work before returning false
+    crypto.timingSafeEqual(aBuf, aBuf);
+    return false;
+  }
+  return crypto.timingSafeEqual(aBuf, bBuf);
+}
+
 export async function handleAutopilotOutboxRecoverGet(
   request: NextRequest,
   deps: OutboxRecoverDeps = {},
 ): Promise<NextResponse> {
-  const cronSecret = process.env.CRON_SECRET;
+  const cronSecret = process.env.CRON_SECRET?.trim();
   if (!cronSecret) {
     return NextResponse.json(
       { error: 'Server misconfiguration: CRON_SECRET not set' },
@@ -25,8 +37,9 @@ export async function handleAutopilotOutboxRecoverGet(
     );
   }
 
-  const authHeader = request.headers.get('authorization');
-  if (authHeader !== `Bearer ${cronSecret}`) {
+  const authHeader = request.headers.get('authorization')?.trim() ?? '';
+  const expectedHeader = `Bearer ${cronSecret}`;
+  if (!constantTimeEqual(authHeader, expectedHeader)) {
     return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
   }
 
