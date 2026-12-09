@@ -16,6 +16,8 @@
  *   SUPABASE_SERVICE_ROLE_KEY
  *   CRON_SECRET
  *   STAGING_APP_URL
+ *   STAGING_SUPABASE_PROJECT_REF  (explicit target project ref for fail-closed check)
+ *   ALLOW_STAGING_PREFLIGHT_MUTATIONS=true (required before disposable write/upload tests)
  */
 
 import { Client } from 'pg';
@@ -28,10 +30,22 @@ const REQUIRED_VARS = [
   'SUPABASE_SERVICE_ROLE_KEY',
   'CRON_SECRET',
   'STAGING_APP_URL',
+  'STAGING_SUPABASE_PROJECT_REF',
 ] as const;
+
+const KNOWN_PRODUCTION_HOSTS = new Set(['thebreakdown.in', 'www.thebreakdown.in']);
 
 function assert(cond: unknown, message: string): void {
   if (!cond) throw new Error(`Assertion failed: ${message}`);
+}
+
+function extractSupabaseRef(supaUrl: string): string | null {
+  try {
+    const host = new URL(supaUrl).hostname.toLowerCase();
+    return host.endsWith('.supabase.co') ? host.split('.')[0] : host;
+  } catch {
+    return null;
+  }
 }
 
 async function main(): Promise<void> {
@@ -48,6 +62,20 @@ async function main(): Promise<void> {
   const serviceKey = process.env.SUPABASE_SERVICE_ROLE_KEY!.trim();
   const cronSecret = process.env.CRON_SECRET!.trim();
   const appUrl = process.env.STAGING_APP_URL!.trim().replace(/\/$/, '');
+  const expectedRef = process.env.STAGING_SUPABASE_PROJECT_REF!.trim().toLowerCase();
+  const prodRef = process.env.PRODUCTION_SUPABASE_PROJECT_REF?.trim().toLowerCase();
+  const allowMutations = process.env.ALLOW_STAGING_PREFLIGHT_MUTATIONS === 'true';
+
+  const actualRef = extractSupabaseRef(supaUrl);
+  assert(actualRef && actualRef === expectedRef, `Target Supabase project ref mismatch (expected ${expectedRef}, got ${actualRef ?? 'invalid'})`);
+  assert(!prodRef || actualRef !== prodRef, 'Refusing to run against production Supabase project ref');
+
+  const appHost = new URL(appUrl).hostname.toLowerCase();
+  assert(!KNOWN_PRODUCTION_HOSTS.has(appHost), `Refusing to run against production hostname ${appHost}`);
+  assert(
+    allowMutations,
+    'Staging write guard not enabled: set ALLOW_STAGING_PREFLIGHT_MUTATIONS=true after verifying staging target',
+  );
 
   const smokeTag = `tbos-w10-smoke-${Date.now()}`;
   const disposableStoryId = crypto.randomUUID();
@@ -106,6 +134,11 @@ async function main(): Promise<void> {
     assert(privCheck.rows[0].can_ins_runs === false, 'authenticated must NOT have INSERT on story_production_runs');
     assert(privCheck.rows[0].can_sel_outbox === false, 'authenticated must NOT have SELECT on story_production_outbox');
     console.log('   ✓ Migration 036-038 schema, fencing columns & F-03 privilege restrictions verified.');
+
+    const pendingOutbox = await pg.query<{ cnt: string }>(
+      `SELECT count(*)::text AS cnt FROM newsroom.story_production_outbox WHERE status IN ('pending', 'claimed')`,
+    );
+    const pendingCount = Number(pendingOutbox.rows[0]?.cnt ?? '0');
 
     console.log('2. Verifying PostgREST + RLS negative boundary with disposable draft story...');
     const nowIso = new Date().toISOString();
@@ -174,15 +207,21 @@ async function main(): Promise<void> {
     });
     assert(cronWrong.status === 401, `Expected 401 on wrong CRON_SECRET, got ${cronWrong.status}`);
 
-    const cronOk1 = await fetch(`${appUrl}/api/v2/newsroom/autopilot/outbox/recover`, {
-      headers: { authorization: `Bearer ${cronSecret}` },
-    });
-    assert(cronOk1.status === 200, `Expected 200 on authorized cron call, got ${cronOk1.status}`);
-    const cronOk2 = await fetch(`${appUrl}/api/v2/newsroom/autopilot/outbox/recover`, {
-      headers: { authorization: `Bearer ${cronSecret}` },
-    });
-    assert(cronOk2.status === 200, `Expected 200 on idempotent repeat cron call, got ${cronOk2.status}`);
-    console.log('   ✓ Outbox recovery cron enforces CRON_SECRET and succeeds idempotently.');
+    if (pendingCount > 0 && process.env.ALLOW_CRON_RECOVERY_WITH_PENDING !== 'true') {
+      console.log(
+        `   ℹ SKIP authorized Cron GET: ${pendingCount} pending/claimed outbox item(s) exist (set ALLOW_CRON_RECOVERY_WITH_PENDING=true to allow)`,
+      );
+    } else {
+      const cronOk1 = await fetch(`${appUrl}/api/v2/newsroom/autopilot/outbox/recover`, {
+        headers: { authorization: `Bearer ${cronSecret}` },
+      });
+      assert(cronOk1.status === 200, `Expected 200 on authorized cron call, got ${cronOk1.status}`);
+      const cronOk2 = await fetch(`${appUrl}/api/v2/newsroom/autopilot/outbox/recover`, {
+        headers: { authorization: `Bearer ${cronSecret}` },
+      });
+      assert(cronOk2.status === 200, `Expected 200 on idempotent repeat cron call, got ${cronOk2.status}`);
+      console.log('   ✓ Outbox recovery cron enforces CRON_SECRET and succeeds idempotently.');
+    }
 
     console.log('\n[STAGING PREFLIGHT PASSED] All live staging infrastructure checks succeeded.');
   } finally {
