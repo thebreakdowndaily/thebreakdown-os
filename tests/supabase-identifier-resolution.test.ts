@@ -7,11 +7,16 @@ const mocks = vi.hoisted(() => {
   builder.maybeSingle = vi.fn(async () => ({ data: null, error: null }));
   const from = vi.fn(() => builder);
   const db = vi.fn(() => ({ from }));
-  return { builder, from, db };
+  const getServiceClient = vi.fn(() => ({ from }));
+  return { builder, from, db, getServiceClient };
 });
 
 vi.mock('@/lib/api-v2', () => ({
   db: mocks.db,
+}));
+
+vi.mock('@/supabase/client', () => ({
+  getServiceClient: mocks.getServiceClient,
 }));
 
 import { SupabaseTopicRepository } from '../services/repositories/supabase/topic';
@@ -27,6 +32,7 @@ describe('Supabase repository identifier resolution', () => {
     mocks.builder.maybeSingle.mockClear();
     mocks.from.mockClear();
     mocks.db.mockClear();
+    mocks.getServiceClient.mockClear();
     mocks.builder.maybeSingle.mockResolvedValue({ data: null, error: null });
   });
 
