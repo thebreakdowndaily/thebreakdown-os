@@ -1,0 +1,41 @@
+name: Audience Insights
+version: "1.0"
+description: "Turn verified, privacy-safe audience data into editorial and growth hypotheses."
+
+inputs:
+  required:
+    - reporting_period
+    - analytics_snapshot_or_unknown
+
+steps:
+  - id: reader_analysis
+    agent: audience-insights-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+
+  - id: growth_experiments
+    agent: audience-growth-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [reader_analysis]
+
+  - id: decision_memo
+    agent: chief-of-staff-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [reader_analysis, growth_experiments]
+
+quality:
+  privacy_review_required: true
+  no_sensitive_inference: true
+  no_click_only_optimisation: true
+  external_actions_allowed: false
+
+on_success:
+  publish: false
