@@ -1,0 +1,123 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thebreakdown.in/schemas/workforce-report.schema.json",
+  "title": "The Breakdown Workforce Report",
+  "description": "Common, provenance-aware output contract for business and platform agents. It records evidence, assumptions, risk, recommendations and proposed actions without granting side-effect authority.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "schemaVersion",
+    "taskId",
+    "agentId",
+    "status",
+    "summary",
+    "evidence",
+    "assumptions",
+    "risks",
+    "recommendations",
+    "proposedActions",
+    "requiresHumanApproval"
+  ],
+  "properties": {
+    "schemaVersion": { "type": "string", "const": "1.0" },
+    "taskId": { "type": "string", "minLength": 1 },
+    "agentId": { "type": "string", "minLength": 1 },
+    "status": { "type": "string", "enum": ["complete", "partial", "blocked", "failed"] },
+    "summary": { "type": "string", "minLength": 1 },
+    "evidence": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["sourceType", "label", "note"],
+        "properties": {
+          "sourceType": {
+            "type": "string",
+            "enum": ["public_url", "internal_record", "user_provided", "analytics_export", "financial_record", "system_observation"]
+          },
+          "label": { "type": "string", "minLength": 1 },
+          "reference": { "type": ["string", "null"] },
+          "observedAt": { "type": ["string", "null"], "format": "date-time" },
+          "confidence": { "type": ["number", "null"], "minimum": 0, "maximum": 1 },
+          "note": { "type": "string" }
+        }
+      }
+    },
+    "assumptions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["statement", "validationRequired"],
+        "properties": {
+          "statement": { "type": "string" },
+          "impact": { "type": ["string", "null"] },
+          "validationRequired": { "type": "boolean" }
+        }
+      }
+    },
+    "risks": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["risk", "severity", "mitigation"],
+        "properties": {
+          "risk": { "type": "string" },
+          "severity": { "type": "string", "enum": ["critical", "high", "medium", "low"] },
+          "mitigation": { "type": "string" }
+        }
+      }
+    },
+    "recommendations": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["priority", "recommendation", "rationale"],
+        "properties": {
+          "priority": { "type": "string", "enum": ["P0", "P1", "P2", "P3"] },
+          "recommendation": { "type": "string" },
+          "rationale": { "type": "string" },
+          "owner": { "type": ["string", "null"] },
+          "targetDate": { "type": ["string", "null"], "format": "date" }
+        }
+      }
+    },
+    "proposedActions": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["actionType", "description", "approvalRequired", "executionStatus"],
+        "properties": {
+          "actionType": {
+            "type": "string",
+            "enum": ["draft", "internal_task", "external_message", "publication", "payment", "contract", "deployment", "configuration_change"]
+          },
+          "description": { "type": "string" },
+          "approvalRequired": { "type": "boolean" },
+          "executionStatus": { "type": "string", "enum": ["proposed", "blocked", "approved"] }
+        }
+      }
+    },
+    "metrics": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["name", "value", "unit", "sourceStatus"],
+        "properties": {
+          "name": { "type": "string" },
+          "value": { "type": ["number", "string", "null"] },
+          "unit": { "type": "string" },
+          "period": { "type": ["string", "null"] },
+          "sourceStatus": { "type": "string", "enum": ["actual", "derived", "estimate", "unknown"] }
+        }
+      }
+    },
+    "requiresHumanApproval": { "type": "boolean" },
+    "approvalReason": { "type": ["string", "null"] },
+    "nextAgent": { "type": ["string", "null"] }
+  }
+}
