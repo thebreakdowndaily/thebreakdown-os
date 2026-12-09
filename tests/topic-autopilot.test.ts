@@ -1127,6 +1127,23 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       expect(unexpectedBody.error).toBe('Internal recovery error');
       expect(JSON.stringify(unexpectedBody)).not.toContain('10.0.0.5');
 
+      // Validate vercel.json schedules configuration (no duplicate legacy cron, explicit GET, valid interval)
+      const vercelCfg = JSON.parse(
+        fs.readFileSync(path.resolve(__dirname, '..', 'vercel.json'), 'utf8'),
+      ) as {
+        crons?: Array<{ path: string; schedule: string }>;
+        schedules?: Record<string, { schedule: string; path: string; requestMethod?: string }>;
+      };
+      expect(
+        (vercelCfg.crons ?? []).some((c) => c.path === '/api/v2/newsroom/autopilot/outbox/recover'),
+      ).toBe(false);
+      const recoverSched = vercelCfg.schedules?.['autopilot-outbox-recover'];
+      expect(recoverSched).toEqual({
+        schedule: '*/15 * * * *',
+        path: '/api/v2/newsroom/autopilot/outbox/recover',
+        requestMethod: 'GET',
+      });
+
       const store = new InMemoryTopicAutopilotStore();
       const storyRepo = new MemoryStoryService();
       const nowIso = new Date().toISOString();
