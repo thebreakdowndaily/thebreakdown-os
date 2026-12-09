@@ -172,8 +172,9 @@ function createPgSupabaseAdapter(client: Client, pgRole?: 'anon' | 'service_role
     let limitVal: number | null = null;
     let rangeStart: number | null = null;
     let rangeEnd: number | null = null;
-    let pendingOp: 'select' | 'upsert' = 'select';
+    let pendingOp: 'select' | 'upsert' | 'update' = 'select';
     let upsertRow: Record<string, unknown> | null = null;
+    let updateRow: Record<string, unknown> | null = null;
 
     const execSelect = async (single: boolean) =>
       runAsRole(async () => {
@@ -212,13 +213,40 @@ function createPgSupabaseAdapter(client: Client, pgRole?: 'anon' | 'service_role
         return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
       });
 
-    const exec = (single: boolean) => (pendingOp === 'upsert' ? execUpsert(single) : execSelect(single));
+    const execUpdate = async (single: boolean) =>
+      runAsRole(async () => {
+        const entries = Object.entries(updateRow ?? {}).filter(([, v]) => v !== undefined);
+        const setClauses = entries.map(([col], i) =>
+          JSONB_COLUMNS.has(col) ? `${col} = $${i + 1}::jsonb` : `${col} = $${i + 1}`,
+        );
+        const vals = entries.map(([k, v]) => encodeParam(k, v));
+        const whereParts = filters.map((f, i) => `${f.col} = $${entries.length + i + 1}`);
+        const whereVals = filters.map((f) => f.val);
+        const sql = `UPDATE ${schemaName}.${tableName} SET ${setClauses.join(', ')} WHERE ${whereParts.join(' AND ')} RETURNING *`;
+        const res = await client.query(sql, [...vals, ...whereVals]);
+        if (single && res.rows.length === 0) {
+          return { data: null, error: { code: 'PGRST116', message: 'Row not found' } };
+        }
+        return { data: single ? res.rows[0] : res.rows, error: null };
+      });
+
+    const exec = (single: boolean) =>
+      pendingOp === 'upsert'
+        ? execUpsert(single)
+        : pendingOp === 'update'
+          ? execUpdate(single)
+          : execSelect(single);
 
     const builder: Record<string, unknown> = {
       select: () => builder,
       upsert: (row: Record<string, unknown>) => {
         pendingOp = 'upsert';
         upsertRow = row;
+        return builder;
+      },
+      update: (row: Record<string, unknown>) => {
+        pendingOp = 'update';
+        updateRow = row;
         return builder;
       },
       eq: (col: string, val: unknown) => {

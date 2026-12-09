@@ -33,6 +33,14 @@ import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-revi
 
 let activeSupaClient: unknown = null;
 
+vi.mock('@/supabase/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/supabase/client')>();
+  return {
+    ...actual,
+    getServiceClient: () => activeSupaClient as ReturnType<typeof actual.getServiceClient>,
+  };
+});
+
 vi.mock('@/lib/api-v2', async (importOriginal) => {
   const actual = await importOriginal<typeof import('@/lib/api-v2')>();
   return {
@@ -148,8 +156,9 @@ function createPgSupabaseAdapter(client: Client) {
     let orderCol: string | null = null;
     let orderAsc = true;
     let limitVal: number | null = null;
-    let pendingOp: 'select' | 'upsert' = 'select';
+    let pendingOp: 'select' | 'upsert' | 'update' = 'select';
     let upsertRow: Record<string, unknown> | null = null;
+    let updatePatch: Record<string, unknown> | null = null;
 
     const execSelect = async (single: boolean) => {
       const where = filters.map(([col], i) => `${col} = $${i + 1}`).join(' AND ');
@@ -180,13 +189,40 @@ function createPgSupabaseAdapter(client: Client) {
       return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
     };
 
-    const exec = (single: boolean) => (pendingOp === 'upsert' ? execUpsert(single) : execSelect(single));
+    const execUpdate = async (single: boolean) => {
+      const entries = Object.entries(updatePatch ?? {}).filter(([, v]) => v !== undefined);
+      const setSql = entries
+        .map(([col], i) => `${col} = ${JSONB_COLUMNS.has(col) ? `$${i + 1}::jsonb` : `$${i + 1}`}`)
+        .join(', ');
+      const setVals = entries.map(([k, v]) => encodeParam(k, v));
+      const whereOffset = setVals.length;
+      const where = filters.map(([col], i) => `${col} = $${whereOffset + i + 1}`).join(' AND ');
+      const whereVals = filters.map(([, v]) => v);
+      const sql = `UPDATE ${schemaName}.${tableName} SET ${setSql}${where ? ` WHERE ${where}` : ''} RETURNING *`;
+      const res = await client.query(sql, [...setVals, ...whereVals]);
+      if (single && res.rows.length === 0) {
+        return { data: null, error: { code: 'PGRST116', message: 'Row not found' } };
+      }
+      return { data: single ? (res.rows[0] ?? null) : res.rows, error: null };
+    };
+
+    const exec = (single: boolean) =>
+      pendingOp === 'upsert'
+        ? execUpsert(single)
+        : pendingOp === 'update'
+          ? execUpdate(single)
+          : execSelect(single);
 
     const builder: Record<string, unknown> = {
       select: () => builder,
       upsert: (row: Record<string, unknown>) => {
         pendingOp = 'upsert';
         upsertRow = row;
+        return builder;
+      },
+      update: (patch: Record<string, unknown>) => {
+        pendingOp = 'update';
+        updatePatch = patch;
         return builder;
       },
       eq: (col: string, val: unknown) => {

@@ -1,5 +1,6 @@
 import type { Story, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
+import { getServiceClient } from '@/supabase/client';
 import type { StoryService } from '@/services/interfaces/story';
 import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 
@@ -9,6 +10,15 @@ import type { EvidenceVaultService } from '@/services/intelligence/evidence-vaul
 
 export class CanonicalStoryService implements StoryService {
   private evidenceVault?: EvidenceVaultService;
+  private clientOverride?: any;
+
+  constructor(client?: any) {
+    this.clientOverride = client;
+  }
+
+  private privilegedClient(options?: { client?: any }): any {
+    return options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+  }
 
   public setEvidenceVault(vault: EvidenceVaultService): void {
     this.evidenceVault = vault;
@@ -28,8 +38,8 @@ export class CanonicalStoryService implements StoryService {
     return { data: (data || []).map(rowToStory), meta: { total: count || 0, page: params?.page || 1, pageSize: params?.pageSize || (data?.length || 0) } };
   }
 
-  async getStory(id: string): Promise<Story | undefined> {
-    const { data, error } = await db().from('stories').select('*').eq('id', id).single();
+  async getStory(id: string, options?: { client?: any }): Promise<Story | undefined> {
+    const { data, error } = await this.privilegedClient(options).from('stories').select('*').eq('id', id).single();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? rowToStory(data) : undefined;
   }
@@ -40,7 +50,7 @@ export class CanonicalStoryService implements StoryService {
     return data ? rowToStory(data) : undefined;
   }
 
-  async saveStory(story: Story, options?: { publicationToken?: string }): Promise<Story> {
+  async saveStory(story: Story, options?: { publicationToken?: string; client?: any }): Promise<Story> {
     // Repository Publication Guard: Direct saves to 'published' must present a valid server-side publication token
     if (story.status === 'published' || story.publicationStatus === 'published') {
       const token = options?.publicationToken || (story as any)._publicationToken;
@@ -51,13 +61,13 @@ export class CanonicalStoryService implements StoryService {
       }
     }
 
-    const { data, error } = await db().from('stories').upsert(rowFromStory(story)).select().single();
+    const { data, error } = await this.privilegedClient(options).from('stories').upsert(rowFromStory(story)).select().single();
     if (error) throw error;
     return rowToStory(data);
   }
 
 
-  async saveStoryOCC(story: Story, expectedVersion: number, options?: { publicationToken?: string }): Promise<Story> {
+  async saveStoryOCC(story: Story, expectedVersion: number, options?: { publicationToken?: string; client?: any }): Promise<Story> {
     if (story.status === 'published' || story.publicationStatus === 'published') {
       const token = options?.publicationToken || (story as any)._publicationToken;
       if (!token || !consumePublicationToken(token, story.id)) {
@@ -70,7 +80,7 @@ export class CanonicalStoryService implements StoryService {
     const row = rowFromStory(story);
     row.version = (expectedVersion || 0) + 1; // Increment version
 
-    const { data, error } = await db()
+    const { data, error } = await this.privilegedClient(options)
       .from('stories')
       .update(row)
       .eq('id', story.id)
@@ -88,8 +98,8 @@ export class CanonicalStoryService implements StoryService {
   }
 
 
-  async deleteStory(id: string): Promise<void> {
-    const { error } = await db().from('stories').delete().eq('id', id);
+  async deleteStory(id: string, options?: { client?: any }): Promise<void> {
+    const { error } = await this.privilegedClient(options).from('stories').delete().eq('id', id);
     if (error) throw error;
   }
 
@@ -147,6 +157,7 @@ export class CanonicalStoryService implements StoryService {
     const now = new Date().toISOString();
     query = query
       .eq('status', 'published')
+      .eq('is_test_artifact', false)
       .lte('published_at', now);
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
     if (params?.page && params?.pageSize) {
@@ -159,7 +170,7 @@ export class CanonicalStoryService implements StoryService {
 
   async getPublicStoryBySlug(slug: string): Promise<Story | undefined> {
     const story = await this.getStoryBySlug(slug);
-    if (!story) return undefined;
+    if (!story || story.isTestArtifact) return undefined;
     return isPubliclyPublished(storyPublicationContext(story)) ? story : undefined;
   }
 }
@@ -185,6 +196,7 @@ function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Ta
     category: row.category || '',
     status,
     publicationStatus,
+    isTestArtifact: (row as any).is_test_artifact ?? false,
     storyType: 'standard' as import('@/types/canonical').StoryType,
     evidenceScore: row.evidence_score || 0,
     readingTime: row.reading_time || 0,
@@ -236,6 +248,7 @@ function rowFromStory(s: Story): import('@/supabase/client').TypedDatabase['publ
     related_entity_ids: s.relatedEntityIds,
     related_topic_ids: s.relatedTopicIds,
     tags: s.tags,
+    is_test_artifact: s.isTestArtifact ?? false,
     published_at: s.publishedAt || null,
     scheduled_at: s.scheduledAt || null,
     scheduled_by: s.scheduledBy || null,

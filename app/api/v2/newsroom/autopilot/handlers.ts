@@ -2,6 +2,10 @@ import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getCurrentPrincipal, type Principal } from '@/features/auth/principal';
 import { can } from '@/features/auth/policy';
+import {
+  rateLimiter,
+  type DistributedRateLimiter,
+} from '@/features/rate-limiting/limiter';
 import { bootstrapServices } from '@/services/bootstrap';
 import {
   AutopilotPersistenceError,
@@ -30,6 +34,7 @@ export interface AutopilotRouteDeps {
   getStoryRepo?: () => Promise<StoryService>;
   getAdapters?: () => ResearchSourceAdapter[];
   getSourceRegistry?: () => ResearchSourceRegistry;
+  rateLimiter?: Pick<DistributedRateLimiter, 'checkLimit' | 'create429Response'>;
 }
 
 export async function handleAutopilotPost(
@@ -42,6 +47,21 @@ export async function handleAutopilotPost(
   }
   if (principal.status === 'suspended' || !can(principal, 'story.create')) {
     return NextResponse.json({ error: 'forbidden' }, { status: 403 });
+  }
+
+  const activeLimiter = deps.rateLimiter ?? rateLimiter;
+  const limitResult = await activeLimiter.checkLimit({
+    key: `autopilot:${principal.userId}`,
+    tier: 'intelligence',
+    endpoint: '/api/v2/newsroom/autopilot',
+    actorId: principal.userId,
+    ip: req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() ?? null,
+  });
+  if (!limitResult.allowed) {
+    return activeLimiter.create429Response(
+      limitResult,
+      'Autopilot submission rate limit exceeded. Please retry later.',
+    );
   }
 
   let rawBody: unknown;

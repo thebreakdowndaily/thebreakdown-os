@@ -6,7 +6,7 @@ vi.mock('next/cache', () => ({
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import {
   AutopilotPersistenceError,
   ConcurrentAutopilotTransitionError,
@@ -21,6 +21,11 @@ import {
 import { handleAutopilotPost } from '@/app/api/v2/newsroom/autopilot/handlers';
 import { handleAutopilotApprovePost } from '@/app/api/v2/newsroom/autopilot/[id]/approve/handlers';
 import { handleAutopilotOutboxRecoverGet } from '@/app/api/v2/newsroom/autopilot/outbox/recover/handlers';
+import { handleAutopilotRunGet } from '@/app/api/v2/newsroom/autopilot/[id]/handlers';
+import { handleAutopilotOutboxDlqGet } from '@/app/api/v2/newsroom/autopilot/outbox/dlq/handlers';
+import { handleAutopilotOutboxRequeuePost } from '@/app/api/v2/newsroom/autopilot/outbox/[id]/requeue/handlers';
+import { RepositoryFactory } from '@/services/factory/repository';
+import { SupabaseStoryRepository } from '@/services/repositories/supabase/story';
 import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
@@ -925,6 +930,7 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       let effectsA = 0;
       const recoveredA = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, {
         vault: mockVault,
+        now: new Date(Date.now() + 61_000),
         dispatchEffect: () => { effectsA++; },
       });
       expect(recoveredA.decision.allowed).toBe(true);
@@ -2195,5 +2201,349 @@ describe('Issue #156 (F-05): Publication & crash-recovery authorization hardenin
     expect(reconciled.decision.allowed).toBe(true);
     expect(reconciled.run.stage).toBe('published');
     expect(reconciled.run.approvedBy).toBe(EDITOR_PRINCIPAL.userId);
+  });
+});
+
+describe('Wave 6 — F-01, F-09, F-10, F-12 Regression Suite', () => {
+  const wave6VaultPass = {
+    getArtifactMetadata: vi.fn(async (id: string) => ({
+      id,
+      byteLength: 2048,
+      preservationState: 'preserved' as const,
+      retentionState: 'verified' as const,
+    })),
+    verifyCryptographicIntegrity: vi.fn(async () => true),
+  };
+
+  async function seedWave6Run(
+    store: InMemoryTopicAutopilotStore,
+    storyRepo: MemoryStoryService,
+    topicSuffix: string,
+  ) {
+    const run = await runTopicAutopilot({
+      topic: `Wave 6 Policy Audit ${topicSuffix}`,
+      storyType: 'standard',
+      category: 'economy',
+      requestedBy: REPORTER_PRINCIPAL.userId,
+      adapters: [new FixtureAdapter()],
+      storyRepo,
+      store,
+    });
+    const draft = (await storyRepo.getStory(run.storyId!))!;
+    const enriched = {
+      ...draft,
+      status: 'review' as const,
+      summary: 'Comprehensive editorial summary covering Wave 6 policy audit and verified primary records.',
+      heroImage: '/images/stories/india-us-steel.webp',
+      heroImageAlt: 'Verified policy chart.',
+      readingTime: 2,
+      sources: [
+        {
+          id: `src-w6-${topicSuffix}`,
+          title: 'Ministry of Commerce Official Release',
+          url: 'https://commerce.gov.in/wave6-audit',
+          accessedAt: new Date().toISOString(),
+          tier: 1 as const,
+          publisher: 'Ministry of Commerce',
+          sourceType: 'official' as const,
+        },
+      ],
+      claims: [
+        {
+          id: `clm-w6-${topicSuffix}`,
+          claim: 'Verified policy outlay matched primary official budget documentation.',
+          data: 'Verified budget line item',
+          source: 'Ministry of Commerce',
+          sourceUrl: 'https://commerce.gov.in/wave6-audit',
+          archiveId: 'arch-w6-001',
+          isLegacy: false,
+          tier: 1 as const,
+          confidence: 95,
+          status: 'verified' as const,
+          sourceId: `src-w6-${topicSuffix}`,
+        },
+      ],
+    };
+    const audit = createValidGoldStandardAudit(enriched);
+    await storyRepo.saveStory({
+      ...enriched,
+      goldStandardAudit: audit,
+      contentFingerprint: audit.contentFingerprint,
+    });
+    return run;
+  }
+
+  it('F-01: RepositoryFactory fails closed on DATA_PROVIDER=memory and defaults to supabase in production', () => {
+    const origNodeEnv = process.env.NODE_ENV;
+    const origProvider = process.env.DATA_PROVIDER;
+    const origPhase = process.env.NEXT_PHASE;
+    try {
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+      delete process.env.NEXT_PHASE;
+
+      process.env.DATA_PROVIDER = 'memory';
+      expect(() => RepositoryFactory.getStoryRepository()).toThrow(/\[FATAL_CONFIG\]/);
+
+      delete process.env.DATA_PROVIDER;
+      const repo = RepositoryFactory.getStoryRepository();
+      expect(repo).toBeInstanceOf(SupabaseStoryRepository);
+    } finally {
+      (process.env as Record<string, string | undefined>).NODE_ENV = origNodeEnv;
+      if (origProvider === undefined) delete process.env.DATA_PROVIDER;
+      else process.env.DATA_PROVIDER = origProvider;
+      if (origPhase === undefined) delete process.env.NEXT_PHASE;
+      else process.env.NEXT_PHASE = origPhase;
+    }
+  });
+
+  it('F-09: approveAndPublishAutopilotRun rejects active publishing lease (409) and uses saveStoryOCC', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const run = await seedWave6Run(store, storyRepo, 'f09-occ-lease');
+
+    // Simulate another worker actively holding the publishing lease before story status flips
+    const publishingRun = await store.transitionRun(
+      run.id,
+      run.version,
+      { stage: 'publishing' },
+      {
+        runId: run.id,
+        eventType: 'autopilot.publishing_claimed',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: 'awaiting_human_approval',
+        toStage: 'publishing',
+        createdAt: new Date().toISOString(),
+      },
+    );
+
+    const leaseConflict = await approveAndPublishAutopilotRun(publishingRun.id, EDITOR_PRINCIPAL, storyRepo, store, {
+      vault: wave6VaultPass as never,
+    });
+    expect(leaseConflict.decision.allowed).toBe(false);
+    expect(leaseConflict.decision.httpStatus).toBe(409);
+
+    // Reset to awaiting_human_approval and verify saveStoryOCC is invoked with evidenceVersion
+    const readyRun = await store.transitionRun(
+      publishingRun.id,
+      publishingRun.version,
+      { stage: 'awaiting_human_approval' },
+      {
+        runId: publishingRun.id,
+        eventType: 'autopilot.lease_released',
+        actorId: 'system',
+        fromStage: 'publishing',
+        toStage: 'awaiting_human_approval',
+        createdAt: new Date().toISOString(),
+      },
+    );
+
+    const saveStoryOCCSpy = vi.fn(async () => {
+      throw new Error('OCC_FAILURE: concurrent story modification detected');
+    });
+    const occRepo = {
+      ...storyRepo,
+      getStory: storyRepo.getStory.bind(storyRepo),
+      saveStory: storyRepo.saveStory.bind(storyRepo),
+      saveStoryOCC: saveStoryOCCSpy,
+    };
+
+    await expect(
+      approveAndPublishAutopilotRun(readyRun.id, EDITOR_PRINCIPAL, occRepo as never, store, {
+        vault: wave6VaultPass as never,
+      }),
+    ).rejects.toThrow(/OCC_FAILURE/);
+    expect(saveStoryOCCSpy).toHaveBeenCalledTimes(1);
+    const currentStory = await storyRepo.getStory(readyRun.storyId!);
+    expect(saveStoryOCCSpy.mock.calls[0][1]).toBe(currentStory?.version ?? 1);
+  });
+
+  it('F-10: compiled draft maps source types faithfully, ranks verified claims, and emits key-numbers block', async () => {
+    ResearchIntelligenceCore.resetInstance();
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository('memory'));
+    const topic = 'India Semiconductor Mission Outlay Audit';
+
+    const govUrl = 'https://pib.gov.in/semiconductor-1';
+    const newsUrl = 'https://reuters.com/semiconductor-2';
+    const acadUrl = 'https://arxiv.org/abs/2601.00001';
+
+    const extraClaims = Array.from(
+      { length: 12 },
+      (_, i) => `Single-source wafer fab metric ${i + 1} reached ${100 + i} million units in 2025.`,
+    ).join(' ');
+
+    const adapter = {
+      id: 'f10-mock',
+      name: 'F-10 Mock Adapter',
+      capabilities: ['discover', 'fetch'] as const,
+      supports: () => true,
+      discover: async () => ({
+        items: [
+          {
+            url: govUrl,
+            title: 'PIB Semiconductor Release',
+            publisher: 'PIB',
+            sourceType: 'GOVERNMENT' as const,
+            sourceClass: 'OFFICIAL' as const,
+            snippet: 'India Semiconductor Mission Phase 1 outlay audit.',
+            relevanceScore: 0.95,
+            adapter: 'f10-mock',
+          },
+          {
+            url: newsUrl,
+            title: 'Reuters Semiconductor Analysis',
+            publisher: 'Reuters',
+            sourceType: 'NEWS' as const,
+            sourceClass: 'PRIMARY' as const,
+            snippet: 'India Semiconductor Mission subsidy disbursements.',
+            relevanceScore: 0.85,
+            adapter: 'f10-mock',
+          },
+          {
+            url: acadUrl,
+            title: 'Academic Fab Capacity Study',
+            publisher: 'arXiv',
+            sourceType: 'ACADEMIC' as const,
+            sourceClass: 'SECONDARY' as const,
+            snippet: 'India Semiconductor Mission wafer yield analysis.',
+            relevanceScore: 0.8,
+            adapter: 'f10-mock',
+          },
+        ],
+        errors: [],
+      }),
+      fetch: async (url: string) => {
+        if (url === govUrl || url === newsUrl) {
+          return {
+            url,
+            text: 'India Semiconductor Mission approved 76000 crore in Phase 1 capital subsidies across four fabrication units.',
+            format: 'HTML' as const,
+            title: url === govUrl ? 'PIB Semiconductor Release' : 'Reuters Semiconductor Analysis',
+          };
+        }
+        return {
+          url,
+          text: extraClaims,
+          format: 'HTML' as const,
+          title: 'Academic Fab Capacity Study',
+        };
+      },
+    };
+
+    const run = await runTopicAutopilot({
+      topic,
+      storyType: 'analysis',
+      category: 'economy',
+      requestedBy: 'reporter-1',
+      adapters: [adapter as never],
+      storyRepo,
+      store,
+      researchCore: core,
+    });
+
+    const story = await storyRepo.getStory(run.storyId!);
+    expect(run.lastError).toBeUndefined();
+    expect(run.stage).toBe('awaiting_human_approval');
+    expect(story).toBeDefined();
+    expect(story?.sources?.find((s) => s.url === govUrl)?.sourceType).toBe('official');
+    expect(story?.sources?.find((s) => s.url === newsUrl)?.sourceType).toBe('news');
+    expect(story?.sources?.find((s) => s.url === acadUrl)?.sourceType).toBe('academic');
+    expect(story?.claims?.some((c) => c.status === 'verified')).toBe(true);
+    expect(story?.claims?.[0]?.status).toBe('verified');
+    expect(story?.blocks?.some((b) => b.type === 'key-numbers')).toBe(true);
+  });
+
+  it('F-12: enforces rate limiting on POST /autopilot and RBAC on run inspection and outbox DLQ/requeue routes', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const storyRepo = new MemoryStoryService();
+    const run = await seedWave6Run(store, storyRepo, 'f12-ops');
+
+    // 1. Rate-limit enforcement on POST /api/v2/newsroom/autopilot
+    const postReq = new NextRequest('http://localhost/api/v2/newsroom/autopilot', {
+      method: 'POST',
+      body: JSON.stringify({ topic: 'Rate Limited Topic Check' }),
+      headers: { 'content-type': 'application/json' },
+    });
+    const throttledRes = await handleAutopilotPost(postReq, {
+      getPrincipal: async () => REPORTER_PRINCIPAL,
+      getStore: () => store,
+      getStoryRepo: async () => storyRepo,
+      rateLimiter: {
+        checkLimit: async () => ({
+          allowed: false,
+          remaining: 0,
+          limit: 5,
+          resetAt: Date.now() + 60_000,
+          retryAfterSeconds: 60,
+          tier: 'intelligence',
+        }),
+        create429Response: () => NextResponse.json({ error: 'rate_limit_exceeded' }, { status: 429 }),
+      },
+    });
+    expect(throttledRes.status).toBe(429);
+
+    // 2. GET /api/v2/newsroom/autopilot/[id] RBAC: unauthenticated 401, reporter-1 owner 200, other reporter 403, editor 200
+    const getReq = new NextRequest(`http://localhost/api/v2/newsroom/autopilot/${run.id}`);
+    expect((await handleAutopilotRunGet(getReq, run.id, { getPrincipal: async () => null, getStore: () => store })).status).toBe(401);
+    const otherReporter: Principal = { ...REPORTER_PRINCIPAL, userId: 'reporter-other' };
+    expect((await handleAutopilotRunGet(getReq, run.id, { getPrincipal: async () => otherReporter, getStore: () => store })).status).toBe(403);
+    const ownerRes = await handleAutopilotRunGet(getReq, run.id, { getPrincipal: async () => REPORTER_PRINCIPAL, getStore: () => store });
+    expect(ownerRes.status).toBe(200);
+    const ownerBody = await ownerRes.json();
+    expect(ownerBody.run.id).toBe(run.id);
+    expect(Array.isArray(ownerBody.auditEvents)).toBe(true);
+    expect((await handleAutopilotRunGet(getReq, run.id, { getPrincipal: async () => EDITOR_PRINCIPAL, getStore: () => store })).status).toBe(200);
+
+    // 3. DLQ & requeue endpoints enforce editor+ RBAC and delegate to store
+    const dlqReq = new NextRequest('http://localhost/api/v2/newsroom/autopilot/outbox/dlq');
+    expect((await handleAutopilotOutboxDlqGet(dlqReq, { getPrincipal: async () => REPORTER_PRINCIPAL, getStore: () => store })).status).toBe(403);
+    expect((await handleAutopilotOutboxDlqGet(dlqReq, { getPrincipal: async () => SUSPENDED_EDITOR, getStore: () => store })).status).toBe(403);
+
+    const effectId = '11111111-1111-4111-8111-111111111111';
+    const dlqStore: TopicAutopilotStore = {
+      ...store,
+      getById: store.getById.bind(store),
+      getAuditEvents: store.getAuditEvents.bind(store),
+      listDeadLetterOutboxEffects: async () => [
+        {
+          id: effectId,
+          runId: run.id,
+          effectType: 'event_bus_publish',
+          idempotencyKey: 'key-1',
+          payload: {},
+          status: 'dead_letter',
+          attempts: 5,
+          maxAttempts: 5,
+          nextAttemptAt: new Date().toISOString(),
+          claimGeneration: 5,
+          createdAt: new Date().toISOString(),
+          updatedAt: new Date().toISOString(),
+        },
+      ],
+      requeueOutboxEffect: async (id, actorId) => ({
+        id,
+        runId: run.id,
+        effectType: 'event_bus_publish',
+        idempotencyKey: 'key-1',
+        payload: { requeuedBy: actorId },
+        status: 'pending',
+        attempts: 0,
+        maxAttempts: 5,
+        nextAttemptAt: new Date().toISOString(),
+        claimGeneration: 5,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      }),
+    };
+    const dlqOk = await handleAutopilotOutboxDlqGet(dlqReq, { getPrincipal: async () => EDITOR_PRINCIPAL, getStore: () => dlqStore });
+    expect(dlqOk.status).toBe(200);
+    expect((await dlqOk.json()).entries).toHaveLength(1);
+
+    const requeueReq = new NextRequest(`http://localhost/api/v2/newsroom/autopilot/outbox/${effectId}/requeue`, { method: 'POST' });
+    expect((await handleAutopilotOutboxRequeuePost(requeueReq, effectId, { getPrincipal: async () => REPORTER_PRINCIPAL, getStore: () => dlqStore })).status).toBe(403);
+    const requeueOk = await handleAutopilotOutboxRequeuePost(requeueReq, effectId, { getPrincipal: async () => EDITOR_PRINCIPAL, getStore: () => dlqStore });
+    expect(requeueOk.status).toBe(200);
+    expect((await requeueOk.json()).entry.status).toBe('pending');
   });
 });

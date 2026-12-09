@@ -151,9 +151,12 @@ export function assertSafeOutboundUrl(rawUrl: string): void {
     throw new Error(`Unsafe outbound URL: blocked host ${host}`);
   }
   if (host.includes(':')) {
-    // IPv6 literal: loopback, IPv4-mapped loopback, link-local (fe80::/10),
-    // unique-local (fc00::/7).
-    if (/^(::1|::ffff:|fe[89a-b]|f[cd])/i.test(host)) {
+    // IPv6 literal: loopback (compressed/expanded), unspecified (:: / 0:...:0),
+    // IPv4-mapped, link-local (fe80::/10), unique-local (fc00::/7).
+    if (
+      /^(::1?|0+:0+:0+:0+:0+:0+:0+:[01]|0+:0+:0+:0+:0+:ffff:|::ffff:|fe[89a-b]|f[cd])/i.test(host) ||
+      /^0+(:0+)*::0*1?$/i.test(host)
+    ) {
       throw new Error(`Unsafe outbound URL: private/loopback/link-local IPv6 ${host}`);
     }
     return;
@@ -188,18 +191,77 @@ function adaptersForQuery(
   return adapters;
 }
 
+const MAX_OUTBOUND_REDIRECTS = 3;
+const MAX_OUTBOUND_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
+
+async function readBoundedText(res: Response, maxBytes = MAX_OUTBOUND_RESPONSE_BYTES): Promise<string> {
+  const declaredLen = res.headers?.get?.('content-length');
+  if (declaredLen && Number(declaredLen) > maxBytes) {
+    throw new Error(`Response too large: ${declaredLen} bytes exceeds ${maxBytes} byte limit`);
+  }
+
+  if (res.body && typeof res.body.getReader === 'function') {
+    const reader = res.body.getReader();
+    const chunks: Uint8Array[] = [];
+    let totalBytes = 0;
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      if (value) {
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          throw new Error(`Response too large: exceeded ${maxBytes} byte limit`);
+        }
+        chunks.push(value);
+      }
+    }
+    const merged = new Uint8Array(totalBytes);
+    let offset = 0;
+    for (const chunk of chunks) {
+      merged.set(chunk, offset);
+      offset += chunk.byteLength;
+    }
+    return new TextDecoder().decode(merged);
+  }
+
+  const text = await res.text();
+  if (Buffer.byteLength(text, 'utf8') > maxBytes) {
+    throw new Error(`Response too large: exceeded ${maxBytes} byte limit`);
+  }
+  return text;
+}
+
 function adapterContext(now: () => Date, maxResults: number): AdapterContext {
   return {
     entities: [],
     fetcher: async (url) => {
-      assertSafeOutboundUrl(url);
-      const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-      return {
-        ok: res.ok,
-        status: res.status,
-        text: () => res.text(),
-        headers: Object.fromEntries(res.headers.entries()),
-      };
+      let currentUrl = url;
+      for (let hops = 0; hops <= MAX_OUTBOUND_REDIRECTS; hops++) {
+        assertSafeOutboundUrl(currentUrl);
+        const res = await fetch(currentUrl, {
+          redirect: 'manual',
+          signal: AbortSignal.timeout(30_000),
+        });
+        if (res.status >= 300 && res.status < 400) {
+          const location = res.headers?.get?.('location');
+          if (!location) {
+            throw new Error(`Redirect response (${res.status}) missing Location header`);
+          }
+          if (hops === MAX_OUTBOUND_REDIRECTS) {
+            throw new Error(`Exceeded maximum outbound redirects (${MAX_OUTBOUND_REDIRECTS})`);
+          }
+          currentUrl = new URL(location, currentUrl).toString();
+          continue;
+        }
+        return {
+          ok: res.ok,
+          status: res.status,
+          text: () => readBoundedText(res),
+          headers: Object.fromEntries(res.headers.entries()),
+        };
+      }
+      throw new Error(`Exceeded maximum outbound redirects (${MAX_OUTBOUND_REDIRECTS})`);
     },
     now,
     maxResults,

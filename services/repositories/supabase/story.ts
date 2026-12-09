@@ -75,6 +75,40 @@ export class SupabaseStoryRepository implements StoryService {
     return rowToStory(data);
   }
 
+  async saveStoryOCC(
+    story: Story,
+    expectedVersion: number,
+    options?: { publicationToken?: string; client?: any },
+  ): Promise<Story> {
+    if (story.status === 'published' || story.publicationStatus === 'published') {
+      const token = options?.publicationToken || (story as any)._publicationToken;
+      if (!token || !consumePublicationToken(token, story.id)) {
+        throw new DirectPublicationForbiddenError(
+          `Direct saveStoryOCC with status='published' is prohibited for story ${story.id}. Publication must proceed via canonical publication contract or publishStory().`,
+        );
+      }
+    }
+
+    const row = rowFromStory(story);
+    row.version = (expectedVersion || 0) + 1;
+
+    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const { data, error } = await client
+      .from('stories')
+      .update(row)
+      .eq('id', story.id)
+      .eq('version', expectedVersion || 0)
+      .select()
+      .single();
+
+    if (error && error.code !== 'PGRST116') throw error;
+    if (!data) {
+      throw new Error(`OCC_FAILURE: Story ${story.id} has been modified concurrently.`);
+    }
+
+    return rowToStory(data);
+  }
+
   async deleteStory(id: string, options?: { client?: any }) {
     const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
     const { error } = await client.from('stories').delete().eq('id', id);
@@ -232,6 +266,7 @@ export class SupabaseStoryRepository implements StoryService {
 function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Tables']['stories']['Row']): Story {
   return {
     id: row.id,
+    version: row.version ?? 0,
     slug: row.slug,
     title: row.title,
     headline: row.headline || row.title,

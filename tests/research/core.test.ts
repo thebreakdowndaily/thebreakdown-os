@@ -8,7 +8,10 @@
  */
 
 import { ResearchIntelligenceCore } from '../../services/intelligence/research/core';
-import { runResearchPipeline } from '../../services/intelligence/research/pipeline';
+import {
+  assertSafeOutboundUrl,
+  runResearchPipeline,
+} from '../../services/intelligence/research/pipeline';
 import { fixtureAdapter } from '../../services/intelligence/research/adapters/fixture';
 import {
   MemoryStateRepository,
@@ -1467,5 +1470,142 @@ describe('Wave 5 (F-07): Empty/failed document validation, retry & content-hash 
     const newSrc = core.getSources(project.id).find((s) => s.url === 'https://pib.gov.in/new-empty')!;
     expect(newSrc.status).toBe('FAILED');
     expect(core.getClaims(project.id)).toHaveLength(0);
+  });
+});
+
+describe('Wave 6 — F-11 Outbound SSRF Redirect & Response Size Cap', () => {
+  beforeEach(() => {
+    ResearchIntelligenceCore.resetInstance();
+  });
+
+  it('rejects expanded and compressed IPv6 loopback and unspecified literals', () => {
+    expect(() => assertSafeOutboundUrl('http://[::]/')).toThrow(/Unsafe outbound URL/);
+    expect(() => assertSafeOutboundUrl('http://[0:0:0:0:0:0:0:1]/')).toThrow(/Unsafe outbound URL/);
+    expect(() => assertSafeOutboundUrl('http://[0:0:0:0:0:0:0:0]/')).toThrow(/Unsafe outbound URL/);
+    expect(() => assertSafeOutboundUrl('http://[0000:0000:0000:0000:0000:0000:0000:0001]/')).toThrow(/Unsafe outbound URL/);
+  });
+
+  it('blocks HTTP redirects to private/metadata IPs via adapter ctx.fetcher', async () => {
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository('memory'));
+    const project = core.createProject({
+      title: 'F11 Redirect Guard',
+      description: 'Wave 6 F-11 redirect test',
+      createdBy: 'test',
+    });
+    const origFetch = globalThis.fetch;
+    globalThis.fetch = (async (url: string | URL) => {
+      const target = String(url);
+      if (target.startsWith('https://pib.gov.in/')) {
+        return new Response(null, {
+          status: 302,
+          headers: { location: 'http://169.254.169.254/latest/meta-data/' },
+        });
+      }
+      throw new Error('Unexpected fetch to ' + target);
+    }) as typeof fetch;
+
+    try {
+      const errors: string[] = [];
+      const adapter = {
+        id: 'f11-redirect-adapter',
+        name: 'F-11 Redirect Adapter',
+        capabilities: ['discover', 'fetch'] as const,
+        supports: () => true,
+        discover: async () => ({
+          items: [
+            {
+              url: 'https://pib.gov.in/redirect-ssrf',
+              title: 'Redirect SSRF Probe',
+              publisher: 'PIB',
+              sourceType: 'GOVERNMENT' as const,
+              sourceClass: 'OFFICIAL' as const,
+              snippet: 'F11 Redirect Guard probe',
+              relevanceScore: 0.9,
+              adapter: 'f11-redirect-adapter',
+            },
+          ],
+          errors: [],
+        }),
+        fetch: async (url: string, ctx?: { fetcher?: typeof fetch }) => {
+          try {
+            const res = await ctx!.fetcher!(url);
+            return { url, text: await res.text(), format: 'HTML' as const };
+          } catch (err) {
+            errors.push((err as Error).message);
+            return null;
+          }
+        },
+      };
+
+      await runResearchPipeline(core, project.id, {
+        triggeredBy: 'wave6-test',
+        adapters: [adapter as never],
+        now: () => FIXED_NOW,
+      });
+
+      expect(errors.some((e) => /Unsafe outbound URL/i.test(e))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
+  });
+
+  it('rejects oversized outbound responses (> 5 MB)', async () => {
+    const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository('memory'));
+    const project = core.createProject({
+      title: 'F11 Size Cap',
+      description: 'Wave 6 F-11 size cap test',
+      createdBy: 'test',
+    });
+    const origFetch = globalThis.fetch;
+    const sixMb = 'x'.repeat(6 * 1024 * 1024);
+    globalThis.fetch = (async () =>
+      new Response(sixMb, {
+        status: 200,
+        headers: { 'content-length': String(sixMb.length) },
+      })) as typeof fetch;
+
+    try {
+      const errors: string[] = [];
+      const adapter = {
+        id: 'f11-size-adapter',
+        name: 'F-11 Size Adapter',
+        capabilities: ['discover', 'fetch'] as const,
+        supports: () => true,
+        discover: async () => ({
+          items: [
+            {
+              url: 'https://pib.gov.in/oversized-body',
+              title: 'Oversized Probe',
+              publisher: 'PIB',
+              sourceType: 'GOVERNMENT' as const,
+              sourceClass: 'OFFICIAL' as const,
+              snippet: 'F11 Size Cap probe',
+              relevanceScore: 0.9,
+              adapter: 'f11-size-adapter',
+            },
+          ],
+          errors: [],
+        }),
+        fetch: async (url: string, ctx?: { fetcher?: typeof fetch }) => {
+          try {
+            const res = await ctx!.fetcher!(url);
+            return { url, text: await res.text(), format: 'HTML' as const };
+          } catch (err) {
+            errors.push((err as Error).message);
+            return null;
+          }
+        },
+      };
+
+      await runResearchPipeline(core, project.id, {
+        triggeredBy: 'wave6-test',
+        adapters: [adapter as never],
+        now: () => FIXED_NOW,
+      });
+
+      expect(errors.some((e) => /limit/i.test(e))).toBe(true);
+    } finally {
+      globalThis.fetch = origFetch;
+    }
   });
 });

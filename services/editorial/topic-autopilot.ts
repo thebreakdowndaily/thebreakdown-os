@@ -1401,18 +1401,36 @@ export async function runTopicAutopilot(
     }
 
     const sourceMap = new Map(sources.map((s) => [s.id, s]));
-    const canonicalSources: Source[] = sources.slice(0, 12).map((s) => ({
+    const rankedClaims = [...claims]
+      .sort((a, b) => {
+        const rankDiff =
+          (CLAIM_VERIFICATION_RANK[b.verificationState] ?? 1) - (CLAIM_VERIFICATION_RANK[a.verificationState] ?? 1);
+        if (rankDiff !== 0) return rankDiff;
+        return (b.extractionConfidence ?? 0) - (a.extractionConfidence ?? 0);
+      })
+      .slice(0, 12);
+
+    const referencedSourceIds = new Set(rankedClaims.map((c) => c.sourceId));
+    const orderedSources = [
+      ...sources.filter((s) => referencedSourceIds.has(s.id)),
+      ...sources
+        .filter((s) => !referencedSourceIds.has(s.id))
+        .sort((a, b) => (b.authorityScore ?? 0) - (a.authorityScore ?? 0)),
+    ];
+    const selectedSources = orderedSources.slice(0, Math.max(12, referencedSourceIds.size));
+
+    const canonicalSources: Source[] = selectedSources.map((s) => ({
       id: s.id,
       title: s.title,
       url: s.url,
       accessedAt: s.discoveredAt || nowIso,
       tier: s.authorityScore >= 0.8 ? 1 : s.authorityScore >= 0.6 ? 2 : 3,
       publisher: s.publisher || s.adapter,
-      sourceType: 'official',
+      sourceType: mapResearchSourceType(s),
       publishedAt: s.publishedAt,
     }));
 
-    const canonicalClaims: Claim[] = claims.slice(0, 12).map((c) => {
+    const canonicalClaims: Claim[] = rankedClaims.map((c) => {
       const ev = core.getEvidenceByClaim(c.id)[0];
       const src = sourceMap.get(c.sourceId);
       return {
@@ -1447,7 +1465,7 @@ export async function runTopicAutopilot(
       },
       {
         id: `blk-claims-${run.id}`,
-        type: 'key_numbers',
+        type: 'key-numbers',
         data: {
           items: [
             { label: 'Sources Collected', value: String(canonicalSources.length) },
@@ -1579,6 +1597,26 @@ export async function runTopicAutopilot(
     );
   }
 }
+
+function mapResearchSourceType(s: { sourceType?: string; sourceClass?: string }): Source['sourceType'] {
+  const st = (s.sourceType || '').toUpperCase();
+  const sc = (s.sourceClass || '').toUpperCase();
+  if (['GOVERNMENT', 'REGULATORS', 'COURTS'].includes(st) || ['OFFICIAL', 'REGULATORY', 'LEGAL'].includes(sc)) {
+    return 'official';
+  }
+  if (st === 'ACADEMIC' || sc === 'ACADEMIC') return 'academic';
+  if (st === 'ARCHIVE' || sc === 'ARCHIVE') return 'document';
+  if (st === 'NEWS' || ['HIGH_QUALITY_SECONDARY', 'GENERAL_MEDIA', 'SOCIAL'].includes(sc)) {
+    return 'news';
+  }
+  return 'other';
+}
+
+const CLAIM_VERIFICATION_RANK: Record<string, number> = {
+  PRIMARY_SOURCE_CONFIRMED: 4,
+  CORROBORATED: 3,
+  PARTIALLY_CORROBORATED: 2,
+};
 
 export interface AutopilotApproveOptions extends PublicationOptions {
   leaseSeconds?: number;
@@ -1971,6 +2009,22 @@ export async function approveAndPublishAutopilotRun(
     };
   }
 
+  // F-09: Prevent concurrent 'publishing' re-entry while another worker holds an active publishing lease
+  const PUBLISHING_LEASE_MS = 60_000;
+  if (run.stage === 'publishing') {
+    const updatedMs = Date.parse(run.updatedAt);
+    if (Number.isFinite(updatedMs) && now.getTime() - updatedMs < PUBLISHING_LEASE_MS) {
+      return {
+        run,
+        decision: {
+          allowed: false,
+          httpStatus: 409,
+          error: `Conflict: Autopilot run '${runId}' is currently publishing.`,
+        },
+      };
+    }
+  }
+
   if (!run.storyId) {
     throw new Error(`Autopilot run '${runId}' has no compiled story.`);
   }
@@ -2038,9 +2092,15 @@ export async function approveAndPublishAutopilotRun(
     },
   );
 
-  // Step 2: Durably persist canonical published story
+  // Step 2: Durably persist canonical published story with OCC when supported
   try {
-    await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
+    if (typeof storyRepo.saveStoryOCC === 'function') {
+      await storyRepo.saveStoryOCC(decision.updatedStory, evidenceVersion, {
+        publicationToken: decision.publicationToken,
+      });
+    } else {
+      await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
+    }
   } catch (saveErr) {
     const reason = saveErr instanceof Error ? saveErr.message : String(saveErr);
     await store.transitionRun(

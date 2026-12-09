@@ -30,8 +30,20 @@ import type { EvidenceVaultService } from '../intelligence/evidence-vault.servic
 declare const __non_webpack_require__: typeof require | undefined;
 
 function getProvider(): 'memory' | 'supabase' {
-  const provider = (process.env.DATA_PROVIDER || 'memory').toLowerCase();
-  return provider === 'supabase' ? 'supabase' : 'memory';
+  const isProdRuntime = process.env.NODE_ENV === 'production' && !process.env.NEXT_PHASE;
+  const raw = process.env.DATA_PROVIDER?.trim().toLowerCase();
+  if (isProdRuntime) {
+    if (raw === 'memory') {
+      throw new Error(
+        '[FATAL_CONFIG] DATA_PROVIDER=memory is forbidden in production runtime. Configure DATA_PROVIDER=supabase.',
+      );
+    }
+    if (raw && raw !== 'supabase') {
+      throw new Error(`[FATAL_CONFIG] Unsupported DATA_PROVIDER='${raw}' in production runtime.`);
+    }
+    return 'supabase';
+  }
+  return raw === 'supabase' ? 'supabase' : 'memory';
 }
 
 export class RepositoryFactory {
