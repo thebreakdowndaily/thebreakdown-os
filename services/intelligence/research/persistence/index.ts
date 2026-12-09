@@ -22,15 +22,28 @@ export function createResearchStateRepository(options?: {
   provider?: string;
   filePath?: string;
 }): ResearchStateRepository {
-  const provider =
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' &&
+    process.env.NEXT_PHASE !== 'phase-production-build';
+
+  const rawProvider = (
     options?.provider ??
     process.env.RESEARCH_STATE_PROVIDER ??
-    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory');
+    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory')
+  )
+    .trim()
+    .toLowerCase();
 
-  if (provider === 'supabase') {
+  if (isProdRuntime && rawProvider !== 'supabase') {
+    throw new Error(
+      `[FATAL_CONFIG] RESEARCH_STATE_PROVIDER='${rawProvider}' is forbidden in production runtime. Configure RESEARCH_STATE_PROVIDER=supabase.`,
+    );
+  }
+
+  if (rawProvider === 'supabase') {
     return new ResearchSupabaseStateRepository();
   }
-  if (provider === 'file') {
+  if (rawProvider === 'file') {
     return new ResearchFileStateRepository(
       options?.filePath ?? process.env.RESEARCH_STATE_FILE ?? DEFAULT_RESEARCH_STATE_FILE
     );

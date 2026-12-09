@@ -6,6 +6,7 @@ import { EntityBuilder } from '@/services/stories/pipeline/entities';
 import { TimelineBuilder } from '@/services/stories/pipeline/timeline';
 import { ReadingBuilder } from '@/services/stories/pipeline/reading';
 import { QualityBuilder } from '@/services/stories/pipeline/quality';
+import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 
 function buildTOC(story: Story): TOCItem[] {
   const items: TOCItem[] = [{ id: 'executive-brief', label: 'Executive Brief', level: 1 }];
@@ -50,7 +51,9 @@ export async function buildStoryPage(services: Services, slug: string): Promise<
 
   const relatedStoriesPromises = rawStory.relatedStoryIds.map(id => services.stories.getStory(id));
   const relatedStoriesResult = await Promise.all(relatedStoriesPromises);
-  const relatedStories = relatedStoriesResult.filter((s): s is Story => !!s);
+  const relatedStories = relatedStoriesResult.filter(
+    (s): s is Story => !!s && isPubliclyPublished(storyPublicationContext(s)),
+  );
   const relatedTopicsPromises = rawStory.relatedTopicIds.map(id => services.topics.getTopic(id));
   const relatedTopics = (await Promise.all(relatedTopicsPromises)).filter((t): t is Topic => !!t);
   

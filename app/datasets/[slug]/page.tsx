@@ -2,6 +2,7 @@ import Link from 'next/link';
 import { bootstrapServices } from '@/lib/bootstrap';
 import { DatasetExplorer } from '@/features/dataset/components/DatasetExplorer';
 import type { Dataset, Story, Topic, EntityBase } from '@/types/canonical';
+import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 import { seedDatasets } from '@/lib/datasets/seed-data';
 
 export function generateStaticParams() {
@@ -24,7 +25,8 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
     );
   }
   const relatedStoryPromises = dataset.relatedStoryIds.map(id => services.stories.getStory(id));
-  const relatedStories = (await Promise.all(relatedStoryPromises)).filter(Boolean) as Story[];
+  const relatedStories = (await Promise.all(relatedStoryPromises))
+    .filter((s): s is Story => !!s && isPubliclyPublished(storyPublicationContext(s)));
   const relatedTopicsPromises = dataset.relatedTopicIds.map(id => services.topics.getTopic(id));
   const relatedTopics = (await Promise.all(relatedTopicsPromises)).filter((t): t is Topic => !!t);
   const relatedEntitiesPromises = dataset.relatedEntityIds.map(id => services.entities.getEntity(id));

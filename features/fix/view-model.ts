@@ -1,5 +1,6 @@
 import type { FixPageViewModel, Story, Entity } from '@/types/canonical';
 import type { Services } from '@/services/registry';
+import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 
 export async function buildFixPage(services: Services, slug: string): Promise<FixPageViewModel | null> {
   const fix = await services.fixes.getFixBySlug(slug);
@@ -11,7 +12,9 @@ export async function buildFixPage(services: Services, slug: string): Promise<Fi
 
   const relatedStoriesPromises = (fix as any).relatedStoryIds.map((id: string) => services.stories.getStory(id));
   const relatedStoriesResult = await Promise.all(relatedStoriesPromises);
-  const relatedStories = relatedStoriesResult.filter(Boolean) as Story[];
+  const relatedStories = relatedStoriesResult.filter(
+    (s): s is Story => !!s && isPubliclyPublished(storyPublicationContext(s)),
+  );
 
   const relatedEntitiesPromises = relatedEntityIds
     .map((re) => services.entities.getEntity(re.id as string));

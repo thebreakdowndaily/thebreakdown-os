@@ -57,8 +57,9 @@ export async function handleAutopilotOutboxRecoverGet(
     });
   } catch (err) {
     if (err instanceof AutopilotPersistenceError) {
+      console.error('[OutboxRecover] Persistence error:', err);
       return NextResponse.json(
-        { ok: false, error: 'persistence_unavailable', detail: err.message },
+        { ok: false, error: 'persistence_unavailable' },
         { status: 503 },
       );
     }

@@ -42,13 +42,26 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getStory(id: string, options?: { client?: any }) {
-    const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    const client = options?.client || this.clientOverride || db();
     // Story references are persisted as either UUIDs or slugs in legacy
     // topic/story data. Route each value to the correctly typed column.
     const column = isUuid(id) ? 'id' : 'slug';
     const { data, error } = await client.from('stories').select('*').eq(column, id).maybeSingle();
     if (error) throw error;
     return data ? rowToStory(data) : undefined;
+  }
+
+  /**
+   * Narrowly scoped server-only lookup using the service-role client for authorized
+   * editorial, autopilot, and outbox workflows that must access unpublished drafts.
+   * Never call from public or unauthenticated routes.
+   */
+  async getStoryPrivileged(id: string, options?: { client?: any }): Promise<Story | undefined> {
+    if (typeof window !== 'undefined') {
+      throw new Error('getStoryPrivileged() cannot be invoked in a browser context.');
+    }
+    const client = options?.client || this.clientOverride || getServiceClient();
+    return this.getStory(id, { client });
   }
 
   async getStoryBySlug(slug: string, options?: { client?: any }) {

@@ -181,7 +181,9 @@ export async function publishNowAction(
   try {
     const principal = await requireRole('editor');
     const repo = RepositoryFactory.getStoryRepository();
-    const existingStory = await repo.getStory(storyId);
+    const existingStory = typeof repo.getStoryPrivileged === 'function'
+      ? await repo.getStoryPrivileged(storyId)
+      : await repo.getStory(storyId);
 
     if (!existingStory) {
       return { success: false, error: 'Story not found' };

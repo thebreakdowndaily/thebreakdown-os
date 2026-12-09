@@ -1110,10 +1110,23 @@ export function createTopicAutopilotStore(options?: {
   provider?: 'supabase' | 'memory' | 'file';
   filePath?: string;
 }): TopicAutopilotStore {
-  const provider =
+  const isProdRuntime =
+    process.env.NODE_ENV === 'production' &&
+    process.env.NEXT_PHASE !== 'phase-production-build';
+
+  const provider = (
     options?.provider ??
-    (process.env.AUTOPILOT_STATE_PROVIDER as 'supabase' | 'memory' | 'file' | undefined) ??
-    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory');
+    process.env.AUTOPILOT_STATE_PROVIDER ??
+    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory')
+  )
+    .trim()
+    .toLowerCase();
+
+  if (isProdRuntime && provider !== 'supabase') {
+    throw new Error(
+      `[FATAL_CONFIG] AUTOPILOT_STATE_PROVIDER='${provider}' is forbidden in production runtime. Configure AUTOPILOT_STATE_PROVIDER=supabase.`,
+    );
+  }
 
   if (provider === 'supabase') return new SupabaseTopicAutopilotStore();
   if (provider === 'file') {
@@ -1231,7 +1244,10 @@ export async function runTopicAutopilot(
       if (!run.storyId) {
         throw new Error(`Cannot resume draft_compiled run ${run.id} without a persisted storyId.`);
       }
-      const existingDraft = await input.storyRepo.getStory(run.storyId);
+      const existingDraft =
+        typeof input.storyRepo.getStoryPrivileged === 'function'
+          ? await input.storyRepo.getStoryPrivileged(run.storyId)
+          : await input.storyRepo.getStory(run.storyId);
       if (!existingDraft) {
         throw new Error(`Persisted draft story ${run.storyId} not found for draft_compiled resume.`);
       }
@@ -1817,7 +1833,10 @@ export async function recoverPendingAutopilotOutbox(
       expectedGeneration: effect.claimGeneration,
     };
     try {
-      const story = await storyRepo.getStory(effect.storyId);
+      const story =
+        typeof storyRepo.getStoryPrivileged === 'function'
+          ? await storyRepo.getStoryPrivileged(effect.storyId)
+          : await storyRepo.getStory(effect.storyId);
       if (!story) {
         const res = await store.failOutboxEffect(
           effect.id,
@@ -1878,17 +1897,12 @@ export async function approveAndPublishAutopilotRun(
   storyRepo: StoryService,
   store: TopicAutopilotStore,
   options: AutopilotApproveOptions = {},
-): Promise<{ run: StoryProductionRun; decision: CanonicalPublicationDecision }> {
-  const run = await store.getById(runId);
-  if (!run) {
-    throw new Error(`Autopilot run '${runId}' not found.`);
-  }
-
-  // F-05: Enforce authentication, suspension check, and 'story.publish' RBAC
-  // BEFORE any replay check, crash-recovery branch, or store mutation.
+): Promise<{ run?: StoryProductionRun; decision: CanonicalPublicationDecision }> {
+  // L-01 / F-05: Enforce authentication, suspension check, and 'story.publish' RBAC
+  // BEFORE run lookup so unauthorized callers cannot probe run existence.
   if (!principal) {
     return {
-      run,
+      run: undefined,
       decision: {
         allowed: false,
         httpStatus: 401,
@@ -1898,7 +1912,7 @@ export async function approveAndPublishAutopilotRun(
   }
   if (principal.status === 'suspended' || !can(principal, 'story.publish')) {
     return {
-      run,
+      run: undefined,
       decision: {
         allowed: false,
         httpStatus: 403,
@@ -1908,6 +1922,11 @@ export async function approveAndPublishAutopilotRun(
             : `Forbidden: Principal with role '${principal.role}' cannot publish stories. Editor role or higher required.`,
       },
     };
+  }
+
+  const run = await store.getById(runId);
+  if (!run) {
+    throw new Error(`Autopilot run '${runId}' not found.`);
   }
 
   if (run.stage === 'published' && run.postEffectsCompletedAt) {
@@ -1923,7 +1942,11 @@ export async function approveAndPublishAutopilotRun(
 
   const now = options.now ?? new Date();
   const nowIso = now.toISOString();
-  const story = run.storyId ? await storyRepo.getStory(run.storyId) : undefined;
+  const story = run.storyId
+    ? typeof storyRepo.getStoryPrivileged === 'function'
+      ? await storyRepo.getStoryPrivileged(run.storyId)
+      : await storyRepo.getStory(run.storyId)
+    : undefined;
 
   // Crash-recovery (Outbox A, B, C, D): run already transitioned to 'published' after saveStory,
   // but outbox effects are still pending/claimed(expired)/failed.

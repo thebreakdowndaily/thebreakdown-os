@@ -105,11 +105,9 @@ export async function handleAutopilotPost(
       return NextResponse.json({ error: err.message }, { status: 409 });
     }
     if (err instanceof AutopilotPersistenceError) {
-      return NextResponse.json({ error: 'persistence_unavailable', detail: err.message }, { status: 503 });
+      return NextResponse.json({ error: 'persistence_unavailable' }, { status: 503 });
     }
-    return NextResponse.json(
-      { error: 'autopilot_failed', detail: err instanceof Error ? err.message : 'Unknown error' },
-      { status: 500 },
-    );
+    console.error('[AutopilotPost] Unexpected error:', err);
+    return NextResponse.json({ error: 'autopilot_failed' }, { status: 500 });
   }
 }

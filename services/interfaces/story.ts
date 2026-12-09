@@ -3,6 +3,8 @@ import type { Story, Topic, APIListParams, APIResponse } from '@/types/canonical
 export interface StoryService {
   getStories(params?: APIListParams): Promise<APIResponse<Story[]>>;
   getStory(id: string): Promise<Story | undefined>;
+  /** Server-only privileged lookup for authorized editorial/autopilot/outbox workflows. */
+  getStoryPrivileged?(id: string): Promise<Story | undefined>;
   getStoryBySlug(slug: string): Promise<Story | undefined>;
   saveStory(story: Story, options?: { publicationToken?: string }): Promise<Story>;
   saveStoryOCC?(story: Story, expectedVersion: number, options?: { publicationToken?: string }): Promise<Story>;

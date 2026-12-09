@@ -545,8 +545,9 @@ describe('Issue #156 Wave 2 (F-01 & F-02): End-to-End Production Composition Int
     expect(run.storyId).toBe(deriveDeterministicStoryUuid(run.id));
     expect(run.storyId).toMatch(/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/);
 
-    // 5. Draft is retrievable via production repository, while anon RLS hides 'review' draft
-    const persistedDraft = await storyRepo1.getStory(run.storyId);
+    // 5. Draft is retrievable via privileged editorial repository, while anon RLS hides 'review' draft
+    expect(await storyRepo1.getStory(run.storyId)).toBeUndefined();
+    const persistedDraft = await storyRepo1.getStoryPrivileged!(run.storyId);
     expect(persistedDraft).toBeDefined();
     expect(persistedDraft!.id).toBe(run.storyId);
     expect(persistedDraft!.status).toBe('review');
@@ -634,10 +635,10 @@ describe('Issue #156 Wave 2 (F-01 & F-02): End-to-End Production Composition Int
       },
     );
     expect(writerApproveRes.status).toBe(403);
-    expect((await storyRepo2.getStory(run.storyId))?.status).toBe('review');
+    expect((await storyRepo2.getStoryPrivileged!(run.storyId))?.status).toBe('review');
 
     // 9. Enrich draft with Gold Standard review + Evidence Vault and publish via authorized editor
-    const recoveredDraft = (await storyRepo2.getStory(run.storyId))!;
+    const recoveredDraft = (await storyRepo2.getStoryPrivileged!(run.storyId))!;
     const readyDraft = {
       ...recoveredDraft,
       heroImage: '/images/stories/india-us-steel.webp',

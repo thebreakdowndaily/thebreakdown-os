@@ -44,10 +44,11 @@ export async function handleAutopilotOutboxRequeuePost(
   } catch (err) {
     if (err instanceof AutopilotPersistenceError) {
       return NextResponse.json(
-        { error: 'persistence_unavailable', detail: err.message },
+        { error: 'persistence_unavailable' },
         { status: 503 },
       );
     }
-    throw err;
+    console.error('[AutopilotOutboxRequeue] Unexpected error:', err);
+    return NextResponse.json({ error: 'internal_error' }, { status: 500 });
   }
 }

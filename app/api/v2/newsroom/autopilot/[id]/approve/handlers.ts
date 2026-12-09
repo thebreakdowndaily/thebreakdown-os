@@ -67,12 +67,13 @@ export async function handleAutopilotApprovePost(
       return NextResponse.json({ error: err.message }, { status: 409 });
     }
     if (err instanceof AutopilotPersistenceError) {
-      return NextResponse.json({ error: 'persistence_unavailable', detail: err.message }, { status: 503 });
+      return NextResponse.json({ error: 'persistence_unavailable' }, { status: 503 });
     }
     const msg = err instanceof Error ? err.message : 'Unknown error';
     if (msg.includes('not found')) {
       return NextResponse.json({ error: msg }, { status: 404 });
     }
-    return NextResponse.json({ error: 'approval_failed', detail: msg }, { status: 500 });
+    console.error('[AutopilotApprove] Unexpected error:', err);
+    return NextResponse.json({ error: 'approval_failed' }, { status: 500 });
   }
 }

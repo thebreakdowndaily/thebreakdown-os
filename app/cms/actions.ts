@@ -17,7 +17,9 @@ export async function saveStoryAction(cmsStory: CMSStory) {
   const services = await bootstrapServices();
   
   // Fetch existing story to preserve fields that the CMS editor doesn't touch right now
-  let existing = await services.stories.getStory(cmsStory.id);
+  let existing = typeof services.stories.getStoryPrivileged === 'function'
+    ? await services.stories.getStoryPrivileged(cmsStory.id)
+    : await services.stories.getStory(cmsStory.id);
   
   const updatedStory: Story = {
     ...existing,
