@@ -186,6 +186,7 @@ function isProhibitedIpv4(host: string): boolean {
     (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
     (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF protocol
     (a === 192 && b === 0 && c === 2) || // 192.0.2.0/24 TEST-NET-1
+    (a === 192 && b === 88 && c === 99) || // 192.88.99.0/24 deprecated 6to4 relay anycast
     (a === 192 && b === 168) || // 192.168.0.0/16 private
     (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
     (a === 198 && b === 51 && c === 100) || // 198.51.100.0/24 TEST-NET-2
@@ -256,11 +257,18 @@ function isProhibitedIpv6(host: string): boolean {
   }
 
   const w0 = words[0];
+  if (w0 === 0x0064 && words[1] === 0xff9b && words[2] === 0x0001) return true; // 64:ff9b:1::/48 local-use NAT64
   if ((w0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((w0 & 0xffc0) === 0xfec0) return true; // fec0::/10 deprecated site-local
   if ((w0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
   if ((w0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
   if (w0 === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true; // 100::/64 discard
+  if (w0 === 0x2001 && words[1] === 0x0000) return true; // 2001::/32 Teredo (non-globally reachable)
+  if (w0 === 0x2001 && words[1] === 0x0002 && words[2] === 0x0000) return true; // 2001:2::/48 Benchmarking
+  if (w0 === 0x2001 && (words[1] & 0xfff0) === 0x0010) return true; // 2001:10::/28 ORCHID
+  if (w0 === 0x2001 && (words[1] & 0xfff0) === 0x0020) return true; // 2001:20::/28 ORCHIDv2
   if (w0 === 0x2001 && words[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  if (w0 === 0x2002) return true; // 2002::/16 6to4 (deprecated transition prefix)
   return false;
 }
 
@@ -284,7 +292,7 @@ export function assertSafeOutboundUrl(rawUrl: string): void {
   if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
     throw new Error(`Unsafe outbound URL: scheme ${parsed.protocol} is not http/https`);
   }
-  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
   if (!host) {
     throw new Error('Unsafe outbound URL: empty hostname');
   }
@@ -457,9 +465,17 @@ export const pinnedNodeHttpFetch: PinnedTransportFn = (
 
     const client = isHttps ? https : http;
     let settled = false;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+    const cleanup = () => {
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+    };
     const fail = (err: Error) => {
       if (settled) return;
       settled = true;
+      cleanup();
       req.destroy();
       reject(err);
     };
@@ -475,6 +491,7 @@ export const pinnedNodeHttpFetch: PinnedTransportFn = (
       if (status >= 300 && status < 400) {
         res.resume();
         settled = true;
+        cleanup();
         resolve({
           ok: false,
           status,
@@ -506,6 +523,7 @@ export const pinnedNodeHttpFetch: PinnedTransportFn = (
       res.on('end', () => {
         if (settled) return;
         settled = true;
+        cleanup();
         const bodyText = Buffer.concat(chunks, totalBytes).toString('utf8');
         resolve({
           ok: status >= 200 && status < 300,
@@ -516,6 +534,10 @@ export const pinnedNodeHttpFetch: PinnedTransportFn = (
       });
     });
 
+    deadlineTimer = setTimeout(
+      () => fail(new Error(`Outbound request timed out after ${options.timeoutMs}ms`)),
+      options.timeoutMs,
+    );
     req.on('timeout', () => fail(new Error(`Outbound request timed out after ${options.timeoutMs}ms`)));
     req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
     req.end();
@@ -530,13 +552,22 @@ export async function safeOutboundFetch(
   const maxBytes = options.maxBytes ?? MAX_OUTBOUND_RESPONSE_BYTES;
   const timeoutMs = options.timeoutMs ?? OUTBOUND_TIMEOUT_MS;
 
+  const isMockTestRuntime =
+    process.env.NODE_ENV === 'test' &&
+    (Boolean(process.env.VITEST) || Boolean(process.env.JEST_WORKER_ID));
+
   let currentUrl = url;
   for (let hops = 0; hops <= maxRedirects; hops++) {
     assertSafeOutboundUrl(currentUrl);
     const parsed = new URL(currentUrl);
 
     let res: SafeOutboundFetchResponse;
-    if (!options.dnsLookup && !options.transport && globalThis.fetch !== NATIVE_GLOBAL_FETCH) {
+    if (
+      isMockTestRuntime &&
+      !options.dnsLookup &&
+      !options.transport &&
+      globalThis.fetch !== NATIVE_GLOBAL_FETCH
+    ) {
       const mockedRes = await globalThis.fetch(currentUrl, {
         redirect: 'manual',
         signal: AbortSignal.timeout(timeoutMs),
