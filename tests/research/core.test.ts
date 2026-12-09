@@ -10,8 +10,13 @@
 import { ResearchIntelligenceCore } from '../../services/intelligence/research/core';
 import {
   assertSafeOutboundUrl,
+  isProhibitedIp,
+  pinnedNodeHttpFetch,
+  resolveAndPinOutboundHost,
   runResearchPipeline,
+  safeOutboundFetch,
 } from '../../services/intelligence/research/pipeline';
+import * as http from 'node:http';
 import { fixtureAdapter } from '../../services/intelligence/research/adapters/fixture';
 import {
   MemoryStateRepository,
@@ -1606,6 +1611,321 @@ describe('Wave 6 — F-11 Outbound SSRF Redirect & Response Size Cap', () => {
       expect(errors.some((e) => /limit/i.test(e))).toBe(true);
     } finally {
       globalThis.fetch = origFetch;
+    }
+  });
+});
+
+describe('Wave 7 — DNS-Rebinding & Connection-Level SSRF TOCTOU Protection', () => {
+  it('1. Public DNS answer followed by private DNS answer: pins first public IP without re-resolving and blocks private answer on fresh fetch', async () => {
+    let resolverCalls = 0;
+    const rebindingDns = async () => {
+      resolverCalls++;
+      return resolverCalls === 1
+        ? [{ address: '93.184.216.34', family: 4 as const }]
+        : [{ address: '10.0.0.5', family: 4 as const }];
+    };
+
+    const transportHosts: string[] = [];
+    const res = await safeOutboundFetch('https://rebind.example.test/doc', {
+      dnsLookup: rebindingDns,
+      transport: async (parsedUrl, pinnedRecords, pinnedLookup) => {
+        // Call pinnedLookup twice (as Node happy-eyeballs + connect would) and verify DNS is NOT called again
+        const addr1 = await new Promise<string>((resolve, reject) =>
+          (pinnedLookup as (h: string, o: unknown, cb: (e: unknown, a: unknown) => void) => void)(
+            parsedUrl.hostname,
+            { all: true },
+            (err, addrs) => (err ? reject(err) : resolve((addrs as Array<{ address: string }>)[0].address)),
+          ),
+        );
+        transportHosts.push(addr1);
+        expect(pinnedRecords[0].address).toBe('93.184.216.34');
+        return { ok: true, status: 200, headers: {}, text: async () => 'ok' };
+      },
+    });
+    expect(res.status).toBe(200);
+    expect(resolverCalls).toBe(1);
+    expect(transportHosts).toEqual(['93.184.216.34']);
+
+    // Next fresh request receives the rebound private IP -> blocked before transport
+    let transportReached = false;
+    await expect(
+      safeOutboundFetch('https://rebind.example.test/doc', {
+        dnsLookup: rebindingDns,
+        transport: async () => {
+          transportReached = true;
+          return { ok: true, status: 200, headers: {}, text: async () => 'pwned' };
+        },
+      }),
+    ).rejects.toThrow(/prohibited address 10\.0\.0\.5/);
+    expect(transportReached).toBe(false);
+  });
+
+  it('2. Public DNS answer followed by loopback: blocks connection to live local loopback server', async () => {
+    let serverConnections = 0;
+    const srv = http.createServer((_req, res) => {
+      serverConnections++;
+      res.end('secret-loopback');
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      let calls = 0;
+      const dnsLookup = async () => {
+        calls++;
+        return calls === 1
+          ? [{ address: '93.184.216.34', family: 4 as const }]
+          : [{ address: '127.0.0.1', family: 4 as const }];
+      };
+
+      // First call pins 93.184.216.34 (zero second lookup)
+      await safeOutboundFetch(`http://rebind-loop.example.test:${port}/data`, {
+        dnsLookup,
+        transport: async (_u, pinnedRecords) => {
+          expect(pinnedRecords[0].address).toBe('93.184.216.34');
+          return { ok: true, status: 200, headers: {}, text: async () => 'public' };
+        },
+      });
+      expect(calls).toBe(1);
+
+      // Second call gets 127.0.0.1 -> blocked with 0 socket connections to the live server
+      await expect(
+        safeOutboundFetch(`http://rebind-loop.example.test:${port}/data`, { dnsLookup }),
+      ).rejects.toThrow(/prohibited address 127\.0\.0\.1/);
+      expect(serverConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('3. CNAME resolving to a prohibited destination is rejected before socket creation', async () => {
+    let transportCalled = false;
+    await expect(
+      safeOutboundFetch('https://cdn.partner.example.test/feed.xml', {
+        dnsLookup: async () => [{ address: '169.254.169.254', family: 4 }],
+        transport: async () => {
+          transportCalled = true;
+          return { ok: true, status: 200, headers: {}, text: async () => '' };
+        },
+      }),
+    ).rejects.toThrow(/prohibited address 169\.254\.169\.254/);
+    expect(transportCalled).toBe(false);
+  });
+
+  it('4. Mixed public and prohibited A/AAAA responses are rejected completely', async () => {
+    await expect(
+      resolveAndPinOutboundHost('dual.example.test', async () => [
+        { address: '93.184.216.34', family: 4 },
+        { address: '127.0.0.1', family: 4 },
+      ]),
+    ).rejects.toThrow(/prohibited address 127\.0\.0\.1/);
+
+    await expect(
+      resolveAndPinOutboundHost('dual6.example.test', async () => [
+        { address: '2606:4700:4700::1111', family: 6 },
+        { address: 'fe80::1', family: 6 },
+      ]),
+    ).rejects.toThrow(/prohibited address fe80::1/);
+  });
+
+  it('5. IPv4-mapped IPv6 addresses (dotted & hex forms) are rejected in URLs and DNS answers', async () => {
+    expect(isProhibitedIp('::ffff:127.0.0.1')).toBe(true);
+    expect(isProhibitedIp('::ffff:7f00:1')).toBe(true);
+    expect(isProhibitedIp('0:0:0:0:0:ffff:169.254.169.254')).toBe(true);
+    expect(isProhibitedIp('::ffff:a9fe:a9fe')).toBe(true);
+    expect(isProhibitedIp('::ffff:93.184.216.34')).toBe(false);
+
+    expect(() => assertSafeOutboundUrl('http://[::ffff:7f00:1]/')).toThrow(/Unsafe outbound URL/);
+    await expect(
+      resolveAndPinOutboundHost('v4mapped.example.test', async () => [
+        { address: '::ffff:7f00:1', family: 6 },
+      ]),
+    ).rejects.toThrow(/prohibited address/);
+  });
+
+  it('6. Redirect from public host to private address is blocked before second connection', async () => {
+    const visitedHosts: string[] = [];
+    await expect(
+      safeOutboundFetch('https://public.example.test/start', {
+        dnsLookup: async (host) => {
+          if (host === 'public.example.test') return [{ address: '93.184.216.34', family: 4 }];
+          return [{ address: '192.168.1.10', family: 4 }];
+        },
+        transport: async (parsedUrl) => {
+          visitedHosts.push(parsedUrl.hostname);
+          return {
+            ok: false,
+            status: 302,
+            headers: { location: 'http://internal.corp.example.test/admin' },
+            text: async () => '',
+          };
+        },
+      }),
+    ).rejects.toThrow(/prohibited address 192\.168\.1\.10/);
+    expect(visitedHosts).toEqual(['public.example.test']);
+  });
+
+  it('7. DNS rebinding between redirect validation and connection is prevented', async () => {
+    let srvConnections = 0;
+    const srv = http.createServer((_req, res) => {
+      srvConnections++;
+      res.end('rebound-target');
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      let hop2LookupCalls = 0;
+      const dnsLookup = async (host: string) => {
+        if (host === 'public.example.test') return [{ address: '93.184.216.34', family: 4 as const }];
+        hop2LookupCalls++;
+        // First DNS answer for redirect target is public; any subsequent lookup would be loopback
+        return hop2LookupCalls === 1
+          ? [{ address: '93.184.216.35', family: 4 as const }]
+          : [{ address: '127.0.0.1', family: 4 as const }];
+      };
+
+      const pinnedIps: string[] = [];
+      const res = await safeOutboundFetch('https://public.example.test/go', {
+        dnsLookup,
+        transport: async (parsedUrl, pinnedRecords, pinnedLookup) => {
+          if (parsedUrl.hostname === 'public.example.test') {
+            return {
+              ok: false,
+              status: 302,
+              headers: { location: `http://hop2.example.test:${port}/final` },
+              text: async () => '',
+            };
+          }
+          // Even if the socket invokes lookup multiple times, it gets the pinned public IP (not 127.0.0.1)
+          const ip = await new Promise<string>((resolve, reject) =>
+            (pinnedLookup as (h: string, o: unknown, cb: (e: unknown, a: unknown) => void) => void)(
+              parsedUrl.hostname,
+              { all: true },
+              (err, addrs) => (err ? reject(err) : resolve((addrs as Array<{ address: string }>)[0].address)),
+            ),
+          );
+          pinnedIps.push(ip);
+          expect(pinnedRecords[0].address).toBe('93.184.216.35');
+          return { ok: true, status: 200, headers: {}, text: async () => 'safe-redirect' };
+        },
+      });
+
+      expect(await res.text()).toBe('safe-redirect');
+      expect(hop2LookupCalls).toBe(1);
+      expect(pinnedIps).toEqual(['93.184.216.35']);
+      expect(srvConnections).toBe(0);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('8. DNS resolution failure or empty record set fails closed', async () => {
+    await expect(
+      safeOutboundFetch('https://missing.example.test/doc', {
+        dnsLookup: async () => {
+          throw new Error('ENOTFOUND missing.example.test');
+        },
+      }),
+    ).rejects.toThrow(/DNS resolution failed/);
+
+    await expect(
+      safeOutboundFetch('https://empty.example.test/doc', {
+        dnsLookup: async () => [],
+      }),
+    ).rejects.toThrow(/returned no addresses/);
+  });
+
+  it('9. Valid public HTTPS request pins resolved IP while preserving Host header and hostname', async () => {
+    let observedHost = '';
+    const srv = http.createServer((req, res) => {
+      observedHost = req.headers.host ?? '';
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('verified-host-body');
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      // 9a: Public HTTPS validation pins 93.184.216.34 with exact hostname for SNI/Host
+      const httpsRes = await safeOutboundFetch('https://public.example.test/article', {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async (parsedUrl, pinnedRecords) => {
+          expect(parsedUrl.protocol).toBe('https:');
+          expect(parsedUrl.hostname).toBe('public.example.test');
+          expect(pinnedRecords).toEqual([{ address: '93.184.216.34', family: 4 }]);
+          return { ok: true, status: 200, headers: {}, text: async () => 'https-pinned' };
+        },
+      });
+      expect(await httpsRes.text()).toBe('https-pinned');
+
+      // 9b: Real pinnedNodeHttpFetch socket preserves original Host header while connecting to pinned IP
+      const parsed = new URL(`http://public.example.test:${port}/article`);
+      const realRes = await pinnedNodeHttpFetch(
+        parsed,
+        [{ address: '127.0.0.1', family: 4 }],
+        ((_h, opts, cb) => {
+          const callback = typeof opts === 'function' ? opts : cb;
+          const options = typeof opts === 'object' && opts !== null ? opts : {};
+          if ((options as { all?: boolean }).all) {
+            (callback as unknown as (e: null, a: Array<{ address: string; family: 4 }>) => void)(null, [
+              { address: '127.0.0.1', family: 4 },
+            ]);
+          } else {
+            callback(null, '127.0.0.1', 4);
+          }
+        }) as NonNullable<http.RequestOptions['lookup']>,
+        { maxBytes: 1024 * 1024, timeoutMs: 5000 },
+      );
+      expect(realRes.status).toBe(200);
+      expect(await realRes.text()).toBe('verified-host-body');
+      expect(observedHost).toBe(`public.example.test:${port}`);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
+    }
+  });
+
+  it('10. Enforces redirect-limit (<=3) and streaming response-size cap (<=5 MB) on pinned transport', async () => {
+    await expect(
+      safeOutboundFetch('https://public.example.test/loop', {
+        dnsLookup: async () => [{ address: '93.184.216.34', family: 4 }],
+        transport: async () => ({
+          ok: false,
+          status: 302,
+          headers: { location: 'https://public.example.test/loop' },
+          text: async () => '',
+        }),
+      }),
+    ).rejects.toThrow(/Exceeded maximum outbound redirects \(3\)/);
+
+    const srv = http.createServer((_req, res) => {
+      res.writeHead(200, { 'content-type': 'text/plain' });
+      res.end('a'.repeat(2048));
+    });
+    await new Promise<void>((resolve) => srv.listen(0, '127.0.0.1', () => resolve()));
+    const port = (srv.address() as { port: number }).port;
+
+    try {
+      await expect(
+        pinnedNodeHttpFetch(
+          new URL(`http://public.example.test:${port}/big`),
+          [{ address: '127.0.0.1', family: 4 }],
+          ((_h, opts, cb) => {
+            const callback = typeof opts === 'function' ? opts : cb;
+            const options = typeof opts === 'object' && opts !== null ? opts : {};
+            if ((options as { all?: boolean }).all) {
+              (callback as unknown as (e: null, a: Array<{ address: string; family: 4 }>) => void)(null, [
+                { address: '127.0.0.1', family: 4 },
+              ]);
+            } else {
+              callback(null, '127.0.0.1', 4);
+            }
+          }) as NonNullable<http.RequestOptions['lookup']>,
+          { maxBytes: 1024, timeoutMs: 5000 },
+        ),
+      ).rejects.toThrow(/byte limit/);
+    } finally {
+      await new Promise<void>((resolve) => srv.close(() => resolve()));
     }
   });
 });

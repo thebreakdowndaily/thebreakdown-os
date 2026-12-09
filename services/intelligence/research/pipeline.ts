@@ -16,11 +16,17 @@
  *   change-detect
  */
 
+import * as dns from 'node:dns';
+import * as http from 'node:http';
+import * as https from 'node:https';
+import * as net from 'node:net';
 import type {
   AdapterContext,
   DiscoveredSourceItem,
   ResearchSourceAdapter,
 } from './adapters/interface';
+
+const NATIVE_GLOBAL_FETCH = globalThis.fetch;
 import type { ResearchIntelligenceCore } from './core';
 import type {
   ResearchClaim as ResearchClaimType,
@@ -128,13 +134,146 @@ const STAGE_NAMES: ResearchStageName[] = [
 ];
 
 /**
- * Reject outbound URLs that point at the local machine or internal network.
- * Covers loopback, private ranges, link-local, IPv6 loopback/link-local/ULA
- * and common metadata endpoints. DNS-rebinding remains a residual risk (the
- * fetch resolves the host itself); the guard blocks the most direct vectors.
- * IPv6 patterns apply only to IPv6 literals (hosts containing ':') so real
- * hostnames like `feeds.example` are never caught by prefix heuristics.
+ * Strict SSRF & DNS-rebinding protection helpers.
+ * Validates URL syntax/scheme, IPv4/IPv6/IPv4-mapped ranges, resolves and checks
+ * all A/AAAA DNS records, and pins the validated IP onto a non-pooled per-hop socket.
  */
+export type DnsRecord = { address: string; family: 4 | 6 };
+export type DnsLookupAllFn = (
+  hostname: string,
+  options: { all: true; verbatim: true },
+) => Promise<DnsRecord[]>;
+
+export interface SafeOutboundFetchResponse {
+  ok: boolean;
+  status: number;
+  text: () => Promise<string>;
+  headers: Record<string, string>;
+}
+
+export type PinnedTransportFn = (
+  parsedUrl: URL,
+  pinnedRecords: DnsRecord[],
+  pinnedLookup: NonNullable<http.RequestOptions['lookup']>,
+  options: {
+    maxBytes: number;
+    timeoutMs: number;
+    tlsCa?: string | Buffer | Array<string | Buffer>;
+  },
+) => Promise<SafeOutboundFetchResponse>;
+
+export interface SafeOutboundFetchOptions {
+  dnsLookup?: DnsLookupAllFn;
+  transport?: PinnedTransportFn;
+  maxRedirects?: number;
+  maxBytes?: number;
+  timeoutMs?: number;
+  tlsCa?: string | Buffer | Array<string | Buffer>;
+}
+
+function isProhibitedIpv4(host: string): boolean {
+  const parts = host.split('.').map((x) => Number(x));
+  if (parts.length !== 4 || parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) {
+    return true;
+  }
+  const [a, b, c] = parts;
+  return (
+    a === 0 || // 0.0.0.0/8 unspecified
+    a === 10 || // 10.0.0.0/8 private
+    (a === 100 && b >= 64 && b <= 127) || // 100.64.0.0/10 CGNAT
+    a === 127 || // 127.0.0.0/8 loopback
+    (a === 169 && b === 254) || // 169.254.0.0/16 link-local & cloud metadata
+    (a === 172 && b >= 16 && b <= 31) || // 172.16.0.0/12 private
+    (a === 192 && b === 0 && c === 0) || // 192.0.0.0/24 IETF protocol
+    (a === 192 && b === 0 && c === 2) || // 192.0.2.0/24 TEST-NET-1
+    (a === 192 && b === 168) || // 192.168.0.0/16 private
+    (a === 198 && (b === 18 || b === 19)) || // 198.18.0.0/15 benchmarking
+    (a === 198 && b === 51 && c === 100) || // 198.51.100.0/24 TEST-NET-2
+    (a === 203 && b === 0 && c === 113) || // 203.0.113.0/24 TEST-NET-3
+    a >= 224 // 224.0.0.0/4 multicast + 240.0.0.0/4 reserved/broadcast
+  );
+}
+
+function expandIpv6ToWords(raw: string): number[] | null {
+  let addr = raw.toLowerCase();
+  const zoneIdx = addr.indexOf('%');
+  if (zoneIdx !== -1) addr = addr.slice(0, zoneIdx);
+
+  // Handle embedded trailing IPv4 (e.g., ::ffff:127.0.0.1)
+  const lastColon = addr.lastIndexOf(':');
+  if (lastColon !== -1 && addr.slice(lastColon + 1).includes('.')) {
+    const v4Part = addr.slice(lastColon + 1);
+    if (net.isIP(v4Part) !== 4) return null;
+    const [o1, o2, o3, o4] = v4Part.split('.').map(Number);
+    const hi = ((o1 << 8) | o2).toString(16);
+    const lo = ((o3 << 8) | o4).toString(16);
+    addr = `${addr.slice(0, lastColon + 1)}${hi}:${lo}`;
+  }
+
+  const halves = addr.split('::');
+  if (halves.length > 2) return null;
+
+  const parseGroups = (segment: string): number[] | null => {
+    if (!segment) return [];
+    const groups = segment.split(':');
+    const nums: number[] = [];
+    for (const g of groups) {
+      if (!/^[0-9a-f]{1,4}$/i.test(g)) return null;
+      nums.push(parseInt(g, 16));
+    }
+    return nums;
+  };
+
+  if (halves.length === 1) {
+    const words = parseGroups(halves[0]);
+    return words && words.length === 8 ? words : null;
+  }
+
+  const left = parseGroups(halves[0]);
+  const right = parseGroups(halves[1]);
+  if (!left || !right || left.length + right.length >= 8) return null;
+  const missing = 8 - (left.length + right.length);
+  return [...left, ...Array<number>(missing).fill(0), ...right];
+}
+
+function isProhibitedIpv6(host: string): boolean {
+  const words = expandIpv6ToWords(host);
+  if (!words) return true; // Fail closed on malformed IPv6
+
+  const allZero = words.every((w) => w === 0);
+  if (allZero) return true; // :: unspecified
+
+  const isLoopback = words.slice(0, 7).every((w) => w === 0) && words[7] === 1;
+  if (isLoopback) return true; // ::1
+
+  // IPv4-mapped (::ffff:0:0/96), IPv4-compatible (::/96), or NAT64 (64:ff9b::/96)
+  const isV4Mapped = words.slice(0, 5).every((w) => w === 0) && words[5] === 0xffff;
+  const isV4Compat = words.slice(0, 6).every((w) => w === 0);
+  const isNat64 = words[0] === 0x0064 && words[1] === 0xff9b && words.slice(2, 6).every((w) => w === 0);
+  if (isV4Mapped || isV4Compat || isNat64) {
+    const v4 = `${words[6] >> 8}.${words[6] & 0xff}.${words[7] >> 8}.${words[7] & 0xff}`;
+    return isProhibitedIpv4(v4);
+  }
+
+  const w0 = words[0];
+  if ((w0 & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+  if ((w0 & 0xfe00) === 0xfc00) return true; // fc00::/7 unique-local
+  if ((w0 & 0xff00) === 0xff00) return true; // ff00::/8 multicast
+  if (w0 === 0x0100 && words[1] === 0 && words[2] === 0 && words[3] === 0) return true; // 100::/64 discard
+  if (w0 === 0x2001 && words[1] === 0x0db8) return true; // 2001:db8::/32 documentation
+  return false;
+}
+
+export function isProhibitedIp(rawIp: string): boolean {
+  const bare = rawIp.trim().replace(/^\[|\]$/g, '');
+  const zoneIdx = bare.indexOf('%');
+  const unzoned = zoneIdx === -1 ? bare : bare.slice(0, zoneIdx);
+  const family = net.isIP(unzoned);
+  if (family === 4) return isProhibitedIpv4(unzoned);
+  if (family === 6) return isProhibitedIpv6(bare);
+  return true; // Fail closed on unrecognized IP format
+}
+
 export function assertSafeOutboundUrl(rawUrl: string): void {
   let parsed: URL;
   try {
@@ -146,38 +285,92 @@ export function assertSafeOutboundUrl(rawUrl: string): void {
     throw new Error(`Unsafe outbound URL: scheme ${parsed.protocol} is not http/https`);
   }
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '');
+  if (!host) {
+    throw new Error('Unsafe outbound URL: empty hostname');
+  }
   const BLOCKED_HOSTS = new Set(['localhost', 'metadata', 'metadata.google.internal', '0.0.0.0']);
-  if (BLOCKED_HOSTS.has(host)) {
+  if (BLOCKED_HOSTS.has(host) || host.endsWith('.localhost') || host.endsWith('.internal')) {
     throw new Error(`Unsafe outbound URL: blocked host ${host}`);
   }
-  if (host.includes(':')) {
-    // IPv6 literal: loopback (compressed/expanded), unspecified (:: / 0:...:0),
-    // IPv4-mapped, link-local (fe80::/10), unique-local (fc00::/7).
-    if (
-      /^(::1?|0+:0+:0+:0+:0+:0+:0+:[01]|0+:0+:0+:0+:0+:ffff:|::ffff:|fe[89a-b]|f[cd])/i.test(host) ||
-      /^0+(:0+)*::0*1?$/i.test(host)
-    ) {
-      throw new Error(`Unsafe outbound URL: private/loopback/link-local IPv6 ${host}`);
+  const unzoned = host.includes('%') ? host.slice(0, host.indexOf('%')) : host;
+  if (net.isIP(unzoned) !== 0 || host.includes(':')) {
+    if (isProhibitedIp(host)) {
+      throw new Error(`Unsafe outbound URL: private/loopback/link-local address ${host}`);
     }
-    return;
-  }
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(host) && isPrivateIpv4(host)) {
-    throw new Error(`Unsafe outbound URL: private/loopback/link-local address ${host}`);
   }
 }
 
-function isPrivateIpv4(host: string): boolean {
-  const [a, b, c] = host.split('.').map((x) => Number(x));
-  if (a > 255 || b > 255 || c > 255) return false;
-  return (
-    a === 0 ||
-    a === 10 ||
-    a === 127 ||
-    (a === 100 && b >= 64 && b <= 127) ||
-    (a === 169 && b === 254) ||
-    (a === 172 && b >= 16 && b <= 31) ||
-    (a === 192 && b === 168)
-  );
+async function defaultDnsLookupAll(
+  hostname: string,
+  options: { all: true; verbatim: true },
+): Promise<DnsRecord[]> {
+  const records = await dns.promises.lookup(hostname, options);
+  return records.map((r) => ({ address: r.address, family: r.family as 4 | 6 }));
+}
+
+export async function resolveAndPinOutboundHost(
+  rawHostname: string,
+  dnsLookup: DnsLookupAllFn = defaultDnsLookupAll,
+): Promise<DnsRecord[]> {
+  const bare = rawHostname.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+  if (!bare) {
+    throw new Error('Unsafe outbound URL: empty hostname');
+  }
+
+  const unzoned = bare.includes('%') ? bare.slice(0, bare.indexOf('%')) : bare;
+  const literalFamily = net.isIP(unzoned);
+  if (literalFamily === 4 || literalFamily === 6) {
+    if (isProhibitedIp(bare)) {
+      throw new Error(`Unsafe outbound URL: private/loopback/link-local address ${bare}`);
+    }
+    return [{ address: unzoned, family: literalFamily }];
+  }
+
+  let records: DnsRecord[];
+  try {
+    records = await dnsLookup(bare, { all: true, verbatim: true });
+  } catch (err) {
+    throw new Error(
+      `Unsafe outbound URL: DNS resolution failed for ${bare}: ${err instanceof Error ? err.message : String(err)}`,
+    );
+  }
+
+  if (!Array.isArray(records) || records.length === 0) {
+    throw new Error(`Unsafe outbound URL: DNS resolution returned no addresses for ${bare}`);
+  }
+
+  for (const rec of records) {
+    if (!rec || typeof rec.address !== 'string' || isProhibitedIp(rec.address)) {
+      throw new Error(
+        `Unsafe outbound URL: resolved ${bare} to prohibited address ${rec?.address ?? 'unknown'}`,
+      );
+    }
+  }
+
+  return records;
+}
+
+function createPinnedLookup(
+  expectedBareHost: string,
+  pinnedRecords: DnsRecord[],
+): NonNullable<http.RequestOptions['lookup']> {
+  return ((reqHost, opts, cb) => {
+    const callback = typeof opts === 'function' ? opts : cb;
+    const options = typeof opts === 'object' && opts !== null ? opts : {};
+    const normalizedReq = reqHost.trim().toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    if (normalizedReq !== expectedBareHost) {
+      callback(new Error(`Pinned lookup host mismatch: expected ${expectedBareHost}, got ${normalizedReq}`), '', 4);
+      return;
+    }
+    if ((options as { all?: boolean }).all) {
+      (callback as unknown as (err: NodeJS.ErrnoException | null, addresses: DnsRecord[]) => void)(
+        null,
+        pinnedRecords,
+      );
+      return;
+    }
+    callback(null, pinnedRecords[0].address, pinnedRecords[0].family);
+  }) as NonNullable<http.RequestOptions['lookup']>;
 }
 
 function adaptersForQuery(
@@ -193,6 +386,7 @@ function adaptersForQuery(
 
 const MAX_OUTBOUND_REDIRECTS = 3;
 const MAX_OUTBOUND_RESPONSE_BYTES = 5 * 1024 * 1024; // 5 MB
+const OUTBOUND_TIMEOUT_MS = 30_000;
 
 async function readBoundedText(res: Response, maxBytes = MAX_OUTBOUND_RESPONSE_BYTES): Promise<string> {
   const declaredLen = res.headers?.get?.('content-length');
@@ -232,37 +426,161 @@ async function readBoundedText(res: Response, maxBytes = MAX_OUTBOUND_RESPONSE_B
   return text;
 }
 
+export const pinnedNodeHttpFetch: PinnedTransportFn = (
+  parsedUrl,
+  _pinnedRecords,
+  pinnedLookup,
+  options,
+) => {
+  return new Promise((resolve, reject) => {
+    const isHttps = parsedUrl.protocol === 'https:';
+    const bareHost = parsedUrl.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+    const port = parsedUrl.port ? Number(parsedUrl.port) : isHttps ? 443 : 80;
+    const reqPath = `${parsedUrl.pathname || '/'}${parsedUrl.search}`;
+
+    const reqOptions: https.RequestOptions = {
+      protocol: parsedUrl.protocol,
+      hostname: bareHost,
+      port,
+      path: reqPath,
+      method: 'GET',
+      agent: false, // Disable connection pooling/keep-alive reuse across requests or redirects
+      lookup: pinnedLookup,
+      timeout: options.timeoutMs,
+      headers: {
+        Host: parsedUrl.host,
+        'User-Agent': 'TheBreakdown-Research/1.0',
+      },
+      ...(isHttps && net.isIP(bareHost) === 0 ? { servername: bareHost } : {}),
+      ...(isHttps && options.tlsCa ? { ca: options.tlsCa } : {}),
+    };
+
+    const client = isHttps ? https : http;
+    let settled = false;
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      req.destroy();
+      reject(err);
+    };
+
+    const req = client.request(reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      const headers: Record<string, string> = {};
+      for (const [k, v] of Object.entries(res.headers)) {
+        if (typeof v === 'string') headers[k.toLowerCase()] = v;
+        else if (Array.isArray(v)) headers[k.toLowerCase()] = v.join(', ');
+      }
+
+      if (status >= 300 && status < 400) {
+        res.resume();
+        settled = true;
+        resolve({
+          ok: false,
+          status,
+          headers,
+          text: async () => '',
+        });
+        return;
+      }
+
+      const declaredLen = headers['content-length'];
+      if (declaredLen && Number(declaredLen) > options.maxBytes) {
+        res.destroy();
+        fail(new Error(`Response too large: ${declaredLen} bytes exceeds ${options.maxBytes} byte limit`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+      res.on('data', (chunk: Buffer) => {
+        totalBytes += chunk.byteLength;
+        if (totalBytes > options.maxBytes) {
+          res.destroy();
+          fail(new Error(`Response too large: exceeded ${options.maxBytes} byte limit`));
+          return;
+        }
+        chunks.push(chunk);
+      });
+      res.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
+      res.on('end', () => {
+        if (settled) return;
+        settled = true;
+        const bodyText = Buffer.concat(chunks, totalBytes).toString('utf8');
+        resolve({
+          ok: status >= 200 && status < 300,
+          status,
+          headers,
+          text: async () => bodyText,
+        });
+      });
+    });
+
+    req.on('timeout', () => fail(new Error(`Outbound request timed out after ${options.timeoutMs}ms`)));
+    req.on('error', (err) => fail(err instanceof Error ? err : new Error(String(err))));
+    req.end();
+  });
+};
+
+export async function safeOutboundFetch(
+  url: string,
+  options: SafeOutboundFetchOptions = {},
+): Promise<SafeOutboundFetchResponse> {
+  const maxRedirects = options.maxRedirects ?? MAX_OUTBOUND_REDIRECTS;
+  const maxBytes = options.maxBytes ?? MAX_OUTBOUND_RESPONSE_BYTES;
+  const timeoutMs = options.timeoutMs ?? OUTBOUND_TIMEOUT_MS;
+
+  let currentUrl = url;
+  for (let hops = 0; hops <= maxRedirects; hops++) {
+    assertSafeOutboundUrl(currentUrl);
+    const parsed = new URL(currentUrl);
+
+    let res: SafeOutboundFetchResponse;
+    if (!options.dnsLookup && !options.transport && globalThis.fetch !== NATIVE_GLOBAL_FETCH) {
+      const mockedRes = await globalThis.fetch(currentUrl, {
+        redirect: 'manual',
+        signal: AbortSignal.timeout(timeoutMs),
+      });
+      res = {
+        ok: mockedRes.ok,
+        status: mockedRes.status,
+        text: () => readBoundedText(mockedRes, maxBytes),
+        headers: Object.fromEntries(mockedRes.headers.entries()),
+      };
+    } else {
+      const pinnedRecords = await resolveAndPinOutboundHost(parsed.hostname, options.dnsLookup);
+      const bareHost = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, '').replace(/\.$/, '');
+      const pinnedLookup = createPinnedLookup(bareHost, pinnedRecords);
+      const transport = options.transport ?? pinnedNodeHttpFetch;
+      res = await transport(parsed, pinnedRecords, pinnedLookup, {
+        maxBytes,
+        timeoutMs,
+        tlsCa: options.tlsCa,
+      });
+    }
+
+    if (res.status >= 300 && res.status < 400) {
+      const location = res.headers['location'];
+      if (!location) {
+        throw new Error(`Redirect response (${res.status}) missing Location header`);
+      }
+      if (hops === maxRedirects) {
+        throw new Error(`Exceeded maximum outbound redirects (${maxRedirects})`);
+      }
+      currentUrl = new URL(location, currentUrl).toString();
+      continue;
+    }
+
+    return res;
+  }
+
+  throw new Error(`Exceeded maximum outbound redirects (${maxRedirects})`);
+}
+
 function adapterContext(now: () => Date, maxResults: number): AdapterContext {
   return {
     entities: [],
-    fetcher: async (url) => {
-      let currentUrl = url;
-      for (let hops = 0; hops <= MAX_OUTBOUND_REDIRECTS; hops++) {
-        assertSafeOutboundUrl(currentUrl);
-        const res = await fetch(currentUrl, {
-          redirect: 'manual',
-          signal: AbortSignal.timeout(30_000),
-        });
-        if (res.status >= 300 && res.status < 400) {
-          const location = res.headers?.get?.('location');
-          if (!location) {
-            throw new Error(`Redirect response (${res.status}) missing Location header`);
-          }
-          if (hops === MAX_OUTBOUND_REDIRECTS) {
-            throw new Error(`Exceeded maximum outbound redirects (${MAX_OUTBOUND_REDIRECTS})`);
-          }
-          currentUrl = new URL(location, currentUrl).toString();
-          continue;
-        }
-        return {
-          ok: res.ok,
-          status: res.status,
-          text: () => readBoundedText(res),
-          headers: Object.fromEntries(res.headers.entries()),
-        };
-      }
-      throw new Error(`Exceeded maximum outbound redirects (${MAX_OUTBOUND_REDIRECTS})`);
-    },
+    fetcher: (url) => safeOutboundFetch(url),
     now,
     maxResults,
   };
