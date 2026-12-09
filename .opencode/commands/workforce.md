@@ -14,6 +14,12 @@ Route the user's request to the smallest set of specialist agents that can compl
 
 ## Routing
 - "story", "investigate", "fact-check", "publish" → existing newsroom workflows.
+- "business weekly review" → `business-weekly-review`.
+- "reader analytics / audience insights" → `audience-insights`.
+- "membership / subscriptions" → `membership-operations`.
+- "institutional opportunity / partnership" → `partnerships-development`.
+- "platform health / incident" → `platform-health`.
+- "write an article for a social channel" → existing `publishing-agent` prepares a draft plan; do not post it.
 - "audience", "readers", "traffic", "newsletter insights" → `audience-insights`.
 - "business review", "weekly review", "run the company" → `business-weekly-review`.
 - "membership", "subscription", "renewal", "churn" → `membership-operations`.
