@@ -510,30 +510,70 @@ export interface NewsroomResearchBridgeOptions {
   createdBy?: string;
 }
 
+export interface ResearchBridgeOutcome {
+  status: 'completed' | 'filtered' | 'blocked_no_sources' | 'failed';
+  projectId?: string;
+  runId?: string;
+  claimsGenerated?: number;
+  evidenceLinksCount?: number;
+  reason?: string;
+  errorMessage?: string;
+}
+
 /**
  * Builds the newsroom → research bridge handler conforming to
  * NewsroomIntelligenceCore.setResearchBridge. Uses the registry's approved
  * sources ONLY — the fixture adapter never participates, and a registry with
- * zero approved sources refuses to run (never silently succeeds empty).
+ * zero approved sources refuses to run and surfaces `blocked_no_sources`.
  */
 export function createNewsroomResearchBridge(
   options: NewsroomResearchBridgeOptions = {}
-): (signal: NewsroomSignal) => Promise<void> {
+): (signal: NewsroomSignal) => Promise<ResearchBridgeOutcome> {
   const core = options.core ?? (ResearchIntelligenceCore.getInstance() as ResearchIntelligenceCore);
   const registry = options.registry ?? researchSourceRegistry;
   const createdBy = options.createdBy ?? 'newsroom-bridge';
 
-  return async (signal: NewsroomSignal): Promise<void> => {
+  return async (signal: NewsroomSignal): Promise<ResearchBridgeOutcome> => {
     try {
-      if (registry.getEligible().length === 0) return;
+      const eligible = registry.getEligible();
+      if (eligible.length === 0) {
+        return {
+          status: 'blocked_no_sources',
+          reason: 'No approved research sources available in ResearchSourceRegistry.',
+        };
+      }
       const event = newsroomSignalToEvent(signal);
-      await applyNewsEventToResearch(core, event, {
+      const outcome = await applyNewsEventToResearch(core, event, {
         adapters: [registry.toRssAdapter()],
         createdBy,
       });
+
+      if (outcome.filtered) {
+        return {
+          status: 'filtered',
+          reason: outcome.reason,
+        };
+      }
+
+      const claimsForProject = core.getClaims(outcome.projectId);
+      const evidenceLinksCount = claimsForProject.filter(
+        (c) => Boolean(c.sourceId && c.documentId && c.evidenceSpan)
+      ).length;
+
+      return {
+        status: 'completed',
+        projectId: outcome.projectId,
+        runId: outcome.run.id,
+        claimsGenerated: outcome.run.claimsExtracted,
+        evidenceLinksCount,
+      };
     } catch (err) {
-      // The bridge must never bring down the newsroom ingestion loop.
+      const errorMessage = err instanceof Error ? err.message : String(err);
       console.error('[NewsroomResearchBridge] failed to apply news event to research:', err);
+      return {
+        status: 'failed',
+        errorMessage,
+      };
     }
   };
 }

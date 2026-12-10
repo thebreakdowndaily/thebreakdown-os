@@ -4,6 +4,7 @@ import { MP_RADAR_SOURCES } from '@/data/radar/sources-mp';
 import { isValidCronRequest } from '@/lib/security/cron-auth';
 import { getEvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 import { ensureNewsroomResearchBridgeInitialized } from '@/services/intelligence/newsroom/research-wiring';
+import { newsroomIntelligenceCore } from '@/services/intelligence/newsroom';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -56,12 +57,20 @@ async function handlePoll(req: NextRequest): Promise<NextResponse> {
       evidenceVault: getEvidenceVaultService(),
     });
     const metrics = await pipeline.poll({ forceAll });
+    await newsroomIntelligenceCore.flushResearchHandoffsAsync();
 
     const responsePayload = {
       runId: metrics.runId,
       sourcesConsidered: metrics.sourcesConsidered,
+      totalConfiguredSources: metrics.totalConfiguredSources ?? metrics.sourcesConsidered,
+      enabledSources: metrics.enabledSources ?? metrics.sourcesConsidered,
+      approvedAndActiveSources: metrics.approvedAndActiveSources ?? metrics.sourcesPolled,
+      skippedProposedSources: metrics.skippedProposedSources ?? metrics.skippedUnapproved ?? 0,
+      sourcesRequiringEditorialApproval: metrics.sourcesRequiringEditorialApproval ?? [],
       sourcesPolled: metrics.sourcesPolled,
       successful: metrics.successful,
+      successfulContentExtractions: metrics.successfulContentExtractions ?? metrics.successful,
+      archiveFailures: metrics.archiveFailures ?? 0,
       failed: metrics.failed,
       newArtifacts: metrics.newArtifacts,
       changedArtifacts: metrics.changedArtifacts,
@@ -69,6 +78,7 @@ async function handlePoll(req: NextRequest): Promise<NextResponse> {
       eventsOrSignalsCreated: metrics.eventsOrSignalsCreated,
       durationMs: metrics.cycleDurationMs,
       status: metrics.status,
+      operationalBlocker: metrics.operationalBlocker,
       error: metrics.error,
       medianDetectionLatencyMs: metrics.medianDetectionLatencyMs,
       p90DetectionLatencyMs: metrics.p90DetectionLatencyMs,
@@ -76,6 +86,10 @@ async function handlePoll(req: NextRequest): Promise<NextResponse> {
 
     if (metrics.status === 'failed' && metrics.error?.includes('Concurrency lock')) {
       return NextResponse.json(responsePayload, { status: 409 });
+    }
+
+    if (metrics.status === 'blocked') {
+      return NextResponse.json(responsePayload, { status: 503 });
     }
 
     return NextResponse.json(responsePayload, { status: 200 });

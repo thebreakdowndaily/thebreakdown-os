@@ -69,6 +69,32 @@ export interface NewsroomEngineSnapshot {
   killSwitchEngaged: boolean;
 }
 
+export type ResearchHandoffStatus =
+  | 'pending'
+  | 'running'
+  | 'completed'
+  | 'filtered'
+  | 'blocked_no_sources'
+  | 'failed';
+
+export interface ResearchHandoffRecord {
+  idempotencyKey: string;
+  signalId: string;
+  clusterId: string;
+  clusterVersion: string;
+  status: ResearchHandoffStatus;
+  attempts: number;
+  enqueuedAt: string;
+  lastAttemptAt?: string;
+  completedAt?: string;
+  projectId?: string;
+  runId?: string;
+  claimsGenerated?: number;
+  evidenceLinksCount?: number;
+  reason?: string;
+  errorMessage?: string;
+}
+
 export interface NewsroomPersistedState {
   version: typeof NEWSROOM_STATE_VERSION;
   savedAt: string;
@@ -86,6 +112,7 @@ export interface NewsroomPersistedState {
   fatigue: NewsroomFatigueTelemetry;
   sourceReputations: SourceReputationMetrics[];
   engine: NewsroomEngineSnapshot;
+  researchHandoffs?: ResearchHandoffRecord[];
 }
 
 export function emptyPersistedState(): NewsroomPersistedState {
@@ -110,6 +137,7 @@ export function emptyPersistedState(): NewsroomPersistedState {
       phase1InternalAlertingActive: false,
       killSwitchEngaged: false,
     },
+    researchHandoffs: [],
   };
 }
 

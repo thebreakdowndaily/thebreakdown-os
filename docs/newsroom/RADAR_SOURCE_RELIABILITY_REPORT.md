@@ -16,16 +16,15 @@ A live read-only probe across all 17 configured MP Radar sources (`MP_RADAR_SOUR
 
 ## 2. Implemented Collector & Pipeline Remediations
 
-1. **Shared Safe Fetcher (`services/radar/collectors/interface.ts`):**
-   - Added `fetchWithSafeRedirectsAndRetries()` used by `HtmlCollector`, `RssCollector`, and `PdfCollector`.
-   - Enforces `isSafeExternalUrl()` on the initial URL and every manual redirect (`MAX_REDIRECTS = 5`).
-   - Wraps the entire fetch + body stream read in `AbortController` with `clearTimeout` in `finally` to prevent timer leaks.
-   - Performs bounded retries (`config.maxRetries`, default `2`, capped exponential backoff) ONLY on transient network/timeout errors and HTTP `408`, `429`, `500`, `502`, `503`, `504`.
+1. **Shared Safe Fetcher & SSRF Guard (`services/radar/collectors/security.ts`, `services/radar/collectors/interface.ts`):**
+   - Hardened `isSafeExternalUrl()` and `isPrivateOrReservedIp()` to block IPv6 loopback (`::1`), link-local (`fe80::/10`), unique-local (`fc00::/7`), zone IDs, CGNAT (`100.64.0.0/10`), and IPv4-mapped IPv6 (`::ffff:127.0.0.1`, `::ffff:7f00:1`, `::ffff:169.254.169.254`, NAT64).
+   - Added `validateExternalUrlWithDns()` to block private/reserved DNS resolutions and detect DNS-rebinding flips before initial requests and every redirect hop.
+   - `fetchWithSafeRedirectsAndRetries()` cancels 3xx redirect response bodies before following the next hop, cancels response bodies on `Content-Length` or streaming size-limit violations, cleans up `AbortController` timers and `reader` streams in `finally`, and respects valid `Retry-After` headers on `429`/`503`.
    - Fails fast without retry on SSRF blocks, invalid redirect protocols, size limit violations, and non-retryable 4xx (`400`, `401`, `403`, `404`, `410`), propagating `CollectorHttpError.httpStatus` to `RadarSourceHealthMonitor`.
 2. **Failure Classification Fix (`services/radar/pipeline.ts`):**
    - Stopped coercing `undefined` `result.httpStatus` to `500` in `recordFailure()`, allowing `RadarSourceHealthMonitor.classifyFailure()` to accurately classify transport failures as `DNS_NETWORK_ERROR` / `NETWORK_TIMEOUT` instead of `HTTP_ERROR`.
-3. **Editorial Source Approval Enforcement (`services/radar/pipeline.ts`, `services/radar/types.ts`):**
-   - `RadarPipeline.poll()` now filters enabled sources to `approvalStatus === 'APPROVED' || approvalStatus === 'ACTIVE'` by default.
-   - `PROPOSED`, `PAUSED`, and `RETIRED` sources are skipped and counted in `skippedUnapproved` (with structured `radar_unapproved_sources_skipped` warning log).
-   - Added `allowUnapprovedSources?: boolean` in `RadarPipelineOptions` strictly for explicit test/sandbox fixtures.
+3. **Editorial Source Approval Enforcement & Zero-Source Operational Blocker (`services/radar/pipeline.ts`, `services/radar/types.ts`, `app/api/v2/radar/poll/route.ts`):**
+   - `RadarPipeline.poll()` filters enabled sources to `approvalStatus === 'APPROVED' || approvalStatus === 'ACTIVE'` by default.
+   - Reports `totalConfiguredSources`, `enabledSources`, `approvedAndActiveSources`, `skippedProposedSources`, `sourcesRequiringEditorialApproval`, `sourcesPolled`, `successfulContentExtractions`, and `archiveFailures`.
+   - When `approvedAndActiveSources === 0`, `RadarPipeline.poll()` returns `status: 'blocked'` with `operationalBlocker: 'ZERO_ELIGIBLE_SOURCES: ...'` and `/api/v2/radar/poll` returns HTTP `503` instead of silently appearing healthy.
    - **No `PROPOSED` sources were auto-approved.** Editorial review is required before approving any of the 17 `MP_RADAR_SOURCES`.

@@ -31,7 +31,10 @@ export const DEFAULT_PIB_FEED_URL = 'https://pib.gov.in/RssMain.aspx?ModId=6&Lan
 /** Minimal fetch surface so tests can inject fixtures without network. */
 export interface FeedFetcherResponse {
   ok: boolean;
+  status?: number;
+  headers?: { get(name: string): string | null };
   text(): Promise<string>;
+  arrayBuffer?(): Promise<ArrayBuffer>;
 }
 
 export type FeedFetcher = (url: string) => Promise<FeedFetcherResponse>;
@@ -91,9 +94,14 @@ export interface PullPibResult {
 }
 
 export class PibFeedError extends Error {
-  constructor(message: string) {
+  public readonly statusCode?: number;
+  public readonly isRetryable: boolean;
+
+  constructor(message: string, opts?: { statusCode?: number; isRetryable?: boolean }) {
     super(message);
     this.name = 'PibFeedError';
+    this.statusCode = opts?.statusCode;
+    this.isRetryable = opts?.isRetryable ?? true;
   }
 }
 
@@ -294,10 +302,49 @@ function parseRss(xml: string, now: Date): PibRelease[] {
 
 const defaultFetcher: FeedFetcher = async (url) => {
   const res = await fetch(url, { signal: AbortSignal.timeout(30_000) });
-  return { ok: res.ok, text: () => res.text() };
+  return {
+    ok: res.ok,
+    status: res.status,
+    headers: res.headers,
+    text: () => res.text(),
+    arrayBuffer: () => res.arrayBuffer(),
+  };
 };
 
-export async function fetchPibReleases(opts: PibAdapterOptions = {}): Promise<PibRelease[]> {
+const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function isRetryableHttpStatus(status?: number): boolean {
+  if (status === undefined) return true;
+  if (RETRYABLE_HTTP_STATUSES.has(status)) return true;
+  if (status >= 500) return true;
+  return false;
+}
+
+function parseRetryAfterMs(headers?: { get(name: string): string | null }, maxMs = 5000): number | null {
+  if (!headers) return null;
+  const raw = headers.get('retry-after');
+  if (!raw) return null;
+  const trimmed = raw.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.round(seconds * 1000), maxMs);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(delta, maxMs);
+  }
+  return null;
+}
+
+export interface FetchedPibFeed {
+  releases: PibRelease[];
+  rawBytes: Buffer;
+  rawSha256: string;
+  mimeType: string;
+}
+
+async function fetchPibFeedWithBytes(opts: PibAdapterOptions = {}): Promise<FetchedPibFeed> {
   const feedUrl = opts.feedUrl ?? DEFAULT_PIB_FEED_URL;
   const fetcher = opts.fetcher ?? defaultFetcher;
   const now = opts.now ?? (() => new Date());
@@ -307,44 +354,75 @@ export async function fetchPibReleases(opts: PibAdapterOptions = {}): Promise<Pi
   let lastError: Error | null = null;
 
   for (let attempt = 0; attempt <= retries; attempt++) {
+    let retryAfterHintMs: number | null = null;
     try {
       let response: FeedFetcherResponse;
       try {
         response = await fetcher(feedUrl);
       } catch (err) {
         throw new PibFeedError(
-          `Failed to fetch PIB feed: ${err instanceof Error ? err.message : String(err)}`
+          `Failed to fetch PIB feed: ${err instanceof Error ? err.message : String(err)}`,
+          { isRetryable: true }
         );
       }
       if (!response.ok) {
-        throw new PibFeedError(`PIB feed returned non-OK status`);
-      }
-
-      let xml: string;
-      try {
-        xml = await response.text();
-      } catch (err) {
+        const status = response.status;
+        const retryable = isRetryableHttpStatus(status);
+        retryAfterHintMs = parseRetryAfterMs(response.headers);
         throw new PibFeedError(
-          `Failed to read PIB feed body: ${err instanceof Error ? err.message : String(err)}`
+          status !== undefined
+            ? `PIB feed returned HTTP ${status}`
+            : `PIB feed returned non-OK status`,
+          { statusCode: status, isRetryable: retryable }
         );
       }
 
+      let rawBytes: Buffer;
+      let xml: string;
       try {
-        return parseRss(xml, now());
+        if (typeof response.arrayBuffer === 'function') {
+          const ab = await response.arrayBuffer();
+          rawBytes = Buffer.from(ab);
+          xml = rawBytes.toString('utf8');
+        } else {
+          xml = await response.text();
+          rawBytes = Buffer.from(xml, 'utf8');
+        }
       } catch (err) {
         throw new PibFeedError(
-          `Failed to parse PIB feed XML: ${err instanceof Error ? err.message : String(err)}`
+          `Failed to read PIB feed body: ${err instanceof Error ? err.message : String(err)}`,
+          { isRetryable: true }
+        );
+      }
+
+      const contentType = response.headers?.get('content-type')?.split(';')[0]?.trim();
+      const mimeType = contentType || 'application/rss+xml';
+      const rawSha256 = createHash(HASH_ALGO).update(rawBytes).digest('hex');
+
+      try {
+        const releases = parseRss(xml, now());
+        return { releases, rawBytes, rawSha256, mimeType };
+      } catch (err) {
+        throw new PibFeedError(
+          `Failed to parse PIB feed XML: ${err instanceof Error ? err.message : String(err)}`,
+          { isRetryable: false }
         );
       }
     } catch (err) {
       lastError = err as Error;
-      const isRetryable = err instanceof PibFeedError;
+      const isRetryable = err instanceof PibFeedError ? err.isRetryable : false;
       if (!isRetryable || attempt >= retries) throw err;
-      await new Promise((resolve) => setTimeout(resolve, retryDelayMs));
+      const delayMs = retryAfterHintMs ?? retryDelayMs;
+      await new Promise((resolve) => setTimeout(resolve, delayMs));
     }
   }
 
   throw lastError ?? new PibFeedError(`Failed to fetch PIB feed`);
+}
+
+export async function fetchPibReleases(opts: PibAdapterOptions = {}): Promise<PibRelease[]> {
+  const { releases } = await fetchPibFeedWithBytes(opts);
+  return releases;
 }
 
 export function pibReleaseToObservation(
@@ -413,7 +491,7 @@ export async function pullPibObservations(
     const ingestionTimestamp = currentNow.toISOString();
     const lexicon = getCanonicalEntityLexicon();
 
-    const releases = await fetchPibReleases({ ...opts, feedUrl });
+    const { releases, rawBytes, rawSha256, mimeType } = await fetchPibFeedWithBytes({ ...opts, feedUrl });
     result.fetched = releases.length;
 
     // ── Collection-side coverage telemetry (v1.2 recall recovery) ────────────
@@ -449,20 +527,25 @@ export async function pullPibObservations(
       gapStart = new Date(prevNewestMs).toISOString();
       gapEnd = new Date(oldest).toISOString();
       const gapId = `gap-source-pib-rotation-${new Date(prevNewestMs).getTime()}`;
-      core.registerCoverageGap({
-        id: gapId,
-        gapType: 'source_gap',
-        title: 'PIB feed window rotation gap',
-        description: `Feed window rotated past unobserved releases: newest previously ingested was ${gapStart}, current feed oldest item is ${gapEnd}. Releases in between were never ingested.`,
-        expectedDevelopment: 'Continuous PIB feed window coverage with no unobserved rotation.',
-        monitoredEntityOrTopic: 'pib',
-        lastCoveredAt: gapStart,
-        recommendation: 'Verify scheduled pulls are running; if the feed window rotated while the cron was down, backfill from the PIB archive.',
-        severity: 'high',
-        detectedAt: ingestionTimestamp,
-        status: 'open',
-      });
-      result.registeredGapIds.push(gapId);
+      const existingRotationGap = core.getCoverageGaps().find((g) => g.id === gapId);
+      if (!existingRotationGap) {
+        core.registerCoverageGap({
+          id: gapId,
+          gapType: 'source_gap',
+          title: 'PIB feed window rotation gap',
+          description: `Feed window rotated past unobserved releases: newest previously ingested was ${gapStart}, current feed oldest item is ${gapEnd}. Releases in between were never ingested.`,
+          expectedDevelopment: 'Continuous PIB feed window coverage with no unobserved rotation.',
+          monitoredEntityOrTopic: 'pib',
+          lastCoveredAt: gapStart,
+          recommendation: 'Verify scheduled pulls are running; if the feed window rotated while the cron was down, backfill from the PIB archive.',
+          severity: 'high',
+          detectedAt: ingestionTimestamp,
+          status: 'open',
+        });
+        result.registeredGapIds.push(gapId);
+      } else if (existingRotationGap.status === 'open') {
+        result.registeredGapIds.push(gapId);
+      }
     }
 
     result.coverage = {
@@ -503,16 +586,22 @@ export async function pullPibObservations(
           const archiveRecord = await opts.evidenceVault.archiveArtifact(
             {
               sourceId: obs.sourceId,
-              url: obs.canonicalUrl || feedUrl,
+              url: feedUrl,
               retrievedAt: obs.ingestionTimestamp,
               publishedAt: obs.publicationTimestamp,
-              title: obs.title,
-              content: `${obs.title}\n${obs.snippet}`,
-              contentHash: obs.contentHash,
-              contentLength: obs.title.length + obs.snippet.length + 1,
-              mimeType: 'application/rss+xml',
-              rawPayload: `${obs.title}\n${obs.snippet}\n${obs.canonicalUrl ?? ''}`,
-              metadata: { externalId: release.externalId, pibFeed: true },
+              title: `PIB RSS Feed Snapshot (${obs.title})`,
+              content: rawBytes.toString('utf8'),
+              contentHash: rawSha256,
+              rawSha256,
+              contentLength: rawBytes.length,
+              mimeType,
+              rawPayload: rawBytes,
+              metadata: {
+                externalId: release.externalId,
+                releaseUrl: obs.canonicalUrl,
+                pibFeed: true,
+                archivedSourceType: 'rss_feed',
+              },
             },
             {
               sourceRevisionId: `rev-${obs.id}`,
@@ -520,14 +609,29 @@ export async function pullPibObservations(
               captureProvenance: {
                 changeType: 'new',
                 detectedAt: obs.ingestionTimestamp,
+                originalUrl: feedUrl,
+                releaseUrl: obs.canonicalUrl,
+                rawSha256,
+                mimeType,
               },
             }
           );
           obs.archiveId = archiveRecord.id;
           obs.archivalState = 'staged';
+          obs.metadata = {
+            ...obs.metadata,
+            archiveId: archiveRecord.id,
+            rawSha256: archiveRecord.rawSha256 ?? rawSha256,
+            archivedUrl: feedUrl,
+            archivedMimeType: mimeType,
+          };
         } catch (vaultErr) {
           console.error('[PibAdapter] Evidence Vault archival notice (fail-safe):', vaultErr);
           obs.archivalState = 'archive_failed';
+          obs.metadata = {
+            ...obs.metadata,
+            archivalFailure: vaultErr instanceof Error ? vaultErr.message : String(vaultErr),
+          };
           result.archiveFailures = (result.archiveFailures ?? 0) + 1;
         }
       }
@@ -562,20 +666,33 @@ export async function pullPibObservations(
     // Surface the failed pull as a source gap + audit record instead of a
     // silent 502 (the pipeline could not observe this feed window at all).
     if (err instanceof PibFeedError) {
-      const gapId = `gap-source-pib-fetch-failed-${Date.now()}`;
-      core.registerCoverageGap({
-        id: gapId,
-        gapType: 'source_gap',
-        title: 'PIB feed fetch failed',
-        description: `Scheduled PIB pull failed: ${errMsg}. Releases published during this window were not ingested.`,
-        expectedDevelopment: 'Every scheduled PIB pull completes successfully.',
-        monitoredEntityOrTopic: 'pib',
-        recommendation: 'Check PIB endpoint availability and the scheduled pull cron; re-run the pull to backfill once the feed is reachable.',
-        severity: 'critical',
-        detectedAt: new Date().toISOString(),
-        status: 'open',
-      });
-      result.registeredGapIds.push(gapId);
+      const existingOpenFetchGap = core
+        .getCoverageGaps()
+        .find(
+          (g) =>
+            g.status === 'open' &&
+            g.monitoredEntityOrTopic === PIB_SOURCE_ID &&
+            g.id.startsWith('gap-source-pib-fetch-failed-')
+        );
+
+      if (existingOpenFetchGap) {
+        result.registeredGapIds.push(existingOpenFetchGap.id);
+      } else {
+        const gapId = `gap-source-pib-fetch-failed-${Date.now()}`;
+        core.registerCoverageGap({
+          id: gapId,
+          gapType: 'source_gap',
+          title: 'PIB feed fetch failed',
+          description: `Scheduled PIB pull failed: ${errMsg}. Releases published during this window were not ingested.`,
+          expectedDevelopment: 'Every scheduled PIB pull completes successfully.',
+          monitoredEntityOrTopic: 'pib',
+          recommendation: 'Check PIB endpoint availability and the scheduled pull cron; re-run the pull to backfill once the feed is reachable.',
+          severity: 'critical',
+          detectedAt: new Date().toISOString(),
+          status: 'open',
+        });
+        result.registeredGapIds.push(gapId);
+      }
     }
 
     throw err;
@@ -607,15 +724,66 @@ export interface RecoverPibGapsResult {
   checkedGaps: number;
   resolvedGapIds: string[];
   remainingGapIds: string[];
+  unresolvedReasons: Record<string, string>;
   pullResult?: PullPibResult;
+  pullError?: string;
+}
+
+function evaluateRotationGapCoverage(
+  gapStartMs: number,
+  gapEndMs: number,
+  pibObsTimes: number[]
+): { adequate: boolean; reason?: string } {
+  if (Number.isNaN(gapStartMs) || Number.isNaN(gapEndMs) || gapEndMs <= gapStartMs) {
+    return { adequate: false, reason: 'Invalid rotation gap time window.' };
+  }
+
+  const inWindow = pibObsTimes
+    .filter((t) => t > gapStartMs && t < gapEndMs)
+    .sort((a, b) => a - b);
+
+  if (inWindow.length === 0) {
+    return { adequate: false, reason: 'No observations found within the rotation gap window.' };
+  }
+
+  const windowDurationMs = gapEndMs - gapStartMs;
+  if (windowDurationMs <= 30 * 60 * 1000) {
+    return { adequate: true };
+  }
+
+  if (inWindow.length < 2) {
+    const windowMins = Math.round(windowDurationMs / 60_000);
+    return {
+      adequate: false,
+      reason: `Partial backfill only: 1 observation in ${windowMins}m window; at least 2 observations spanning the interval are required.`,
+    };
+  }
+
+  let maxUncoveredMs = Math.max(inWindow[0] - gapStartMs, gapEndMs - inWindow[inWindow.length - 1]);
+  for (let i = 1; i < inWindow.length; i++) {
+    const delta = inWindow[i] - inWindow[i - 1];
+    if (delta > maxUncoveredMs) maxUncoveredMs = delta;
+  }
+
+  if (maxUncoveredMs > windowDurationMs * 0.45) {
+    const maxMins = Math.round(maxUncoveredMs / 60_000);
+    const windowMins = Math.round(windowDurationMs / 60_000);
+    return {
+      adequate: false,
+      reason: `Partial backfill only: largest uncovered sub-interval is ${maxMins}m of ${windowMins}m window.`,
+    };
+  }
+
+  return { adequate: true };
 }
 
 /**
  * Attempts deterministic recovery of open PIB source gaps:
- * - Re-runs `pullPibObservations` when fetch-failed gaps exist; if the feed
- *   succeeds, marks open `gap-source-pib-fetch-failed-*` gaps as `resolved`.
- * - Resolves `gap-source-pib-rotation-*` only if observations covering the
- *   gap window exist in `core`; otherwise keeps them `open` for backfill.
+ * - Re-runs `pullPibObservations` when fetch-failed gaps exist; marks open
+ *   `gap-source-pib-fetch-failed-*` gaps as `resolved` ONLY when meaningful
+ *   recovery evidence was fetched (`fetched > 0` and `errors.length === 0`).
+ * - Resolves `gap-source-pib-rotation-*` only when the missing interval is
+ *   adequately covered by observations; otherwise keeps them `open` with a reason.
  */
 export async function recoverPibCoverageGaps(
   core: NewsroomIntelligenceCore,
@@ -626,13 +794,18 @@ export async function recoverPibCoverageGaps(
     .filter((g) => g.status === 'open' && g.monitoredEntityOrTopic === PIB_SOURCE_ID);
 
   if (openPibGaps.length === 0) {
-    return { checkedGaps: 0, resolvedGapIds: [], remainingGapIds: [] };
+    return { checkedGaps: 0, resolvedGapIds: [], remainingGapIds: [], unresolvedReasons: {} };
   }
 
   let pullResult: PullPibResult | undefined;
+  let pullError: Error | undefined;
   const hasFetchFailure = openPibGaps.some((g) => g.id.startsWith('gap-source-pib-fetch-failed-'));
   if (hasFetchFailure || opts.fetcher || opts.feedUrl) {
-    pullResult = await pullPibObservations(core, opts);
+    try {
+      pullResult = await pullPibObservations(core, opts);
+    } catch (err) {
+      pullError = err instanceof Error ? err : new Error(String(err));
+    }
   }
 
   const pibObsTimes = core
@@ -643,9 +816,30 @@ export async function recoverPibCoverageGaps(
 
   const resolvedGapIds: string[] = [];
   const remainingGapIds: string[] = [];
+  const unresolvedReasons: Record<string, string> = {};
 
   for (const gap of openPibGaps) {
-    if (gap.id.startsWith('gap-source-pib-fetch-failed-') && pullResult) {
+    if (gap.id.startsWith('gap-source-pib-fetch-failed-')) {
+      if (pullError) {
+        remainingGapIds.push(gap.id);
+        unresolvedReasons[gap.id] = `Recovery pull failed: ${pullError.message}`;
+        continue;
+      }
+      if (!pullResult) {
+        remainingGapIds.push(gap.id);
+        unresolvedReasons[gap.id] = 'No recovery pull executed.';
+        continue;
+      }
+      if (pullResult.errors.length > 0) {
+        remainingGapIds.push(gap.id);
+        unresolvedReasons[gap.id] = `Recovery pull reported errors: ${pullResult.errors.join('; ')}`;
+        continue;
+      }
+      if (pullResult.fetched <= 0) {
+        remainingGapIds.push(gap.id);
+        unresolvedReasons[gap.id] = 'Feed returned 0 items (empty feed); no meaningful recovery evidence.';
+        continue;
+      }
       core.registerCoverageGap({ ...gap, status: 'resolved' });
       resolvedGapIds.push(gap.id);
       continue;
@@ -653,15 +847,20 @@ export async function recoverPibCoverageGaps(
 
     if (gap.id.startsWith('gap-source-pib-rotation-') && gap.lastCoveredAt) {
       const gapStartMs = Date.parse(gap.lastCoveredAt);
-      const hasBackfill = !Number.isNaN(gapStartMs) && pibObsTimes.some((t) => t > gapStartMs && t < Date.parse(gap.detectedAt));
-      if (hasBackfill) {
+      const gapEndMs = Date.parse(gap.detectedAt);
+      const evaluation = evaluateRotationGapCoverage(gapStartMs, gapEndMs, pibObsTimes);
+      if (evaluation.adequate) {
         core.registerCoverageGap({ ...gap, status: 'resolved' });
         resolvedGapIds.push(gap.id);
         continue;
       }
+      remainingGapIds.push(gap.id);
+      unresolvedReasons[gap.id] = evaluation.reason ?? 'Rotation gap interval not adequately covered.';
+      continue;
     }
 
     remainingGapIds.push(gap.id);
+    unresolvedReasons[gap.id] = 'Gap type requires manual or archive backfill.';
   }
 
   if (pullResult) {
@@ -672,6 +871,8 @@ export async function recoverPibCoverageGaps(
     checkedGaps: openPibGaps.length,
     resolvedGapIds,
     remainingGapIds,
+    unresolvedReasons,
     ...(pullResult ? { pullResult } : {}),
+    ...(pullError ? { pullError: pullError.message } : {}),
   };
 }

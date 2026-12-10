@@ -49,6 +49,20 @@ jobs:
       - name: 6. Unit & Domain Test Suite
         run: npm run test
 
+      - name: 6b. Newsroom Intelligence & Radar Suite
+        run: |
+          set -o pipefail
+          mkdir -p test-results
+          npm run test:newsroom 2>&1 | tee test-results/newsroom-suite.log
+
+      - name: Upload newsroom test output
+        if: ${{ !cancelled() }}
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: newsroom-test-output
+          path: test-results/newsroom-suite.log
+          retention-days: 14
+
       - name: Forensic Root-Cause Regression Gate
         run: npm run test:forensic
 

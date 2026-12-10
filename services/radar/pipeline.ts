@@ -205,15 +205,74 @@ export class RadarPipeline {
         : enabledSources.filter(
             (s) => s.approvalStatus === 'APPROVED' || s.approvalStatus === 'ACTIVE'
           );
-      const skippedUnapproved = enabledSources.length - activeSources.length;
+      const unapprovedSources = enabledSources.filter(
+        (s) => !activeSources.includes(s)
+      );
+      const skippedUnapproved = unapprovedSources.length;
+      const sourcesRequiringEditorialApproval = unapprovedSources.map((s) => ({
+        id: s.id,
+        name: s.name,
+        approvalStatus: s.approvalStatus ?? 'PROPOSED',
+      }));
+
       if (skippedUnapproved > 0) {
         console.warn(
           JSON.stringify({
             event: 'radar_unapproved_sources_skipped',
             skippedUnapproved,
             totalEnabled: enabledSources.length,
+            approvedAndActive: activeSources.length,
           })
         );
+      }
+
+      if (activeSources.length === 0) {
+        const blocker =
+          `ZERO_ELIGIBLE_SOURCES: ${this.sources.length} configured, ${enabledSources.length} enabled, ` +
+          `0 approved/active (${skippedUnapproved} proposed sources require editorial approval).`;
+        console.error(
+          JSON.stringify({
+            event: 'radar_operational_blocker',
+            blocker,
+            totalConfiguredSources: this.sources.length,
+            enabledSources: enabledSources.length,
+            approvedAndActiveSources: 0,
+            skippedProposedSources: skippedUnapproved,
+          })
+        );
+        const blockedRecord: RadarPipelineRunRecord = {
+          id: runId,
+          generatedAt: new Date().toISOString(),
+          cycleDurationMs: Date.now() - cycleStart,
+          sourcesConsidered: this.sources.length,
+          totalConfiguredSources: this.sources.length,
+          enabledSources: enabledSources.length,
+          approvedAndActiveSources: 0,
+          skippedProposedSources: skippedUnapproved,
+          sourcesRequiringEditorialApproval,
+          sourcesPolled: 0,
+          skippedUnapproved,
+          archiveFailures: 0,
+          successful: 0,
+          successfulContentExtractions: 0,
+          failed: 0,
+          newArtifacts: 0,
+          changedArtifacts: 0,
+          unchanged: 0,
+          eventsOrSignalsCreated: 0,
+          status: 'blocked',
+          operationalBlocker: blocker,
+          error: blocker,
+          medianDetectionLatencyMs: null,
+          p90DetectionLatencyMs: null,
+        };
+        await this.repository.recordPipelineRun(blockedRecord);
+        return {
+          ...blockedRecord,
+          runId,
+          sourceFailureRate: 0,
+          duplicateRate: 0,
+        };
       }
       const { dueSources } = SourceScheduler.getDueSources(activeSources, healthMap, new Date());
 
@@ -534,10 +593,16 @@ export class RadarPipeline {
         generatedAt: new Date().toISOString(),
         cycleDurationMs,
         sourcesConsidered: this.sources.length,
+        totalConfiguredSources: this.sources.length,
+        enabledSources: enabledSources.length,
+        approvedAndActiveSources: activeSources.length,
+        skippedProposedSources: skippedUnapproved,
+        sourcesRequiringEditorialApproval,
         sourcesPolled,
         skippedUnapproved,
         archiveFailures,
         successful,
+        successfulContentExtractions: successful,
         failed,
         newArtifacts,
         changedArtifacts,

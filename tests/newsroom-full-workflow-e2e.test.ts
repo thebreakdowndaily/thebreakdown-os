@@ -5,6 +5,7 @@ import { HtmlCollector } from '@/services/radar/collectors/html';
 import type { RadarSourceDefinition } from '@/services/radar/types';
 import { newsroomIntelligenceCore, NewsroomIntelligenceCore } from '@/services/intelligence/newsroom';
 import { VerificationPreconditionError } from '@/services/intelligence/newsroom/workflow-service';
+import { NewsroomAuditService } from '@/services/intelligence/newsroom/audit-service';
 import { ensureNewsroomResearchBridgeInitialized } from '@/services/intelligence/newsroom/research-wiring';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
 import { MemoryStateRepository } from '@/services/intelligence/research/persistence';
@@ -361,5 +362,116 @@ describe('Newsroom Full Production-Readiness E2E Workflow', () => {
       expectations: 'invalid' as unknown as [],
     });
     expect(badGapRes.status).toBe('FAILED');
+  });
+
+  it('exercises Source -> Evidence -> Observation -> Cluster -> Signal -> Research -> Verification -> Editorial Review -> Human Approval', async () => {
+    const rssXml = `<?xml version="1.0" encoding="UTF-8"?>
+      <rss version="2.0"><channel><title>PIB</title>
+        <item>
+          <guid>PRID-E2E-FULL-1</guid>
+          <link>https://pib.gov.in/PressReleasePage.aspx?PRID=9901</link>
+          <title>Cabinet approves RBI digital payments oversight policy</title>
+          <description>The Ministry of Finance and RBI notified the regulatory policy framework.</description>
+          <pubDate>Wed, 09 Dec 2026 09:00:00 GMT</pubDate>
+        </item>
+      </channel></rss>`;
+
+    const researchCore = new ResearchIntelligenceCore(new MemoryStateRepository());
+    await researchCore.ensureLoaded();
+
+    const registry = new ResearchSourceRegistry([
+      {
+        id: 'approved-pib-e2e',
+        name: 'PIB Approved Feed',
+        url: 'https://pib.gov.in/RssMain.aspx?ModId=6&Lang=1&Regid=3',
+        adapter: 'rss',
+        authorityClass: 'OFFICIAL',
+        primarySource: true,
+        enabled: true,
+        approvalStatus: 'APPROVED',
+        approvedBy: 'editor-chief',
+        approvedAt: '2026-12-01T00:00:00Z',
+        rationale: 'Official PIB releases',
+      },
+    ]);
+
+    // 1. Wire Research Bridge
+    ensureNewsroomResearchBridgeInitialized({
+      core: newsroomIntelligenceCore,
+      researchCore,
+      registry,
+      force: true,
+    });
+
+    // 2. Source -> Evidence -> Observation -> Cluster -> Signal
+    const vault = makeMockVault(false);
+    newsroomIntelligenceCore.setEvidenceVault(vault);
+    const pull = await pullPibObservations(newsroomIntelligenceCore, {
+      retries: 0,
+      evidenceVault: vault,
+      fetcher: async () => ({
+        ok: true,
+        status: 200,
+        headers: new Headers({ 'content-type': 'application/rss+xml' }),
+        text: async () => rssXml,
+        arrayBuffer: async () => {
+          const b = Buffer.from(rssXml, 'utf8');
+          return b.buffer.slice(b.byteOffset, b.byteOffset + b.byteLength);
+        },
+      }),
+    });
+    expect(pull.ingested).toBe(1);
+    expect(pull.observations[0]?.archiveId).toBe('vault-rec-1');
+
+    const signals = newsroomIntelligenceCore.getSignals();
+    expect(signals.length).toBeGreaterThanOrEqual(1);
+    const signal = signals[0]!;
+
+    // 3. Flush durable Research handoff -> Research Project / Claims
+    vi.spyOn(globalThis, 'fetch').mockResolvedValue(
+      new Response(rssXml, { status: 200, headers: { 'content-type': 'application/rss+xml' } })
+    );
+    const handoffs = await newsroomIntelligenceCore.flushResearchHandoffsAsync();
+    expect(handoffs.length).toBeGreaterThanOrEqual(1);
+    expect(['completed', 'filtered']).toContain(handoffs[0]!.status);
+
+    // 4. Verification (locks retention on Evidence Vault) -> Editorial Review -> Human Approval
+    const verified = await newsroomIntelligenceCore.executeActionAsync(
+      {
+        signalId: signal.id,
+        action: 'VERIFY',
+        actorId: 'editor-1',
+        actorName: 'Managing Editor',
+        notes: 'Verified against archived PIB RSS bytes.',
+      },
+      'managing_editor'
+    );
+    expect(verified?.lifecycleState).toBe('confirmed');
+    expect(vault.lockRetention).toHaveBeenCalledTimes(1);
+
+    const reviewed = await newsroomIntelligenceCore.executeActionAsync(
+      {
+        signalId: signal.id,
+        action: 'REVIEW',
+        actorId: 'editor-2',
+        actorName: 'Senior Reviewer',
+        notes: 'Independent editorial review passed.',
+      },
+      'managing_editor'
+    );
+    expect(reviewed).not.toBeNull();
+
+    const approved = await newsroomIntelligenceCore.executeActionAsync(
+      {
+        signalId: signal.id,
+        action: 'PROMOTE_TO_RESEARCH',
+        actorId: 'editor-chief',
+        actorName: 'Editor in Chief',
+        notes: 'Human approval for full research & publication authorization.',
+      },
+      'managing_editor'
+    );
+    expect(approved).not.toBeNull();
+    expect(NewsroomAuditService.getAllRecords().length).toBeGreaterThanOrEqual(3);
   });
 });

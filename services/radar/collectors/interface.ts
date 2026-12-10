@@ -1,5 +1,5 @@
 import { RadarSourceDefinition, CollectorResult, CollectorConfig, DEFAULT_COLLECTOR_CONFIG } from '../types';
-import { isSafeExternalUrl } from './security';
+import { isSafeExternalUrl, validateExternalUrlWithDns, type DnsLookupFn } from './security';
 
 export interface RadarCollector {
   readonly type: string;
@@ -10,7 +10,8 @@ export class CollectorHttpError extends Error {
   constructor(
     public readonly httpStatus: number,
     message: string,
-    public readonly retryable: boolean
+    public readonly retryable: boolean,
+    public readonly retryAfterMs?: number
   ) {
     super(message);
     this.name = 'CollectorHttpError';
@@ -22,6 +23,7 @@ export interface SafeFetchOptions {
   config?: Partial<CollectorConfig>;
   maxRedirects?: number;
   validateResponse?: (response: Response, currentUrl: string) => void;
+  dnsLookup?: DnsLookupFn;
 }
 
 export interface SafeFetchResult {
@@ -33,6 +35,31 @@ export interface SafeFetchResult {
 }
 
 const RETRYABLE_HTTP_STATUSES = new Set([408, 429, 500, 502, 503, 504]);
+
+function parseRetryAfterMs(headers: Headers, maxMs = 5000): number | undefined {
+  const raw = headers.get('retry-after');
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  const seconds = Number(trimmed);
+  if (Number.isFinite(seconds) && seconds >= 0) {
+    return Math.min(Math.round(seconds * 1000), maxMs);
+  }
+  const dateMs = Date.parse(trimmed);
+  if (!Number.isNaN(dateMs)) {
+    const delta = dateMs - Date.now();
+    if (delta > 0) return Math.min(delta, maxMs);
+  }
+  return undefined;
+}
+
+async function cancelBodySafely(response: Response | undefined): Promise<void> {
+  if (!response?.body) return;
+  try {
+    await response.body.cancel();
+  } catch {
+    // Ignore stream cancellation errors during cleanup
+  }
+}
 
 function isRetryableCollectorError(err: unknown): boolean {
   if (err instanceof CollectorHttpError) {
@@ -90,6 +117,10 @@ export async function fetchWithSafeRedirectsAndRetries(
         if (!check.safe) {
           throw new Error(`SSRF blocked: ${check.reason}`);
         }
+        const dnsCheck = await validateExternalUrlWithDns(currentUrl, options.dnsLookup);
+        if (!dnsCheck.safe) {
+          throw new Error(`SSRF blocked: ${dnsCheck.reason}`);
+        }
       }
 
       const fetchInit: RequestInit = {
@@ -109,10 +140,12 @@ export async function fetchWithSafeRedirectsAndRetries(
         response.status < 400 &&
         response.headers.has('location')
       ) {
+        const location = response.headers.get('location')!;
+        await cancelBodySafely(response);
+
         if (redirectCount >= maxRedirects) {
           throw new Error(`Too many redirects (max ${maxRedirects})`);
         }
-        const location = response.headers.get('location')!;
         const redirectUrl = new URL(location, currentUrl);
 
         if (redirectUrl.protocol !== 'http:' && redirectUrl.protocol !== 'https:') {
@@ -124,6 +157,10 @@ export async function fetchWithSafeRedirectsAndRetries(
           if (!check.safe) {
             throw new Error(`SSRF redirect blocked: ${check.reason}`);
           }
+          const dnsCheck = await validateExternalUrlWithDns(redirectUrl.toString(), options.dnsLookup);
+          if (!dnsCheck.safe) {
+            throw new Error(`SSRF redirect blocked: ${dnsCheck.reason}`);
+          }
         }
 
         currentUrl = redirectUrl.toString();
@@ -132,17 +169,26 @@ export async function fetchWithSafeRedirectsAndRetries(
       }
 
       if (!response.ok) {
+        const retryAfterMs = parseRetryAfterMs(response.headers);
+        await cancelBodySafely(response);
         throw new CollectorHttpError(
           response.status,
           `HTTP error ${response.status}: ${response.statusText}`,
-          RETRYABLE_HTTP_STATUSES.has(response.status)
+          RETRYABLE_HTTP_STATUSES.has(response.status),
+          retryAfterMs
         );
       }
 
-      options.validateResponse?.(response, currentUrl);
+      try {
+        options.validateResponse?.(response, currentUrl);
+      } catch (valErr) {
+        await cancelBodySafely(response);
+        throw valErr;
+      }
 
       const contentLengthHeader = response.headers.get('content-length');
       if (contentLengthHeader && parseInt(contentLengthHeader, 10) > config.maxResponseBytes) {
+        await cancelBodySafely(response);
         throw new Error('Response exceeds maximum allowed size based on Content-Length header');
       }
 
@@ -153,16 +199,26 @@ export async function fetchWithSafeRedirectsAndRetries(
 
       let bytesReceived = 0;
       const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        if (value) {
-          bytesReceived += value.length;
-          if (bytesReceived > config.maxResponseBytes) {
-            await reader.cancel?.().catch(() => {});
-            throw new Error(`Response exceeds maximum allowed size of ${config.maxResponseBytes} bytes`);
+      let streamCompleted = false;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) {
+            streamCompleted = true;
+            break;
           }
-          chunks.push(value);
+          if (value) {
+            bytesReceived += value.length;
+            if (bytesReceived > config.maxResponseBytes) {
+              await reader.cancel?.().catch(() => {});
+              throw new Error(`Response exceeds maximum allowed size of ${config.maxResponseBytes} bytes`);
+            }
+            chunks.push(value);
+          }
+        }
+      } finally {
+        if (!streamCompleted) {
+          await reader.cancel?.().catch(() => {});
         }
       }
 
@@ -185,7 +241,10 @@ export async function fetchWithSafeRedirectsAndRetries(
       if (attempt >= maxRetries || !isRetryableCollectorError(err)) {
         throw err;
       }
-      const backoffMs = Math.min(1000, 150 * Math.pow(2, attempt));
+      const backoffMs =
+        err instanceof CollectorHttpError && err.retryAfterMs !== undefined
+          ? err.retryAfterMs
+          : Math.min(1000, 150 * Math.pow(2, attempt));
       await new Promise((resolve) => setTimeout(resolve, backoffMs));
     } finally {
       clearTimeout(timeoutId);
