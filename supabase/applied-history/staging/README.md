@@ -49,16 +49,16 @@ The archived SQL does not prove that the same SQL was the original operator's so
 | `20261204191311` | `039_reconstruct_publication_trust_boundary` | `20261204191311_039_reconstruct_publication_trust_boundary.sql` | 96,918 | `b9a01f06574a4bbef46ba26582c39df96cff65b296b9ab79c827d1a50159665a` |
 | `20261205122623` | `034_harden_security_definer_and_trigger_search_paths` | `20261205122623_034_harden_security_definer_and_trigger_search_paths.sql` | 2,029 | `b07b4ff23eee51bc7da285fa3a94d1e070702a8c8943d3ed3361781101f32af4` |
 
-## Records not fully recoverable from the migration ledger
+## Records with incomplete staging-ledger SQL
 
-| Original version | Original ledger name | Ledger content | Status |
+| Original staging version | Original staging ledger name | Staging-ledger content | Source/reconciliation status |
 |---|---|---|---|
-| `030` | `030_publisher_worker_rpc` | one empty statement (0 chars) | SQL unavailable in ledger |
-| `031` | `031_publisher_worker_authenticator_grant` | one empty statement (0 chars) | SQL unavailable in ledger |
-| `034` | `034_database_publication_authorization` | 59-char marker/comment only | Original DDL unavailable from this row |
-| `035` | `035_publication_assurance_hardening` | 64-char marker/comment only | Original DDL unavailable from this row |
+| `030` | `030_publisher_worker_rpc` | one empty statement (0 chars) | Checked-in `supabase/migrations/030_publisher_worker_rpc.sql` exists. Production's version-030 ledger has seven non-empty SQL statement fragments; after removing statement-boundary semicolons and whitespace, they match the checked-in file content. Staging's own applied SQL cannot be independently matched because its ledger row is empty. |
+| `031` | `031_publisher_worker_authenticator_grant` | one empty statement (0 chars) | Checked-in `supabase/migrations/031_publisher_worker_authenticator_grant.sql` exists. Production's version-031 ledger contains `GRANT publisher_worker TO authenticator` (with statement terminator stored separately). Production has `authenticator` as a `publisher_worker` member. Staging does not: its current member is `staging_executor_user`, not `authenticator`. This demonstrates a staging/production lineage difference or subsequent staging override; it does not prove what staging originally executed. |
+| `034` | `034_database_publication_authorization` | 59-char marker/comment only | The original staging DDL is unavailable from this row. |
+| `035` | `035_publication_assurance_hardening` | 64-char marker/comment only | The original staging DDL is unavailable from this row. |
 
-The sequential 034/035 marker files above preserve those marker statements only. They do not reconstruct or claim to be the missing original DDL.
+The sequential 034/035 marker files above preserve those marker statements only. They do not reconstruct or claim to be the missing original DDL. Main's `034_sec003_rpc_authorization_hardening.sql` and `035_sec004_sec006_search_path_and_identity_rls.sql` are separate production/mainline changes and must not be assumed to be staging's original 034/035 DDL.
 
 ## Existing source/archive matches and duplication controls
 
