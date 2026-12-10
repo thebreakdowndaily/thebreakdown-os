@@ -232,6 +232,25 @@ describe('scheduled publish canonical dispatch contract', () => {
     expect(invalidShape[0].failedChecks).toEqual(['canonical_dispatch_response_shape']);
   });
 
+  it('rejects a non-empty result from the read-only preflight endpoint', async () => {
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(response({
+      ok: true,
+      mode: 'preflight',
+      dryRun: true,
+      results: [validResult],
+    })));
+
+    const result = await publishDueStories({ APP_URL, CRON_SECRET }, NOW);
+
+    expect(result).toMatchObject([{
+      storyId: 'unknown',
+      passed: false,
+      checksCount: 1,
+      failedChecks: ['canonical_preflight_response_shape'],
+    }]);
+  });
+
   it('fails closed on network failure', async () => {
     vi.stubGlobal('fetch', vi.fn().mockRejectedValue(new Error('network unavailable')));
     vi.spyOn(console, 'error').mockImplementation(() => {});
