@@ -21,7 +21,15 @@ All 5 jobs call `await newsroomIntelligenceCore.ensureLoaded()`, honor `context.
 4. **`IntelligenceVelocityUpdateJob`:** Recomputes each cluster's `primarySourceCount` and `independentSourceCount` using the canonical `evaluateClusterCorroboration()` from `services/radar/corroboration.ts` (collapsing PTI/ANI/wire syndications and same-publisher feeds) and calls `upsertCluster()` only when values drifted.
 5. **`IntelligenceCoverageGapCheckJob`:** Validates `payload.expectations` (returning `status: 'FAILED'` on invalid non-array input), runs `newsroomIntelligenceCore.runCoverageGapCheck()` per expectation with mid-loop cancellation support, and persists newly detected gaps.
 
-### Real Job Scheduling Verification
+### Real Job Scheduling & 6-Dimension Audit
 
-- **Current Architecture:** `services/bootstrap.ts` (`bootstrapServices()`) calls `registerNewsroomJobs()` to register the 5 `JobDefinition`s in `JobRegistry` (in-memory), and `JobScheduler` + `JobRunner` (`lib/jobs/scheduler.ts`, `lib/jobs/runner.ts`) provide single-threaded in-memory queue execution, `correlationId`-based duplicate prevention, and up to 3 in-memory retries.
-- **Honest Gap:** No Next.js API route or `vercel.json` cron currently instantiates `JobScheduler` / `JobRunner` to run these 5 background jobs on a schedule, and `JobScheduler` is in-memory only (not persisted across serverless cold starts). Production signal/alert generation currently happens inline during `/api/v2/newsroom/observations/pull` and `/api/v2/radar/poll`.
+All 5 jobs (`IntelligenceSignalGeneration`, `IntelligencePriorityRecalculation`, `IntelligenceAlertEvaluation`, `IntelligenceVelocityUpdate`, `IntelligenceCoverageGapCheck`) were audited across:
+
+1. **Execution Entry Point:** Registered into `JobRegistry` by `registerNewsroomJobs()` (called from `services/bootstrap.ts:bootstrapServices()`), executed via `JobScheduler.enqueue()` + `JobRunner.executeNext()`/`executeAll()`. **No Next.js API route or `vercel.json` cron currently invokes `JobScheduler`/`JobRunner`.**
+2. **Scheduling Mechanism:** Priority-ranked in-memory FIFO (`JobScheduler.sortQueue()`: `CRITICAL` -> `HIGH` -> `MEDIUM` -> `LOW`, then `scheduledAt`). Not wired to `vercel.json`.
+3. **Persistence & Recovery:** Each job calls `newsroomIntelligenceCore.ensureLoaded()` and `persistAsync()` for domain state, **but `JobScheduler`'s queue, active map, and completed history are in-memory only** and do not survive serverless restarts.
+4. **Cancellation Behavior:** All 5 jobs check `context.cancellationToken.isCancelled` before execution and mid-loop, persist intentional partial progress (`if (processed > 0) await persistAsync()`), and return `status: 'CANCELLED'` with `processedCount`, `totalItems`, `partialProgress`, and `durationMs`.
+5. **Duplicate Execution Protection:** `JobScheduler.enqueue()` enforces a `Duplicate Prevention Guard` on `(type, correlationId)` across `queue` and `activeJobs`.
+6. **Monitoring & Failure Alerting:** `JobRunner` retries thrown errors up to `retryPolicy.maxAttempts` (`3`, exponential backoff `100ms..1000ms`), records `FAILED` with `errorMessage`, and emits `TelemetryEventBuilder` events (`BuildCompleted` / `APIError`) when a `TelemetryCollector` is provided; no production alert webhook is wired to `JobRunner` yet.
+
+**Minimum Production Infrastructure Required:** An authenticated cron/worker route (e.g. `POST /api/v2/newsroom/jobs/run` gated by `CRON_SECRET` + Postgres advisory/lease lock) that calls `bootstrapServices()`, enqueues due jobs with deterministic `correlationId`s, runs `JobRunner.executeAll()`, and persists job run telemetry.

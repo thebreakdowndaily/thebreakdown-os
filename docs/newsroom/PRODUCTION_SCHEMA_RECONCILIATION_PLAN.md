@@ -4,29 +4,27 @@
 **Target Production Project:** `mskyhaunnlwtwvsqcmav`  
 **Branch:** `fix/newsroom-production-readiness` (branched from `origin/main` @ `ce7f004157a356229fd458cbbb9ae175efafc688`)
 
-## 1. Observed Production Schema State (Read-Only)
+## 1. Observed Production Schema State vs Repository Migrations
 
-Read-only inspection of production Supabase (`mskyhaunnlwtwvsqcmav`) confirmed:
+| Migration | Present in Repo (`main` / PR #179) | Applied in Production (`mskyhaunnlwtwvsqcmav`) | Dependency / Impact |
+| :--- | :--- | :--- | :--- |
+| `001`–`033` | Yes | **Applied** | Core `newsroom` (18 tables) & `public.radar_*` tables active. |
+| `034_sec003_rpc_authorization_hardening.sql` | Yes | **Absent** | Hardens RPC authorization boundaries. |
+| `035_sec004_sec006_search_path_and_identity_rls.sql` | Yes | **Absent** | Pins `search_path` and hardens identity RLS. Depends on `034`. |
+| `036_story_production_runs.sql` | Yes | **Absent** | Adds `newsroom.story_production_*` autopilot tables. |
+| `037`–`038` (Issue #156 branch) | **Not in `main` / PR #179** | **Absent** | Hardens autopilot auth & outbox fencing (`fn_autopilot_*`). |
 
-- `supabase_migrations.schema_migrations`: migrations `001` through `033` are applied.
-- Migrations `034` (`034_sec003_rpc_authorization_hardening.sql`), `035` (`035_sec004_sec006_search_path_and_identity_rls.sql`) from `origin/main`, and `036`–`038` from the Issue #156 autopilot branch are **absent** from production.
-- `newsroom` schema contains 18 relational tables (`alerts`, `archived_artifacts` (1 row), `claim_evidence`, `claims`, `coverage_gaps`, `editorial_feedback`, `observations`, `pipeline_metrics`, `signals`, `source_endpoints`, `source_health_log`, `source_reputation`, `sources`, `story_claims`, `story_clusters`, `story_observations`, `story_velocity`, `verification_events`).
-- Autopilot tables (`newsroom.story_production_runs`, `newsroom.story_production_audit_events`, `newsroom.story_production_outbox`, `newsroom.story_production_outbox_consumptions`) and all 8 `fn_autopilot_*` RPCs are **absent** from production.
+Note: `ResearchHandoffRecord` persistence introduced in PR #179 is stored inside `NewsroomPersistedState` JSON (`researchHandoffs`) and requires **no new database migration**.
 
-## 2. Why Autopilot Is Incompatible With Current Production
+## 2. Controlled Reconciliation Plan, Risks & Rollback Implications
 
-- Current `TopicAutopilot` Supabase persistence expects `story_production_*` tables and `fn_autopilot_*` RPCs introduced in migrations `036`–`038`.
-- Attempting to run autopilot Supabase persistence against `mskyhaunnlwtwvsqcmav` today will fail closed with missing relation/function errors.
-- Meanwhile, the core newsroom ingestion (`observations`, `story_clusters`, `signals`, `alerts`, `coverage_gaps`, `archived_artifacts`, `pipeline_metrics`) operates on the `001`–`033` schema and `public.radar_*` tables.
-
-## 3. Recommended Controlled Reconciliation Sequence
-
-1. **Snapshot & Preflight:** Take a full Supabase backup/snapshot of `mskyhaunnlwtwvsqcmav` before any DDL.
-2. **Apply `origin/main` security migrations (`034`, `035`) first:** Verify zero drift against `supabase_migrations.schema_migrations` (`001`–`033`).
-3. **Merge & Apply Issue #156 hardened migrations (`036`–`038`):** Only after Issue #156 staging validation completes and PR approval is granted, apply `036_story_production_runs.sql`, `037_story_production_runs_auth_hardening.sql`, and `038_autopilot_outbox_fencing.sql` in order.
-4. **Verify:** Run `npm run test:migration` parity checks (RLS, `SECURITY DEFINER`, pinned `search_path`, and table/RPC presence) before enabling `AUTOPILOT_STATE_PROVIDER=supabase` in production.
-
-## 4. Guardrails
-
-- **No production migrations were executed in this remediation.**
-- **No production data, secrets, or Vercel cron configurations were modified.**
+1. **Pre-Migration Backup:** Create a Supabase PITR/manual snapshot of `mskyhaunnlwtwvsqcmav` before any DDL.
+2. **Apply `034` -> `035` (Security Hardening):**
+   - *Dependencies:* `033` already applied.
+   - *Risk:* Low–Medium (tightens RPC permissions and RLS `search_path`; verify service-role callers still have required grants).
+   - *Rollback:* Restore from snapshot or revert specific `REVOKE`/`GRANT`/`ALTER FUNCTION ... SET search_path` statements in a forward corrective migration.
+3. **Apply `036` (and `037`–`038` only after Issue #156 merges):**
+   - *Dependencies:* `035` applied and Issue #156 staging validation passed.
+   - *Risk:* Medium if `036` is applied without `037`–`038` while `AUTOPILOT_STATE_PROVIDER=supabase` is enabled. Keep `AUTOPILOT_STATE_PROVIDER` disabled/memory until `036`–`038` are all applied.
+   - *Rollback:* Drop `newsroom.story_production_*` tables/functions in reverse order (`038` -> `037` -> `036`) if autopilot is not yet live, or restore snapshot.
+4. **Post-Migration Verification:** Run `npm run test:migration` and `scripts/security/staging-preflight.ts` against staging first, then verify `supabase_migrations.schema_migrations` parity on production.
