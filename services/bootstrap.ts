@@ -6,6 +6,8 @@ import { getStories, getTopics, getEntities, getTimelines, getFixes, getInvestig
 import { apiStoryToCanonical, apiTopicToCanonical, apiEntityToCanonical, apiTimelineToCanonical, apiFixToCanonical, apiInvestigationToCanonical } from '@/lib/bootstrap';
 import { seedDatasets } from '@/lib/datasets/seed-data';
 import { extractProblems } from '@/lib/problem-helpers';
+import { ensureNewsroomResearchBridgeInitialized } from '@/services/intelligence/newsroom/research-wiring';
+import { registerNewsroomJobs } from '@/lib/jobs/jobs/newsroom-jobs';
 
 export async function bootstrapServices(): Promise<Services> {
   try { return getServices(); } catch {}
@@ -30,5 +32,7 @@ export async function bootstrapServices(): Promise<Services> {
   const services = initDefaultServices(stories, topics, entities, timelines, fixes, seedDatasets, [], investigations);
   const problems = extractProblems(fixes);
   services.search.rebuild(stories, topics, entities, timelines, fixes, seedDatasets, problems);
+  ensureNewsroomResearchBridgeInitialized();
+  registerNewsroomJobs();
   return services;
 }

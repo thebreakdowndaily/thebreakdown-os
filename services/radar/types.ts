@@ -256,14 +256,27 @@ export interface RadarPipelineRunRecord {
   generatedAt: string;
   cycleDurationMs: number;
   sourcesConsidered: number;
+  totalConfiguredSources?: number;
+  enabledSources?: number;
+  approvedAndActiveSources?: number;
+  skippedProposedSources?: number;
+  sourcesRequiringEditorialApproval?: Array<{
+    id: string;
+    name: string;
+    approvalStatus: string;
+  }>;
   sourcesPolled: number;
+  skippedUnapproved?: number;
+  archiveFailures?: number;
   successful: number;
+  successfulContentExtractions?: number;
   failed: number;
   newArtifacts: number;
   changedArtifacts: number;
   unchanged: number;
   eventsOrSignalsCreated: number;
-  status: 'running' | 'completed' | 'failed';
+  status: 'running' | 'completed' | 'failed' | 'blocked';
+  operationalBlocker?: string;
   error?: string;
   medianDetectionLatencyMs?: number | null;
   p90DetectionLatencyMs?: number | null;

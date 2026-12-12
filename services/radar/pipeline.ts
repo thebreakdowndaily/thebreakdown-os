@@ -59,6 +59,7 @@ export interface RadarPipelineOptions {
   alertDispatcher?: AlertDispatcher;
   evidenceVault?: EvidenceVaultService;
   forceAllSources?: boolean; // Override scheduler (e.g. for testing)
+  allowUnapprovedSources?: boolean; // Explicit test/sandbox opt-in; production enforces APPROVED/ACTIVE
   lockTtlMs?: number;        // Default 120,000ms (2 minutes)
 }
 
@@ -75,6 +76,7 @@ export class RadarPipeline {
   private lifecycleImpactAnalyzer = new ImpactAnalyzer();
   private alertDispatcher: AlertDispatcher;
   private evidenceVault?: EvidenceVaultService;
+  private allowUnapprovedSources: boolean;
   private isInitialized = false;
 
   constructor(
@@ -87,6 +89,7 @@ export class RadarPipeline {
     this.healthMonitor = new RadarSourceHealthMonitor(this.repository);
     this.alertDispatcher = options?.alertDispatcher || createAlertDispatcher();
     this.evidenceVault = options?.evidenceVault;
+    this.allowUnapprovedSources = options?.allowUnapprovedSources ?? false;
   }
 
   /**
@@ -184,6 +187,7 @@ export class RadarPipeline {
     }
 
     let sourcesPolled = 0;
+    let archiveFailures = 0;
     let successful = 0;
     let failed = 0;
     let newArtifacts = 0;
@@ -193,9 +197,83 @@ export class RadarPipeline {
     const latencyRecords: number[] = [];
 
     try {
-      // 2. Source Scheduling & Eligibility
+      // 2. Source Scheduling & Eligibility (enforce editorial approval unless explicitly opted in for tests)
       const healthMap = this.healthMonitor.getHealthMap();
-      const activeSources = this.sources.filter((s) => s.enabled);
+      const enabledSources = this.sources.filter((s) => s.enabled);
+      const activeSources = this.allowUnapprovedSources
+        ? enabledSources
+        : enabledSources.filter(
+            (s) => s.approvalStatus === 'APPROVED' || s.approvalStatus === 'ACTIVE'
+          );
+      const unapprovedSources = enabledSources.filter(
+        (s) => !activeSources.includes(s)
+      );
+      const skippedUnapproved = unapprovedSources.length;
+      const sourcesRequiringEditorialApproval = unapprovedSources.map((s) => ({
+        id: s.id,
+        name: s.name,
+        approvalStatus: s.approvalStatus ?? 'PROPOSED',
+      }));
+
+      if (skippedUnapproved > 0) {
+        console.warn(
+          JSON.stringify({
+            event: 'radar_unapproved_sources_skipped',
+            skippedUnapproved,
+            totalEnabled: enabledSources.length,
+            approvedAndActive: activeSources.length,
+          })
+        );
+      }
+
+      if (activeSources.length === 0) {
+        const blocker =
+          `ZERO_ELIGIBLE_SOURCES: ${this.sources.length} configured, ${enabledSources.length} enabled, ` +
+          `0 approved/active (${skippedUnapproved} proposed sources require editorial approval).`;
+        console.error(
+          JSON.stringify({
+            event: 'radar_operational_blocker',
+            blocker,
+            totalConfiguredSources: this.sources.length,
+            enabledSources: enabledSources.length,
+            approvedAndActiveSources: 0,
+            skippedProposedSources: skippedUnapproved,
+          })
+        );
+        const blockedRecord: RadarPipelineRunRecord = {
+          id: runId,
+          generatedAt: new Date().toISOString(),
+          cycleDurationMs: Date.now() - cycleStart,
+          sourcesConsidered: this.sources.length,
+          totalConfiguredSources: this.sources.length,
+          enabledSources: enabledSources.length,
+          approvedAndActiveSources: 0,
+          skippedProposedSources: skippedUnapproved,
+          sourcesRequiringEditorialApproval,
+          sourcesPolled: 0,
+          skippedUnapproved,
+          archiveFailures: 0,
+          successful: 0,
+          successfulContentExtractions: 0,
+          failed: 0,
+          newArtifacts: 0,
+          changedArtifacts: 0,
+          unchanged: 0,
+          eventsOrSignalsCreated: 0,
+          status: 'blocked',
+          operationalBlocker: blocker,
+          error: blocker,
+          medianDetectionLatencyMs: null,
+          p90DetectionLatencyMs: null,
+        };
+        await this.repository.recordPipelineRun(blockedRecord);
+        return {
+          ...blockedRecord,
+          runId,
+          sourceFailureRate: 0,
+          duplicateRate: 0,
+        };
+      }
       const { dueSources } = SourceScheduler.getDueSources(activeSources, healthMap, new Date());
 
       const sourcesToPoll = options?.forceAll ? activeSources : dueSources;
@@ -215,7 +293,7 @@ export class RadarPipeline {
             failed++;
             this.healthMonitor.recordFailure(
               source.id,
-              result.httpStatus || 500,
+              result.httpStatus,
               result.errors.join('; '),
               undefined,
               source
@@ -344,6 +422,7 @@ export class RadarPipeline {
               } catch (vaultErr) {
                 console.error('[RadarPipeline] Evidence Vault preservation notice (fail-safe):', vaultErr);
                 archivalState = 'archive_failed';
+                archiveFailures++;
               }
             }
 
@@ -514,8 +593,16 @@ export class RadarPipeline {
         generatedAt: new Date().toISOString(),
         cycleDurationMs,
         sourcesConsidered: this.sources.length,
+        totalConfiguredSources: this.sources.length,
+        enabledSources: enabledSources.length,
+        approvedAndActiveSources: activeSources.length,
+        skippedProposedSources: skippedUnapproved,
+        sourcesRequiringEditorialApproval,
         sourcesPolled,
+        skippedUnapproved,
+        archiveFailures,
         successful,
+        successfulContentExtractions: successful,
         failed,
         newArtifacts,
         changedArtifacts,
