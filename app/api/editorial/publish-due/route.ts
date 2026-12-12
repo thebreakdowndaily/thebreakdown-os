@@ -11,11 +11,10 @@
  * by a shared secret. Without the correct Bearer token, all requests
  * are rejected with 401.
  *
- * DEPLOYMENT NOTE: This project deploys to Cloudflare Workers via
- * OpenNext/wrangler. Vercel cron jobs (vercel.json) do NOT fire on
- * Cloudflare. For autonomous publishing, a Cloudflare Cron Worker
- * trigger or equivalent must be configured separately. See deployment
- * blocker note in the final report.
+ * RUNTIME NOTE: This Next.js endpoint runs on the application's production host.
+ * The optional Cloudflare Cron Worker dispatches here; this endpoint remains the
+ * sole authority for publication. Use the separate read-only preflight route for
+ * connectivity checks. Never call this live endpoint as a health probe.
  */
 
 import { NextRequest, NextResponse } from 'next/server';
@@ -45,15 +44,17 @@ export async function GET(request: NextRequest) {
   try {
     const results = await validateAndPublishDueStories();
 
-    const published = results.filter(r => r.passed);
-    const blocked = results.filter(r => !r.passed);
+    const gatePassed = results.filter(r => r.passed).length;
+    const blocked = results.filter(r => !r.passed).length;
 
     return NextResponse.json({
       ok: true,
+      mode: 'live',
+      dryRun: false,
       timestamp: new Date().toISOString(),
       totalChecked: results.length,
-      published: published.length,
-      blocked: blocked.length,
+      gatePassed,
+      blocked,
       results: results.map(r => ({
         storyId: r.storyId,
         passed: r.passed,
