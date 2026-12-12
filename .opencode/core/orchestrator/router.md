@@ -264,7 +264,23 @@ Daemon agents are non-blocking. They do not block story pipelines. They share th
 
 ---
 
-### Part 4: Edge Cases
+### Part 4: Cross-Functional Workforce Routing
+
+The story router remains responsible for newsroom workflows. Requests that concern organisation-wide operations are routed through the explicit `/workforce` command and the workflow registry; they must not be forced through the story pipeline.
+
+| Request | Workflow | Primary agents |
+|---|---|---|
+| Weekly business / operating review | `business-weekly-review` | audience-insights → finance-cfo → membership-revenue → business-operations → chief-of-staff |
+| Audience / reader insights | `audience-insights` | audience-insights → audience-growth → chief-of-staff |
+| Membership / subscription | `membership-operations` | reader-support → membership-revenue → finance-cfo → risk-compliance → chief-of-staff |
+| Institution / partnership | `partnerships-development` | partnerships → product-strategy → finance-cfo → risk-compliance → chief-of-staff |
+| Platform health / incident review | `platform-health` | platform-operations → risk-compliance → product-strategy → chief-of-staff |
+
+The Chief of Staff is a coordinator, not a universal writer or action executor. Each specialist produces the shared workforce report contract. If the host cannot dispatch actual separate subagents, execute sequentially and disclose that mode.
+
+**Side-effect boundary:** new business/platform workflows are analysis- and proposal-only. No outbound communication, publication, payment/refund, contract/grant submission, deployment, migration, production data change, secret change or permission change is allowed from an agent. Human approvals and the canonical application controls remain mandatory.
+
+### Part 5: Edge Cases
 
 | Scenario | Behavior |
 |----------|----------|

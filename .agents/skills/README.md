@@ -40,3 +40,15 @@ Ponytail is subordinate to the root `AGENTS.md` and `docs/editorial/editorial-co
 - Keep material factual claims connected to traceable source records.
 - Do not log into Instagram, scrape at scale, publish, schedule, like, follow, comment, message, or alter account settings.
 - A successful editorial audit means ready for human approval, never approved to publish.
+
+
+## Cross-functional workforce orchestration
+
+The `workforce-orchestration` skill coordinates the specialist agents in the cross-functional workforce registry.
+
+- Skill entry: [`workforce-orchestration/SKILL.md`](workforce-orchestration/SKILL.md)
+- Agent directory: [`../agents.md`](../agents.md)
+- OpenCode command: [`/workforce`](../../.opencode/commands/workforce.md)
+- Architecture, permission matrix and rollout gates: [Agent Workforce Architecture](../../../docs/architecture/agent-workforce-architecture.md)
+
+The definitions and workflows are configured, but a native production LLM executor is not activated by these files. Use a compatible agent host and verify its subagent, persistence and approval capabilities before enabling unattended work. All consequential external actions remain human-approved.

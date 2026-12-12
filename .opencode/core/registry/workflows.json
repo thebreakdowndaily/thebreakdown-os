@@ -65,5 +65,35 @@
     "triggers": ["change_detected", "monitor", "update", "republish", "story-update"],
     "description": "Minimal update workflow — reuses verified data, re-runs visuals/website/publishing",
     "source": "monitoring-agent"
+  },
+  {
+    "id": "business-weekly-review",
+    "file": ".opencode/workflows/business-weekly-review.yaml",
+    "triggers": ["business review","weekly review","finance","operating review","run the company"],
+    "description": "Cross-functional weekly review of audience, finance, membership and operations"
+  },
+  {
+    "id": "audience-insights",
+    "file": ".opencode/workflows/audience-insights.yaml",
+    "triggers": ["audience","readers","reader analytics","traffic insights","newsletter insights","growth experiment"],
+    "description": "Privacy-safe reader analytics and audience growth experiments"
+  },
+  {
+    "id": "membership-operations",
+    "file": ".opencode/workflows/membership-operations.yaml",
+    "triggers": ["membership","subscription","renewal","churn","reader revenue"],
+    "description": "Membership value, reader support, retention and unit economics"
+  },
+  {
+    "id": "partnerships-development",
+    "file": ".opencode/workflows/partnerships-development.yaml",
+    "triggers": ["partnership","institution","university","library","licensing","institutional research"],
+    "description": "Sourced institutional opportunities and non-binding commercial proposals"
+  },
+  {
+    "id": "platform-health",
+    "file": ".opencode/workflows/platform-health.yaml",
+    "triggers": ["platform health","incident","uptime","deployment health","security review"],
+    "description": "Evidence-backed platform reliability and risk review"
   }
 ]
