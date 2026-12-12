@@ -71,7 +71,7 @@ export async function saveStoryAction(cmsStory: CMSStory) {
     await services.stories.saveStory(decision.updatedStory!, { publicationToken: decision.publicationToken });
     executePostPublicationEffects(decision.updatedStory!, principal, decision.gateResult);
 
-    revalidateTag('stories');
+    revalidateTag('stories', 'max');
     revalidatePath('/');
     revalidatePath('/stories');
     revalidatePath(`/story/${decision.updatedStory!.slug}`);
@@ -86,7 +86,7 @@ export async function saveStoryAction(cmsStory: CMSStory) {
 
   await services.stories.saveStory(updatedStory);
 
-  revalidateTag('stories');
+  revalidateTag('stories', 'max');
   revalidatePath('/');
   revalidatePath('/stories');
   revalidatePath(`/story/${updatedStory.slug}`);

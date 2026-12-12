@@ -2,9 +2,6 @@ const path = require('path');
 
 /** @type {import('next').NextConfig} */
 const nextConfig = {
-  eslint: {
-    ignoreDuringBuilds: true,
-  },
   reactStrictMode: true,
   outputFileTracingRoot: path.resolve(__dirname),
   serverExternalPackages: ['pg', 'pg-connection-string'],
@@ -53,7 +50,7 @@ const nextConfig = {
   },
 };
 
-const { withSentryConfig } = require('@sentry/nextjs');
+const { withSentryConfig } = require('@sentry/nextjs/config');
 
 nextConfig.redirects = async () => [
   {

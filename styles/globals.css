@@ -10,9 +10,9 @@
  */
 
 @import '../design-system/tokens.css';
+@import './print.css';
 
 @tailwind base;
-@import './print.css';
 @tailwind components;
 @tailwind utilities;
 
