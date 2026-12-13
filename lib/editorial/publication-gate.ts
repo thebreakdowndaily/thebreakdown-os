@@ -22,7 +22,6 @@
 import type { Story, StoryStatus } from '@/types/canonical';
 import type { GateCheck, PublicationGateResult, PublicationGateInput } from '@/types/editorial-calendar';
 import {
-  evaluateGoldStandardPass,
   validateGoldStandardAuditRecord,
   type GoldStandardAuditRecord,
 } from './gold-standard-review';
