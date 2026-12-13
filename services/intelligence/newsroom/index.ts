@@ -33,7 +33,9 @@ import {
   NewsroomPersistedState,
   NewsroomStateRepository,
   NewsroomPersistenceError,
+  ResearchHandoffRecord,
 } from './persistence/state';
+import type { ResearchBridgeOutcome } from '../research/newsroom-bridge';
 import { createNewsroomStateRepository } from './persistence';
 
 import { computeNewsroomScorecard } from './scorecard-service';
@@ -85,7 +87,9 @@ export class NewsroomIntelligenceCore {
    *
    * Governing document: docs/research/source-governance.md
    */
-  private researchBridge: ((signal: NewsroomSignal) => void | Promise<void>) | null = null;
+  private researchBridge: ((signal: NewsroomSignal) => void | ResearchBridgeOutcome | Promise<void | ResearchBridgeOutcome>) | null = null;
+  private researchHandoffs: Map<string, ResearchHandoffRecord> = new Map();
+  private activeResearchFlush: Promise<ResearchHandoffRecord[]> | null = null;
 
   private clusters: Map<string, StoryCluster> = new Map();
   private observations: Map<string, NewsroomObservation> = new Map();
@@ -256,6 +260,10 @@ export class NewsroomIntelligenceCore {
     for (const s of state.signals) this.signals.set(s.id, s);
     this.gaps.clear();
     for (const g of state.gaps) this.gaps.set(g.id, g);
+    this.researchHandoffs.clear();
+    for (const h of state.researchHandoffs ?? []) {
+      this.researchHandoffs.set(h.idempotencyKey, h);
+    }
 
     this.alertEngine.restore(state.alerts, state.engine);
     beatRoutingService.restore({
@@ -308,6 +316,7 @@ export class NewsroomIntelligenceCore {
       fatigue: beatRoutingService.snapshot().fatigue,
       sourceReputations: this.workflowService.snapshotReputations(),
       engine: this.alertEngine.snapshotEngine(),
+      researchHandoffs: Array.from(this.researchHandoffs.values()),
     };
   }
 
@@ -450,13 +459,9 @@ export class NewsroomIntelligenceCore {
       contradictions.length > 0
     );
 
-    // Offer the signal to the research bridge (gated internally; fire-and-forget).
+    // Enqueue durable, idempotent research handoff tied to signal + cluster version.
     if (this.researchBridge) {
-      try {
-        void this.researchBridge(signal);
-      } catch (err) {
-        console.error('[NewsroomIntelligenceCore] research bridge error:', err);
-      }
+      this.enqueueResearchHandoff(signal, cluster);
     }
 
     this.persist();
@@ -465,12 +470,125 @@ export class NewsroomIntelligenceCore {
 
   // ── Research bridge (News Intelligence → RIE) ─────────────────────────────
 
+  private computeClusterVersion(signal: NewsroomSignal, cluster?: StoryCluster): string {
+    const obsCount = cluster?.observationIds.length ?? 0;
+    const updatedAt = cluster?.lastUpdatedAt ?? signal.lastUpdatedAt;
+    return `${signal.clusterId}:v${obsCount}:${signal.priority}:${signal.lifecycleState}:${updatedAt}`;
+  }
+
+  private enqueueResearchHandoff(
+    signal: NewsroomSignal,
+    cluster?: StoryCluster,
+    versionSuffix?: string
+  ): ResearchHandoffRecord {
+    const baseVersion = this.computeClusterVersion(signal, cluster);
+    const clusterVersion = versionSuffix ? `${baseVersion}:${versionSuffix}` : baseVersion;
+    const idempotencyKey = `${signal.id}::${clusterVersion}`;
+
+    const existing = this.researchHandoffs.get(idempotencyKey);
+    if (existing) {
+      return existing;
+    }
+
+    const record: ResearchHandoffRecord = {
+      idempotencyKey,
+      signalId: signal.id,
+      clusterId: signal.clusterId,
+      clusterVersion,
+      status: 'pending',
+      attempts: 0,
+      enqueuedAt: new Date().toISOString(),
+    };
+    this.researchHandoffs.set(idempotencyKey, record);
+    return record;
+  }
+
+  public getResearchHandoffs(): ResearchHandoffRecord[] {
+    this.enforceReadiness();
+    return Array.from(this.researchHandoffs.values());
+  }
+
+  /**
+   * Deterministically executes all pending (and optionally failed/interrupted)
+   * research handoffs before returning, persisting outcomes and errors.
+   */
+  public async flushResearchHandoffsAsync(opts?: {
+    includeFailed?: boolean;
+  }): Promise<ResearchHandoffRecord[]> {
+    this.enforceReadiness();
+    if (!this.researchBridge) return [];
+    if (this.activeResearchFlush) {
+      return this.activeResearchFlush;
+    }
+
+    const runFlush = async (): Promise<ResearchHandoffRecord[]> => {
+      const processed: ResearchHandoffRecord[] = [];
+      const includeFailed = opts?.includeFailed ?? false;
+
+      for (const record of Array.from(this.researchHandoffs.values())) {
+        const isActionable =
+          record.status === 'pending' ||
+          record.status === 'running' ||
+          (includeFailed && record.status === 'failed');
+
+        if (!isActionable) continue;
+
+        const signal = this.signals.get(record.signalId);
+        if (!signal) {
+          record.status = 'failed';
+          record.errorMessage = `Signal ${record.signalId} not found in authoritative state.`;
+          record.lastAttemptAt = new Date().toISOString();
+          processed.push(record);
+          continue;
+        }
+
+        record.status = 'running';
+        record.attempts += 1;
+        record.lastAttemptAt = new Date().toISOString();
+
+        try {
+          const outcome = await this.researchBridge!(signal);
+          if (outcome && typeof outcome === 'object' && 'status' in outcome) {
+            record.status = outcome.status;
+            record.projectId = outcome.projectId;
+            record.runId = outcome.runId;
+            record.claimsGenerated = outcome.claimsGenerated;
+            record.evidenceLinksCount = outcome.evidenceLinksCount;
+            record.reason = outcome.reason;
+            record.errorMessage = outcome.errorMessage;
+          } else {
+            record.status = 'completed';
+          }
+          record.completedAt = new Date().toISOString();
+        } catch (err) {
+          record.status = 'failed';
+          record.errorMessage = err instanceof Error ? err.message : String(err);
+        }
+
+        this.researchHandoffs.set(record.idempotencyKey, record);
+        processed.push(record);
+      }
+
+      if (processed.length > 0) {
+        await this.persistAsync();
+      }
+      return processed;
+    };
+
+    this.activeResearchFlush = runFlush().finally(() => {
+      this.activeResearchFlush = null;
+    });
+    return this.activeResearchFlush;
+  }
+
   /** Registers (or clears) the gated News Intelligence → Research bridge. */
-  public setResearchBridge(handler: ((signal: NewsroomSignal) => void | Promise<void>) | null): void {
+  public setResearchBridge(
+    handler: ((signal: NewsroomSignal) => void | ResearchBridgeOutcome | Promise<void | ResearchBridgeOutcome>) | null
+  ): void {
     this.researchBridge = handler;
   }
 
-  public getResearchBridge(): ((signal: NewsroomSignal) => void | Promise<void>) | null {
+  public getResearchBridge(): ((signal: NewsroomSignal) => void | ResearchBridgeOutcome | Promise<void | ResearchBridgeOutcome>) | null {
     return this.researchBridge;
   }
 
@@ -674,13 +792,11 @@ export class NewsroomIntelligenceCore {
       throw persistErr;
     }
 
-    // If human editor explicitly promoted signal to research, trigger the bridge
+    // If human editor explicitly promoted signal to research, enqueue & await durable handoff
     if (payload.action === 'PROMOTE_TO_RESEARCH' && this.researchBridge) {
-      try {
-        void this.researchBridge(updated);
-      } catch (err) {
-        console.error('[NewsroomIntelligenceCore] research bridge promotion error:', err);
-      }
+      const cluster = updated.clusterId ? this.clusters.get(updated.clusterId) : undefined;
+      this.enqueueResearchHandoff(updated, cluster, `promote:${updated.lastUpdatedAt}`);
+      await this.flushResearchHandoffsAsync();
     }
 
     // Bridge human verification into radar latency measurement
@@ -750,13 +866,11 @@ export class NewsroomIntelligenceCore {
     const updated = this.workflowService.applyAction(signal, payload);
     this.signals.set(updated.id, updated);
 
-    // If human editor explicitly promoted signal to research, trigger the bridge
+    // If human editor explicitly promoted signal to research, enqueue durable handoff
     if (payload.action === 'PROMOTE_TO_RESEARCH' && this.researchBridge) {
-      try {
-        void this.researchBridge(updated);
-      } catch (err) {
-        console.error('[NewsroomIntelligenceCore] research bridge promotion error:', err);
-      }
+      const cluster = updated.clusterId ? this.clusters.get(updated.clusterId) : undefined;
+      this.enqueueResearchHandoff(updated, cluster, `promote:${updated.lastUpdatedAt}`);
+      void this.flushResearchHandoffsAsync();
     }
 
     // Bridge human verification into radar latency measurement
@@ -1005,6 +1119,7 @@ export class NewsroomIntelligenceCore {
     this.claims.clear();
     this.signals.clear();
     this.gaps.clear();
+    this.researchHandoffs.clear();
     this.alertEngine.clear();
     EditorialCalibrationService.clear();
     beatRoutingService.clear();
