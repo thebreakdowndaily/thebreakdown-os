@@ -52,6 +52,9 @@ export default {
             duration: Date.now() - startTime,
             failedChecks: failure.failedChecks,
           }));
+          throw new Error(
+            'Canonical scheduled publishing preflight failed: ' + failure.failedChecks.join(', '),
+          );
         } else {
           console.log(JSON.stringify({
             event: 'editorial.publish_due.preflight.complete',
@@ -63,6 +66,20 @@ export default {
           }));
         }
         return;
+      }
+
+      // Dispatch-level failures use the sentinel story ID and canonical_* check names.
+      // Editorial gate failures for real story IDs are expected blocked outcomes, not Worker failures.
+      const dispatchFailure = results.find(
+        (result) =>
+          result.storyId === 'unknown' &&
+          result.failedChecks.some((check) => check.startsWith('canonical_')),
+      );
+      if (dispatchFailure) {
+        throw new Error(
+          'Canonical scheduled publishing dispatch failed: ' +
+            dispatchFailure.failedChecks.join(', '),
+        );
       }
 
       const gatePassed = results.filter((result) => result.passed).length;
@@ -91,6 +108,8 @@ export default {
         duration: Date.now() - startTime,
         error: error instanceof Error ? error.message : String(error),
       }));
+      // A rejected scheduled() promise is recorded as a failed Cron invocation.
+      throw error;
     }
   },
 
