@@ -68,6 +68,7 @@ unit_tests:
     - install
   script:
     - npm run test
+    - npx vitest run tests/scheduled-publish-dispatch.test.ts
 
 accessibility:
   stage: accessibility
