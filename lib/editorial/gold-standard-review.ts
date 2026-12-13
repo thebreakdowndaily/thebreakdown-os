@@ -454,15 +454,21 @@ export function validateGoldStandardAuditRecord(
       continue;
     }
 
-    // Validate auditor role if provided or enforce allowed roles
-    if (phase.auditorRole && typeof phase.auditorRole === 'string') {
-      const normalizedRole = phase.auditorRole.trim().toLowerCase();
-      if (!config.allowedRoles.includes(normalizedRole)) {
-        violations.push(
-          `Phase ${config.phaseId} (${config.phaseName}) auditor role "${phase.auditorRole}" is not authorized. Allowed: ${config.allowedRoles.join(', ')}.`
-        );
-        continue;
-      }
+    // A passed phase must declare an allowed role. Missing role data must not
+    // silently satisfy a publication gate.
+    if (!phase.auditorRole || typeof phase.auditorRole !== 'string' || phase.auditorRole.trim().length === 0) {
+      violations.push(
+        `Phase ${config.phaseId} (${config.phaseName}) is missing required auditor role (auditorRole).`
+      );
+      continue;
+    }
+
+    const normalizedRole = phase.auditorRole.trim().toLowerCase();
+    if (!config.allowedRoles.includes(normalizedRole)) {
+      violations.push(
+        `Phase ${config.phaseId} (${config.phaseName}) auditor role "${phase.auditorRole}" is not authorized. Allowed: ${config.allowedRoles.join(', ')}.`
+      );
+      continue;
     }
 
     // Validate reviewer independence
@@ -523,31 +529,8 @@ export function evaluateGoldStandardPass(
   record: GoldStandardAuditRecord,
   story?: Story
 ): boolean {
-  if (story) {
-    const res = validateGoldStandardAuditRecord(record, story);
-    return res.valid;
-  }
-
-  // Fallback to internal phase check if no story context is provided
-  if (!record || !record.phases) return false;
-  const p = record.phases;
-  const allPhases = [
-    p.phase1ExpertReview,
-    p.phase2ReaderReview,
-    p.phase3EvidenceAudit,
-    p.phase4BiasAudit,
-    p.phase5VisualAudit,
-    p.phase6KnowledgeDensityAudit,
-    p.phase7DefensibilityAudit,
-  ];
-
-  const allPassed = allPhases.every(
-    phase =>
-      phase &&
-      phase.passed === true &&
-      typeof phase.blockingIssuesCount === 'number' &&
-      phase.blockingIssuesCount === 0
-  );
-
-  return allPassed;
+  // A record without its target story cannot prove story identity or content
+  // fingerprint binding. Never fall back to caller-supplied phase summary flags.
+  if (!story) return false;
+  return validateGoldStandardAuditRecord(record, story).valid;
 }
