@@ -292,11 +292,11 @@ describe('scheduled publish canonical dispatch contract', () => {
     const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
     const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
 
-    await scheduledWorker.scheduled(
+    await expect(scheduledWorker.scheduled(
       { cron: '0 * * * *', scheduledTime: NOW.getTime() } as never,
       { APP_URL, CRON_SECRET } as never,
       {} as never,
-    );
+    )).rejects.toThrow('Canonical scheduled publishing preflight failed: canonical_dispatch_response');
 
     const failureLine = errorSpy.mock.calls
       .map(([line]) => String(line))
@@ -310,6 +310,27 @@ describe('scheduled publish canonical dispatch contract', () => {
       failedChecks: ['canonical_dispatch_response'],
     });
     expect(logSpy.mock.calls.some(([line]) => String(line).includes('"event":"editorial.publish_due.preflight.complete"'))).toBe(false);
+  });
+
+  it('worker logs and rejects live canonical dispatch failures so Cron records an exception', async () => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue(new Response('unavailable', { status: 503 })));
+    const errorSpy = vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(scheduledWorker.scheduled(
+      { cron: '0 * * * *', scheduledTime: NOW.getTime() } as never,
+      { APP_URL, CRON_SECRET, DRY_RUN: 'false' } as never,
+      {} as never,
+    )).rejects.toThrow('Canonical scheduled publishing dispatch failed: canonical_dispatch_response');
+
+    const failureLine = errorSpy.mock.calls
+      .map(([line]) => String(line))
+      .find((line) => String(line).includes('"event":"editorial.publish_due.failed"'));
+
+    expect(failureLine).toBeDefined();
+    expect(JSON.parse(failureLine as string)).toMatchObject({
+      event: 'editorial.publish_due.failed',
+      error: 'Canonical scheduled publishing dispatch failed: canonical_dispatch_response',
+    });
   });
 
   it('worker logs the canonical summary shape without dereferencing missing checks arrays', async () => {
