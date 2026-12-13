@@ -43,6 +43,11 @@ function mergeStates(
     fatigue: local.fatigue,
     sourceReputations: local.sourceReputations,
     engine: local.engine,
+    researchHandoffs: mergeById(
+      local.researchHandoffs ?? [],
+      remote.researchHandoffs ?? [],
+      (h) => h.idempotencyKey
+    ),
   };
 }
 
