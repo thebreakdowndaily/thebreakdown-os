@@ -1,0 +1,60 @@
+name: Partnerships Development
+version: "1.0"
+description: "Qualify institutional opportunities and prepare non-binding proposals."
+
+inputs:
+  required:
+    - target_sector_or_list
+    - approved_capabilities
+  optional:
+    - existing_partnership_pipeline
+    - delivery_costs_or_unknown
+
+steps:
+  - id: opportunity_map
+    agent: partnerships-agent
+    required: true
+    timeout: 180
+    retries: 1
+    output: workforce-report.schema.json
+
+  - id: product_fit
+    agent: product-strategy-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [opportunity_map]
+
+  - id: commercial_review
+    agent: finance-cfo-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [product_fit]
+
+  - id: risk_review
+    agent: risk-compliance-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [opportunity_map, product_fit, commercial_review]
+
+  - id: decision_memo
+    agent: chief-of-staff-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [opportunity_map, product_fit, commercial_review, risk_review]
+
+quality:
+  no_outbound_contact: true
+  no_contract_commitment: true
+  editorial_firewall_required: true
+  external_actions_allowed: false
+
+on_success:
+  publish: false
