@@ -1,0 +1,61 @@
+name: Membership Operations
+version: "1.0"
+description: "Review membership value, reader support, pricing, retention and unit economics without changing billing."
+
+inputs:
+  required:
+    - reporting_period
+    - membership_data_or_unknown
+    - finance_records_or_unknown
+  optional:
+    - reader_feedback
+    - current_membership_terms
+
+steps:
+  - id: reader_feedback
+    agent: reader-support-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+
+  - id: membership_review
+    agent: membership-revenue-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [reader_feedback]
+
+  - id: unit_economics
+    agent: finance-cfo-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [membership_review]
+
+  - id: risk_review
+    agent: risk-compliance-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [membership_review, unit_economics]
+
+  - id: decision_memo
+    agent: chief-of-staff-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [reader_feedback, membership_review, unit_economics, risk_review]
+
+quality:
+  no_billing_side_effects: true
+  tax_classification_requires_ca: true
+  editorial_independence_required: true
+  external_actions_allowed: false
+
+on_success:
+  publish: false

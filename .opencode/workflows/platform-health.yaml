@@ -1,0 +1,53 @@
+name: Platform Health
+version: "1.0"
+description: "Review production, CI, security and reliability evidence; produce a human-owned remediation queue."
+
+inputs:
+  required:
+    - reporting_period
+    - ci_deployment_incident_evidence_or_unknown
+  optional:
+    - security_scan_results
+    - service_health_snapshot
+    - open_incidents
+
+steps:
+  - id: platform_review
+    agent: platform-operations-agent
+    required: true
+    timeout: 180
+    retries: 1
+    output: workforce-report.schema.json
+
+  - id: risk_review
+    agent: risk-compliance-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [platform_review]
+
+  - id: product_impact
+    agent: product-strategy-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [platform_review, risk_review]
+
+  - id: decision_memo
+    agent: chief-of-staff-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [platform_review, risk_review, product_impact]
+
+quality:
+  evidence_required_for_status_claims: true
+  no_production_mutations: true
+  incident_escalation_required: true
+  external_actions_allowed: false
+
+on_success:
+  publish: false
