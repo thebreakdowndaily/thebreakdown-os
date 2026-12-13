@@ -2,7 +2,7 @@
  * SEC-003 Adversarial RPC Authorization Verification Suite
  *
  * Uses disposable EmbeddedPostgres across production baseline migrations (001..033)
- * and proposed migration 034_sec003_rpc_authorization_hardening.sql to verify:
+ * and proposed migrations 034/035 to verify:
  * 1. Pre-remediation exposure on public.increment_rate_limit(text, integer, integer).
  * 2. Exact 57-policy allowlist scoping (0 {public} role-helper policies remain).
  * 3. Post-remediation denial of anon & PUBLIC EXECUTE on all 7 functions.
@@ -263,6 +263,25 @@ async function main() {
     await client.query(mig034);
     assert(true, 'Applied 034_sec003_rpc_authorization_hardening.sql cleanly');
 
+    // Apply 035 on the same production baseline to verify identity self-RLS and search-path hardening.
+    const mig035 = fs.readFileSync(path.join(migrationsDir, '035_sec004_sec006_search_path_and_identity_rls.sql'), 'utf8');
+    await client.query(mig035);
+    assert(true, 'Applied 035_sec004_sec006_search_path_and_identity_rls.sql cleanly');
+
+    const identityPolicyCounts = await client.query(`
+      SELECT tablename, count(*)::int AS policy_count
+      FROM pg_policies
+      WHERE schemaname = 'identity'
+        AND tablename IN ('follows', 'reader_profiles', 'reading_history')
+        AND policyname LIKE 'self_%'
+      GROUP BY tablename
+      ORDER BY tablename;
+    `);
+    assert(
+      identityPolicyCounts.rows.length === 3 && identityPolicyCounts.rows.every((r) => r.policy_count === 4),
+      'Migration 035 creates four self-owned CRUD policies on each identity table'
+    );
+
     // 1. Verify all 57 allowlisted policies converted to {authenticated}, 0 {public} role-helper policies remain, and 2 pre-existing {authenticated} policies unchanged
     const remPubRes = await client.query(`
       SELECT count(*)::int AS cnt
@@ -356,6 +375,10 @@ async function main() {
     await client.query(`INSERT INTO identity.users (id, email, name) VALUES ($1, 'rep@test.local', 'Rep'), ($2, 'ed@test.local', 'Ed'), ($3, 'own@test.local', 'Own')`, [reporterId, editorId, ownerId]);
     await client.query(`INSERT INTO public.user_roles (user_id, role, status) VALUES ($1, 'reporter', 'active'), ($2, 'editor', 'active'), ($3, 'owner', 'active')`, [reporterId, editorId, ownerId]);
 
+    await client.query(`INSERT INTO identity.follows (user_id, entity_name) VALUES ($1, 'Reporter follow'), ($2, 'Editor follow'), ($3, 'Owner follow')`, [reporterId, editorId, ownerId]);
+    await client.query(`INSERT INTO identity.reader_profiles (user_id, bio) VALUES ($1, 'Reporter profile'), ($2, 'Editor profile'), ($3, 'Owner profile')`, [reporterId, editorId, ownerId]);
+    await client.query(`INSERT INTO identity.reading_history (user_id, story_slug, story_title, progress) VALUES ($1, 'reporter-story', 'Reporter story', 0.25), ($2, 'editor-story', 'Editor story', 0.5), ($3, 'owner-story', 'Owner story', 0.75)`, [reporterId, editorId, ownerId]);
+
     // 4a. Pattern A: Anonymous public-read policies continue to work; drafts and internal tables remain hidden; anon writes denied
     await client.query('BEGIN');
     await client.query('SET LOCAL role anon');
@@ -369,9 +392,13 @@ async function main() {
     const obsRes = await client.query(`SELECT id FROM public.ai_visibility_observations`);
     const urRes = await client.query(`SELECT user_id FROM public.user_roles`);
     const iuRes = await client.query(`SELECT id FROM identity.users`);
+    const anonFollows = await client.query(`SELECT user_id FROM identity.follows`);
+    const anonProfiles = await client.query(`SELECT user_id FROM identity.reader_profiles`);
+    const anonHistory = await client.query(`SELECT user_id FROM identity.reading_history`);
     assert(sRes.rows.length === 1 && sRes.rows[0].slug === 'pub-story', 'Anon reads only published stories (drafts excluded)');
     assert(eRes.rows.length === 1 && tRes.rows.length === 1 && tlRes.rows.length === 1 && fRes.rows.length === 1 && dRes.rows.length === 1 && mRes.rows.length === 1, 'Anon public-read works across entities, topics, timelines, fixes, datasets, media_items');
     assert(obsRes.rows.length === 0 && urRes.rows.length === 0 && iuRes.rows.length === 0, 'Anon sees 0 rows on staff-only/self-only tables (ai_visibility_observations, user_roles, identity.users)');
+    assert(anonFollows.rows.length === 0 && anonProfiles.rows.length === 0 && anonHistory.rows.length === 0, 'Anon sees no private follows, reader profiles, or reading history after migration 035');
     await client.query('COMMIT');
 
     await expectError(client, 'anon', `INSERT INTO public.stories (slug, title, status) VALUES ('x', 'X', 'draft')`, 'Anon INSERT on stories denied');
@@ -386,13 +413,26 @@ async function main() {
     const repObs = await client.query(`SELECT id FROM public.ai_visibility_observations`);
     const repSelf = await client.query(`SELECT id FROM identity.users`);
     const repRoles = await client.query(`SELECT role FROM public.user_roles`);
+    const repFollows = await client.query(`SELECT entity_name FROM identity.follows`);
+    const repProfiles = await client.query(`SELECT bio FROM identity.reader_profiles`);
+    const repHistory = await client.query(`SELECT story_slug FROM identity.reading_history`);
     assert(repStories.rows.length === 2, 'Authenticated reporter reads all stories (including draft) via staff_read_all_stories');
     assert(repObs.rows.length === 1, 'Authenticated reporter reads ai_visibility_observations via staff_read_geo_observations');
     assert(repSelf.rows.length === 1 && repSelf.rows[0].id === reporterId, 'Authenticated reporter reads only own identity.users row');
     assert(repRoles.rows.length === 1 && repRoles.rows[0].role === 'reporter', 'Authenticated reporter reads only own user_roles row');
+    assert(repFollows.rows.length === 1 && repFollows.rows[0].entity_name === 'Reporter follow', 'Authenticated reporter reads only own follows row');
+    assert(repProfiles.rows.length === 1 && repProfiles.rows[0].bio === 'Reporter profile', 'Authenticated reporter reads only own reader profile');
+    assert(repHistory.rows.length === 1 && repHistory.rows[0].story_slug === 'reporter-story', 'Authenticated reporter reads only own reading history');
     await client.query('COMMIT');
 
     await expectError(client, 'authenticated', `INSERT INTO public.entities (slug, name, type) VALUES ('e2', 'E2', 'person')`, 'Authenticated reporter denied editor_insert_entities', { sub: reporterId });
+    await expectError(client, 'authenticated', `INSERT INTO identity.follows (user_id, entity_name) VALUES ('33333333-3333-4333-8333-333333333333', 'spoofed editor follow')`, "Authenticated reporter cannot create another user's follow row", { sub: reporterId });
+    await client.query('BEGIN');
+    await client.query('SET LOCAL role authenticated');
+    await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: reporterId })]);
+    const crossUserUpdate = await client.query(`UPDATE identity.reader_profiles SET bio = 'spoofed' WHERE user_id = $1`, [editorId]);
+    assert(crossUserUpdate.rowCount === 0, "Authenticated reporter cannot update another user's reader profile");
+    await client.query('ROLLBACK');
     await client.query('BEGIN');
     await client.query('SET LOCAL role authenticated');
     await client.query("SELECT set_config('request.jwt.claims', $1, true)", [JSON.stringify({ sub: reporterId })]);
@@ -510,6 +550,27 @@ async function main() {
     );
     for (const row of spRes.rows) {
       assert(row.cfg.includes(expectedSp[row.proname]), `${row.proname}: proconfig matches (${expectedSp[row.proname]})`);
+    }
+
+
+    // 6. SEC-004/SEC-006 regression: migration 035 must pin all mutable search paths.
+    const sec004Paths = await client.query(`
+      SELECT p.proname, p.proconfig
+      FROM pg_proc p JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE (n.nspname = 'public' AND p.proname IN ('set_updated_at','bump_story_version','enforce_completed_protocol_for_not_found','enforce_story_publication_invariants'))
+         OR (n.nspname = 'newsroom' AND p.proname = 'prevent_archived_artifact_mutation')
+      ORDER BY n.nspname, p.proname;
+    `);
+    const expectedSec004 = new Map<string, string>([
+      ['set_updated_at', 'search_path=pg_catalog, public, pg_temp'],
+      ['bump_story_version', 'search_path=pg_catalog, public, pg_temp'],
+      ['enforce_completed_protocol_for_not_found', 'search_path=pg_catalog, public, pg_temp'],
+      ['enforce_story_publication_invariants', 'search_path=pg_catalog, public, pg_temp'],
+      ['prevent_archived_artifact_mutation', 'search_path=pg_catalog, newsroom, pg_temp'],
+    ]);
+    assert(sec004Paths.rows.length === expectedSec004.size, 'Migration 035 hardens all five mutable search_path functions');
+    for (const row of sec004Paths.rows) {
+      assert(row.proconfig?.[0] === expectedSec004.get(row.proname), `${row.proname}: exact SEC-004 search_path`);
     }
 
     console.log(`\nSummary: ${passed} passed, ${failed} failed`);
