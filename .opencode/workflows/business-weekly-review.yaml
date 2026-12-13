@@ -1,0 +1,62 @@
+name: Business Weekly Review
+version: "1.0"
+description: "Evidence-backed weekly review of audience, reader revenue, finance, operations and priorities."
+
+inputs:
+  required:
+    - reporting_period
+    - analytics_snapshot_or_unknown
+    - finance_records_or_unknown
+  optional:
+    - membership_cohort_report
+    - operating_plan
+    - approved_priorities
+
+steps:
+  - id: audience
+    agent: audience-insights-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+
+  - id: finance
+    agent: finance-cfo-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [audience]
+
+  - id: membership
+    agent: membership-revenue-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [audience, finance]
+
+  - id: operations
+    agent: business-operations-agent
+    required: true
+    timeout: 120
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [finance, membership]
+
+  - id: decision_memo
+    agent: chief-of-staff-agent
+    required: true
+    timeout: 90
+    retries: 1
+    output: workforce-report.schema.json
+    depends_on: [audience, finance, membership, operations]
+
+quality:
+  provenance_required: true
+  unknowns_must_remain_unknown: true
+  external_actions_allowed: false
+  financial_values_require_source_status: true
+
+on_success:
+  publish: false

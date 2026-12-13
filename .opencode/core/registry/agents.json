@@ -222,5 +222,104 @@
             "share",
             "bookmark"
         ]
+    },
+    {
+        "id":  "chief-of-staff-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/chief-of-staff-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "business-operations-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/business-operations-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "finance-cfo-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/finance-cfo-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "audience-insights-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/audience-insights-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "audience-growth-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/audience-growth-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "membership-revenue-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/membership-revenue-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "partnerships-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/partnerships-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "product-strategy-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/product-strategy-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "reader-support-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/reader-support-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "risk-compliance-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/risk-compliance-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
+    },
+    {
+        "id":  "platform-operations-agent",
+        "version":  "1.0",
+        "prompt":  ".opencode/agents/platform-operations-agent.md",
+        "output":  "workforce-report.schema.json",
+        "timeout":  120,
+        "retries":  1,
+        "required":  false
     }
 ]
