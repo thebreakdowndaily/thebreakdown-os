@@ -659,10 +659,20 @@ export async function triageReaderCorrection(
     }
 
     const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
-    await invalidatePublicStoryCaches({
-      slug: record.storySlug,
-      includeCorrectionsPage: true,
-    });
+    try {
+      await invalidatePublicStoryCaches({
+        slug: record.storySlug,
+        includeCorrectionsPage: true,
+      });
+    } catch (invalidationError) {
+      // The correction record and public projection have already been updated.
+      // Preserve successful triage semantics; stale pages expire through the ISR TTL.
+      console.error('[CorrectionsService] Post-publication cache invalidation failed:', {
+        correctionId: record.id,
+        storySlug: record.storySlug,
+        error: invalidationError instanceof Error ? invalidationError.message : String(invalidationError),
+      });
+    }
   }
 
   try {
