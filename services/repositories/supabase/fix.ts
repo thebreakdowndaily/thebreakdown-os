@@ -5,7 +5,7 @@ import type { FixService } from '../../interfaces/fix';
 import {
   PUBLIC_CACHE_TAGS,
   PUBLIC_CACHE_TTL_SECONDS,
-  invalidateTaxonomyCache,
+  invalidateTaxonomyCacheBestEffort,
   withPublicCache,
 } from '@/lib/cache/revalidation';
 
@@ -13,17 +13,6 @@ type FixRow = TypedDatabase['public']['Tables']['fixes']['Row'];
 type FixInsert = TypedDatabase['public']['Tables']['fixes']['Insert'];
 
 function sb() { return getSupabaseClient().from('fixes'); }
-
-async function invalidateFixCacheBestEffort(slug?: string): Promise<void> {
-  try {
-    await invalidateTaxonomyCache('fixes', slug);
-  } catch (error) {
-    console.error('[SupabaseFixRepository] Cache invalidation failed after committed mutation:', {
-      slug,
-      error: error instanceof Error ? error.message : String(error),
-    });
-  }
-}
 
 export class SupabaseFixRepository implements FixService {
   async getFixes(params?: APIListParams): Promise<APIResponse<Fix[]>> {
@@ -78,8 +67,8 @@ export class SupabaseFixRepository implements FixService {
     const { data, error } = await sb().upsert(rowFromFix(fix, id)).select('id,slug').single();
     if (error) throw error;
     if (!data) throw new Error('Fix upsert completed without returning a row');
-    await invalidateFixCacheBestEffort(data.slug || fix.slug);
-    return fix;
+    await invalidateTaxonomyCacheBestEffort('fixes', data.slug || fix.slug, 'fix upsert');
+    return { ...fix, id, slug: data.slug || fix.slug };
   }
 
   async deleteFix(id: string) {
@@ -88,7 +77,7 @@ export class SupabaseFixRepository implements FixService {
 
     const { error } = await sb().delete().eq('id', id);
     if (error) throw error;
-    await invalidateFixCacheBestEffort(existing?.slug || undefined);
+    await invalidateTaxonomyCacheBestEffort('fixes', existing?.slug || undefined, 'fix deletion');
   }
 
   async count() {
