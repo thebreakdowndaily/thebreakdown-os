@@ -12,16 +12,23 @@ test.describe('Homepage Critical Journey', () => {
   });
 
   test('should display navigation and be interactive', async ({ page }) => {
-    // Navigation bar should exist
-    const nav = page.locator('nav').first();
+    const mobileMenuButton = page.locator('button[aria-label="Open navigation menu"]');
+    let nav = page.locator('nav[aria-label="Primary navigation"]');
+
+    if (await mobileMenuButton.isVisible()) {
+      await mobileMenuButton.click();
+      nav = page.locator('nav[aria-label="Mobile navigation"]');
+    }
+
     await expect(nav).toBeVisible();
 
-    // RC-1 editorial nav: Chapters / Explainers / Topics / Data / About
-    await expect(nav.locator('a[href="/series"]')).toBeVisible();
-    await expect(nav.locator('a[href="/fix"]')).toBeVisible();
-    await expect(nav.locator('a[href="/topics"]')).toBeVisible();
-    await expect(nav.locator('a[href="/data"]')).toBeVisible();
-    await expect(nav.locator('a[href="/about"]')).toBeVisible();
+    // Primary editorial navigation links in components/navigation/Navigation.tsx
+    await expect(nav.locator('a[href="/stories"]').first()).toBeVisible();
+    await expect(nav.locator('a[href="/topics"]').first()).toBeVisible();
+    await expect(nav.locator('a[href="/investigations"]').first()).toBeVisible();
+    await expect(nav.locator('a[href="/fix"]').first()).toBeVisible();
+    await expect(nav.locator('a[href="/series"]').first()).toBeVisible();
+    await expect(nav.locator('a[href="/about"]').first()).toBeVisible();
   });
 
   test('should render the hero section with featured content', async ({ page }) => {

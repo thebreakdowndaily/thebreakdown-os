@@ -249,8 +249,10 @@ export default function IntelligenceDashboardView({
 
               <div className="flex justify-between items-center text-xs">
                 <span className="text-gray-400">Overall Clearance:</span>
-                <span className="text-xs bg-emerald-500/20 text-emerald-300 font-mono font-bold px-2 py-0.5 rounded border border-emerald-500/40">
-                  {goldAuditCert.percentage}% PASSED
+                <span className={goldAuditCert.overallPassed
+                  ? 'text-xs bg-emerald-500/20 text-emerald-300 font-mono font-bold px-2 py-0.5 rounded border border-emerald-500/40'
+                  : 'text-xs bg-amber-500/20 text-amber-300 font-mono font-bold px-2 py-0.5 rounded border border-amber-500/40'}>
+                  {goldAuditCert.overallPassed ? `${goldAuditCert.percentage}% PASSED` : `${goldAuditCert.percentage}% AUTOMATED (REVIEW PENDING)`}
                 </span>
               </div>
 
@@ -258,7 +260,9 @@ export default function IntelligenceDashboardView({
                 {goldAuditCert.phases.map((p) => (
                   <div key={p.phaseNumber} className="flex items-center justify-between text-[11px]">
                     <span className="text-gray-300">Phase {p.phaseNumber}: {p.phaseName}</span>
-                    <span className="text-emerald-400 font-mono font-bold">✓ {p.score}/{p.maxScore}</span>
+                    <span className={p.passed ? 'text-emerald-400 font-mono font-bold' : 'text-amber-400 font-mono font-bold'}>
+                      {p.passed ? '✓' : '◷'} {p.score}/{p.maxScore}
+                    </span>
                   </div>
                 ))}
               </div>

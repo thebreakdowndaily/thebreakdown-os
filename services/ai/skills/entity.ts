@@ -5,10 +5,14 @@ import { ENTITY_COPILOT_SYSTEM_PROMPT } from '../prompts/entity';
 import { EntityCopilotContext } from '@/types/canonical';
 
 export class EntitySkill {
+  private getAiClient: () => AIClient;
+
   constructor(
-    private aiClient: AIClient,
+    aiClient: AIClient | (() => AIClient),
     private validator: GroundingValidator
-  ) {}
+  ) {
+    this.getAiClient = typeof aiClient === 'function' ? aiClient : () => aiClient;
+  }
 
   generateSuggestedQuestions(context: EntityCopilotContext): string[] {
     // Generate context-aware questions
@@ -44,6 +48,6 @@ export class EntitySkill {
 
     // Stream generation. The validator should ideally sit between chunks
     // or validate post-generation in a real system. For now, we stream raw.
-    return this.aiClient.generateStream(messages);
+    return this.getAiClient().generateStream(messages);
   }
 }

@@ -1,5 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { copilot } from '@/services/ai/copilot';
+import { AiProviderConfigError } from '@/services/ai/providers/gemini';
+import { getAIProviderStatus } from '@/services/ai/providers/factory';
 import { EntityCopilotContext } from '@/types/canonical';
 import { rateLimiter } from '@/features/rate-limiting/limiter';
 
@@ -47,6 +49,17 @@ export async function POST(req: NextRequest) {
     return response;
 
   } catch (error: any) {
+    if (error instanceof AiProviderConfigError) {
+      const status = getAIProviderStatus();
+      return NextResponse.json(
+        {
+          error: 'AI_PROVIDER_UNCONFIGURED',
+          message: error.message,
+          missingEnvVars: status.missingEnvVars,
+        },
+        { status: 503 }
+      );
+    }
     console.error('Copilot Route Error:', error);
     return NextResponse.json({ error: error.message || 'Internal Server Error' }, { status: 500 });
   }

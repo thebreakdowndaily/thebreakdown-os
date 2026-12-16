@@ -130,6 +130,7 @@ export type AutopilotOutboxEffectInput = Pick<
 
 export interface TopicAutopilotStore {
   getById(id: string): Promise<StoryProductionRun | undefined>;
+  listRuns?(limit?: number): Promise<StoryProductionRun[]>;
   getByIdempotencyKey(key: string): Promise<StoryProductionRun | undefined>;
   getAuditEvents(runId: string): Promise<AutopilotAuditEvent[]>;
   claimOrCreateRun(
@@ -173,6 +174,13 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
   async getById(id: string): Promise<StoryProductionRun | undefined> {
     const r = this.runs.get(id);
     return r ? { ...r } : undefined;
+  }
+
+  async listRuns(limit = 50): Promise<StoryProductionRun[]> {
+    return Array.from(this.runs.values())
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, limit)
+      .map((r) => ({ ...r }));
   }
 
   async getByIdempotencyKey(key: string, requestedBy?: string): Promise<StoryProductionRun | undefined> {
@@ -627,6 +635,13 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     return this.readState().outbox.filter((e) => e.status === 'dead_letter').slice(0, limit);
   }
 
+  async listRuns(limit = 50): Promise<StoryProductionRun[]> {
+    return this.readState()
+      .runs.slice()
+      .sort((a, b) => Date.parse(b.updatedAt) - Date.parse(a.updatedAt))
+      .slice(0, limit);
+  }
+
   async requeueOutboxEffect(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
     const state = this.readState();
     const entry = state.outbox.find((e) => e.id === effectId && (e.status === 'dead_letter' || e.status === 'failed'));
@@ -762,6 +777,17 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       .maybeSingle();
     if (error) throw new AutopilotPersistenceError(`getById failed: ${error.message}`);
     return data ? rowToRun(data as DbRunRow) : undefined;
+  }
+
+  async listRuns(limit = 50): Promise<StoryProductionRun[]> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .from('story_production_runs')
+      .select('*')
+      .order('updated_at', { ascending: false })
+      .limit(limit);
+    if (error) throw new AutopilotPersistenceError(`listRuns failed: ${error.message}`);
+    return (data ?? []).map((r) => rowToRun(r as DbRunRow));
   }
 
   async getByIdempotencyKey(key: string, requestedBy?: string): Promise<StoryProductionRun | undefined> {
@@ -1842,4 +1868,60 @@ export async function approveAndPublishAutopilotRun(
   );
 
   return { run: completedRun, decision };
+}
+
+/**
+ * Cancels an un-published StoryProductionRun with OCC locking and immutable audit logging.
+ * Refuses to cancel runs that are already 'published' or actively mid-save ('publishing').
+ */
+export async function cancelAutopilotRun(
+  runId: string,
+  principal: Principal | null | undefined,
+  store: TopicAutopilotStore,
+  reason = 'Cancelled by editorial operator',
+  now: Date = new Date(),
+): Promise<{ cancelled: boolean; httpStatus: 200 | 401 | 403 | 404 | 409; run?: StoryProductionRun; error?: string }> {
+  if (!principal) {
+    return { cancelled: false, httpStatus: 401, error: 'Authentication required.' };
+  }
+  if (principal.status === 'suspended') {
+    return { cancelled: false, httpStatus: 403, error: 'Account suspended.' };
+  }
+
+  const run = await store.getById(runId);
+  if (!run) {
+    return { cancelled: false, httpStatus: 404, error: `Autopilot run '${runId}' not found.` };
+  }
+
+  if (run.stage === 'published' || run.stage === 'publishing') {
+    return {
+      cancelled: false,
+      httpStatus: 409,
+      run,
+      error: `Cannot cancel autopilot run '${runId}' in stage '${run.stage}'.`,
+    };
+  }
+
+  const updated = await store.transitionRun(
+    run.id,
+    run.version,
+    {
+      stage: 'blocked',
+      approvedBy: principal.userId,
+      approvedDecision: 'rejected',
+      approvedAt: now.toISOString(),
+      lastError: reason,
+    },
+    {
+      runId: run.id,
+      eventType: 'autopilot.cancelled',
+      actorId: principal.userId,
+      fromStage: run.stage,
+      toStage: 'blocked',
+      payload: { reason },
+      createdAt: now.toISOString(),
+    },
+  );
+
+  return { cancelled: true, httpStatus: 200, run: updated };
 }

@@ -27,10 +27,8 @@ test.describe('Story Critical Journey', () => {
     // Scroll down to trigger them
     await page.evaluate(() => window.scrollTo(0, document.body.scrollHeight));
     
-    // We expect a chart container (e.g. svg or specific class) to eventually appear if charts exist
-    // This assumes stories have a block of type chart
-    const chart = page.locator('svg').filter({ hasNotText: 'logo' }); // example heuristics
-    // Just a structural check; pass if chart exists OR if no charts present in this specific story
+    // We expect visible chart SVGs within the article if charts exist (exclude hidden chrome icons)
+    const chart = page.locator('article svg:visible');
     const hasCharts = await chart.count() > 0;
     if (hasCharts) {
       await expect(chart.first()).toBeVisible();

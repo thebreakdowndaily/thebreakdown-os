@@ -9,7 +9,7 @@ import { getPilotCorpusSummary, INITIAL_PILOT_CORPUS } from '../lib/editorial/pi
 import { computePilotOperationalMetrics } from '../lib/editorial/pilot-metrics';
 import { createInitialClaimVersion, createNewClaimVersion } from '../lib/domain/versioning';
 import { transitionEditorialState, EditorialStateRecord } from '../lib/editorial/workflow-state-machine';
-import { createDefaultGoldStandardAudit, evaluateGoldStandardPass } from '../lib/editorial/gold-standard-review';
+import { createDefaultGoldStandardAudit, createValidGoldStandardAudit, evaluateGoldStandardPass } from '../lib/editorial/gold-standard-review';
 import type { Claim } from '../types/canonical';
 
 function runEditorialPilotTests() {
@@ -53,16 +53,28 @@ function runEditorialPilotTests() {
 
   // Test 3: Gold Standard 7-Phase Audit Signoff for Pilot Item
   try {
-    const audit = createDefaultGoldStandardAudit('pilot_story_1');
-    audit.phases.phase1ExpertReview.passed = true;
-    audit.phases.phase2ReaderReview.passed = true;
-    audit.phases.phase3EvidenceAudit.passed = true;
-    audit.phases.phase4BiasAudit.passed = true;
-    audit.phases.phase5VisualAudit.passed = true;
-    audit.phases.phase6KnowledgeDensityAudit.passed = true;
-    audit.phases.phase7DefensibilityAudit.passed = true;
+    const pilotStory = {
+      id: 'pilot_story_1',
+      title: 'Pilot Story',
+      slug: 'pilot-story',
+      summary: 'Pilot story summary',
+      author: 'Pilot Author',
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'Pilot content' }],
+      sources: [],
+      claims: [],
+    } as any;
+    const summaryOnlyAudit = createDefaultGoldStandardAudit('pilot_story_1');
+    summaryOnlyAudit.phases.phase1ExpertReview.passed = true;
+    summaryOnlyAudit.phases.phase2ReaderReview.passed = true;
+    summaryOnlyAudit.phases.phase3EvidenceAudit.passed = true;
+    summaryOnlyAudit.phases.phase4BiasAudit.passed = true;
+    summaryOnlyAudit.phases.phase5VisualAudit.passed = true;
+    summaryOnlyAudit.phases.phase6KnowledgeDensityAudit.passed = true;
+    summaryOnlyAudit.phases.phase7DefensibilityAudit.passed = true;
 
-    assert(evaluateGoldStandardPass(audit) === true, 'Pilot story passes Gold Standard 7-Phase audit');
+    assert(evaluateGoldStandardPass(summaryOnlyAudit) === false, 'Summary-only audit without story context fails closed');
+    const validAudit = createValidGoldStandardAudit(pilotStory);
+    assert(evaluateGoldStandardPass(validAudit, pilotStory) === true, 'Pilot story passes Gold Standard 7-Phase audit');
   } catch (err) {
     console.error('  ✗ FAIL: Gold Standard audit test failed', err);
     failed++;

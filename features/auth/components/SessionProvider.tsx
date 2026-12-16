@@ -63,21 +63,28 @@ export function SessionProvider({ children }: { children: React.ReactNode }) {
 
     if (isDemoMode()) return;
 
-    const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, s) => {
-      if (s?.user) {
-        setUser(mapUser(s.user));
-        setSession({
-          user: mapUser(s.user),
-          session: { id: s.user.id, expiresAt: s.expires_at ? s.expires_at * 1000 : 0 },
-        });
-      } else {
-        setUser(null);
-        setSession(null);
-      }
-      setLoading(false);
-    });
+    try {
+      const { data: { subscription } } = supabase.auth.onAuthStateChange((_event, s) => {
+        if (s?.user) {
+          setUser(mapUser(s.user));
+          setSession({
+            user: mapUser(s.user),
+            session: { id: s.user.id, expiresAt: s.expires_at ? s.expires_at * 1000 : 0 },
+          });
+        } else {
+          setUser(null);
+          setSession(null);
+        }
+        setLoading(false);
+      });
 
-    return () => { subscription.unsubscribe(); };
+      return () => { subscription.unsubscribe(); };
+    } catch {
+      setUser(null);
+      setSession(null);
+      setLoading(false);
+      return undefined;
+    }
   }, [refresh]);
 
   const signOut = useCallback(async () => {

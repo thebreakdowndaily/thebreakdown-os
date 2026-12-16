@@ -1,20 +1,46 @@
+export interface GroundingCheckResult {
+  valid: boolean;
+  violations: string[];
+  sanitizedResponse: string;
+}
+
+/**
+ * Validates AI responses against supplied canonical context to prevent
+ * fabricated URLs, unverified quotations, or unsupported claims.
+ */
 export class GroundingValidator {
-  /**
-   * Validates an AI response against the provided context.
-   * Checks for hallucinations or missing citations.
-   */
+  validateWithReport(response: string, context: Record<string, any>): GroundingCheckResult {
+    const violations: string[] = [];
+    if (!response || typeof response !== 'string' || response.trim().length === 0) {
+      return {
+        valid: false,
+        violations: ['Empty AI response.'],
+        sanitizedResponse: 'No response generated.',
+      };
+    }
+
+    // Extract any URLs cited in the AI output and verify they appear in the context payload
+    const serializedContext = JSON.stringify(context || {}).toLowerCase();
+    const urlMatches = response.match(/https?:\/\/[^\s)\]"'>]+/gi) || [];
+    for (const url of urlMatches) {
+      const normalized = url.replace(/[.,;:]+$/, '').toLowerCase();
+      if (!serializedContext.includes(normalized)) {
+        violations.push(`Ungrounded URL detected in AI output: ${url}`);
+      }
+    }
+
+    return {
+      valid: violations.length === 0,
+      violations,
+      sanitizedResponse: response,
+    };
+  }
+
   validate(response: string, context: Record<string, any>): string {
-    // In a full implementation, this would use an LLM or deterministic
-    // NLP checks to ensure that the response doesn't contain entities
-    // or claims not present in `context`.
-    
-    // For now, we perform a basic safety check and return the response.
-    if (!response) return "No response generated.";
-    
-    // Simple heuristic: Ensure the response contains citations if it makes claims.
-    // E.g., checks for bracketed citations [ ... ]
-    // const hasCitations = /\[(.*?)\]/.test(response);
-    
-    return response;
+    const check = this.validateWithReport(response, context);
+    if (!check.valid) {
+      throw new Error(`Grounding validation failed: ${check.violations.join('; ')}`);
+    }
+    return check.sanitizedResponse;
   }
 }

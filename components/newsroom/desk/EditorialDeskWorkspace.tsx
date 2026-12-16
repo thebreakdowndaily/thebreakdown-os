@@ -13,6 +13,7 @@ import { QueueTabBar } from './QueueTabBar';
 import { DeskSignalCard } from './DeskSignalCard';
 import { ItemDossierView } from './ItemDossierView';
 import { ActionControlDock } from './ActionControlDock';
+import { AutopilotOperationsPanel } from './AutopilotOperationsPanel';
 
 export interface EditorialDeskWorkspaceProps {
   initialSummary?: NewsroomDeskSummary | null;
@@ -613,22 +614,14 @@ export function EditorialDeskWorkspace({
           </section>
         )}
 
-        {/* ── Assignments Pane ────────────────────────────────────────────── */}
+        {/* ── Assignments & Production Runs Pane ───────────────────────────── */}
         {workspaceArea === 'assignments' && (
-           <section style={{ gridColumn: '1 / -1' }}>
-             <p style={{ color: 'var(--color-text-muted)', textAlign: 'center', padding: 'var(--spacing-12)' }}>
-               Your assignments and monitored signals will appear here.
-             </p>
-           </section>
+          <AutopilotOperationsPanel mode="runs" userRole={userRole} />
         )}
 
         {/* ── Diagnostics Pane ────────────────────────────────────────────── */}
         {workspaceArea === 'diagnostics' && (
-           <section style={{ gridColumn: '1 / -1' }}>
-             <p style={{ color: 'var(--color-text-muted)', textAlign: 'center', padding: 'var(--spacing-12)' }}>
-               System diagnostics and telemetry details. Use the metrics cards above for real-time overview.
-             </p>
-           </section>
+          <AutopilotOperationsPanel mode="diagnostics" userRole={userRole} />
         )}
       </div>
 

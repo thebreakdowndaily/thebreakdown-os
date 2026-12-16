@@ -32,17 +32,20 @@ describe('TEST-FOUNDING-CH1: Volume I Chapter 1 Founding Publication (Phase 15A)
     }
   });
 
-  it('TEST-CH1-03: 7-Phase Gold Standard Review Certification', () => {
+  it('TEST-CH1-03: 7-Phase Gold Standard Review Fails Closed Without Authenticated Human Sign-Off', () => {
     const auditCert = GoldStandardAuditService.auditChapter1(CHAPTER_1_PACKAGE);
-    expect(auditCert.overallPassed).toBe(true);
-    expect(auditCert.percentage).toBe(100);
+    expect(auditCert.isAuthenticatedHumanApproval).toBe(false);
+    expect(auditCert.overallPassed).toBe(false);
+    expect(auditCert.auditorId).toBeNull();
+    expect(auditCert.signOffSignature).toBeNull();
     expect(auditCert.phases.length).toBe(7);
 
-    for (const p of auditCert.phases) {
-      expect(p.passed).toBe(true);
-      expect(p.score).toBe(p.maxScore);
+    // Human-gated phases (1, 2, 4, 5, 7) must not be fabricated as passed
+    for (const phaseNum of [1, 2, 4, 5, 7]) {
+      const phase = auditCert.phases.find((p) => p.phaseNumber === phaseNum);
+      expect(phase?.passed).toBe(false);
+      expect(phase?.score).toBe(0);
     }
-    expect(auditCert.signOffSignature).toMatch(/^sig-gold-standard-/);
   });
 
   it('TEST-CH1-04: Canonical Fix Object Linkage & Metadata Projections', () => {

@@ -217,23 +217,29 @@ describe('VS7 — Reader Corrections Pipeline & Errata Transparency', () => {
 
 describe('VS7 — Gold Standard Review & Quality Gate Enforcement', () => {
   it('INV-GSR-01: evaluates 7-Phase Gold Standard review correctly', () => {
-    const audit = createDefaultGoldStandardAudit('story-test-01');
-    expect(audit.overallPassed).toBe(false);
+    const story: Story = {
+      id: 'story-test-01',
+      title: 'Test Story Title',
+      slug: 'story-test-01',
+      summary: 'Test story summary.',
+      author: 'Test Author',
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'Paragraph content.' }],
+      sources: CHAPTER_1_SOURCES,
+      claims: CHAPTER_1_CLAIMS,
+    } as unknown as Story;
 
-    // Mark all 7 phases as passed with 0 blocking issues
-    audit.phases.phase1ExpertReview.passed = true;
-    audit.phases.phase2ReaderReview.passed = true;
-    audit.phases.phase3EvidenceAudit.passed = true;
-    audit.phases.phase4BiasAudit.passed = true;
-    audit.phases.phase5VisualAudit.passed = true;
-    audit.phases.phase6KnowledgeDensityAudit.passed = true;
-    audit.phases.phase7DefensibilityAudit.passed = true;
+    const defaultAudit = createDefaultGoldStandardAudit(story.id);
+    expect(defaultAudit.overallPassed).toBe(false);
+    expect(evaluateGoldStandardPass(defaultAudit)).toBe(false);
+    expect(evaluateGoldStandardPass(defaultAudit, story)).toBe(false);
 
-    expect(evaluateGoldStandardPass(audit)).toBe(true);
+    const validAudit = createValidGoldStandardAudit(story);
+    expect(evaluateGoldStandardPass(validAudit)).toBe(false);
+    expect(evaluateGoldStandardPass(validAudit, story)).toBe(true);
 
     // If any phase has a blocking issue, overall fails
-    audit.phases.phase3EvidenceAudit.blockingIssuesCount = 1;
-    expect(evaluateGoldStandardPass(audit)).toBe(false);
+    validAudit.phases.phase3EvidenceAudit.blockingIssuesCount = 1;
+    expect(evaluateGoldStandardPass(validAudit, story)).toBe(false);
   });
 
   it('INV-GSR-02: publication gate enforces evidence, source, and claim completeness', () => {
