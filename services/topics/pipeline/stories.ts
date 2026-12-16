@@ -1,11 +1,11 @@
-import type { Topic, Story } from '@/types/canonical';
+import type { Topic, StorySummary } from '@/types/canonical';
 import type { KnowledgeTopic, TopicAggregator } from './builder';
 import { getServices } from '@/services/registry';
 import { canPubliclyViewStory, storyPublicationContext } from '@/lib/story/publication';
 
 const FALLBACK_PUBLIC_STORY_PAGE_SIZE = 100;
 
-async function loadPublicStoriesForTopic(topic: Topic): Promise<Story[]> {
+async function loadPublicStoriesForTopic(topic: Topic): Promise<StorySummary[]> {
   const storyService = getServices().stories;
 
   // Supabase production reads should use a database relationship filter.
@@ -15,16 +15,20 @@ async function loadPublicStoriesForTopic(topic: Topic): Promise<Story[]> {
     return data;
   }
 
-  const firstPage = await storyService.getPublicStories({
+  const fetchPage = storyService.getPublicStorySummaries
+    ? (p: { page: number; pageSize: number }) => storyService.getPublicStorySummaries(p)
+    : (p: { page: number; pageSize: number }) => storyService.getPublicStories(p);
+
+  const firstPage = await fetchPage({
     page: 1,
     pageSize: FALLBACK_PUBLIC_STORY_PAGE_SIZE,
   });
-  const stories = [...firstPage.data];
+  const stories: StorySummary[] = [...firstPage.data];
   const total = firstPage.meta?.total ?? firstPage.data.length;
   const pageCount = Math.ceil(total / FALLBACK_PUBLIC_STORY_PAGE_SIZE);
 
   for (let page = 2; page <= pageCount; page += 1) {
-    const nextPage = await storyService.getPublicStories({
+    const nextPage = await fetchPage({
       page,
       pageSize: FALLBACK_PUBLIC_STORY_PAGE_SIZE,
     });
@@ -48,7 +52,7 @@ export class StoryAggregator implements TopicAggregator {
     ]);
     const topicRefs = new Set([topic.id, topic.slug]);
 
-    const stories = publicStories.filter((story: Story) => {
+    const stories = publicStories.filter((story: StorySummary) => {
       if (!canPubliclyViewStory(storyPublicationContext(story))) return false;
 
       const matchesStoredReference =
@@ -68,13 +72,13 @@ export class StoryAggregator implements TopicAggregator {
 
     // Important: High impact level
     const important = uniqueStories.filter(
-      (story: Story) => story.impactLevel === 'critical' || story.impactLevel === 'high',
+      (story: StorySummary) => story.impactLevel === 'critical' || story.impactLevel === 'high',
     );
 
     // Highest Evidence: score >= 90
     const highestEvidence = uniqueStories
-      .filter((story: Story) => story.evidenceScore >= 90)
-      .sort((a: Story, b: Story) => b.evidenceScore - a.evidenceScore);
+      .filter((story: StorySummary) => story.evidenceScore >= 90)
+      .sort((a: StorySummary, b: StorySummary) => b.evidenceScore - a.evidenceScore);
 
     // Trending: recent + high impact (proxy for trending)
     const trending = latest.slice(0, 5).filter((story) => story.impactLevel !== 'low');
@@ -83,7 +87,7 @@ export class StoryAggregator implements TopicAggregator {
     const oneYearAgo = new Date();
     oneYearAgo.setFullYear(oneYearAgo.getFullYear() - 1);
     const historical = uniqueStories.filter(
-      (story: Story) => new Date(story.publishedAt) < oneYearAgo,
+      (story: StorySummary) => new Date(story.publishedAt) < oneYearAgo,
     );
 
     // Recommended: Editor's pick or highly scored

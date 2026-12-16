@@ -18,6 +18,6 @@ export async function GET(request: NextRequest) {
   };
 
   const services = bootstrapServices({ publicOnly: true });
-  const result = await services.stories.getPublicStories(params);
+  const result = await services.stories.getPublicStorySummaries(params);
   return NextResponse.json(result);
 }

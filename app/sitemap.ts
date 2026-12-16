@@ -8,7 +8,7 @@ export default async function sitemap(): Promise<MetadataRoute.Sitemap> {
   const services = await bootstrapServices();
 
   const [storiesRes, entitiesRes, topicsRes, fixesRes] = await Promise.all([
-    services.stories.getPublicStories({ pageSize: 100 }),
+    services.stories.getPublicStorySummaries({ pageSize: 100 }),
     services.entities.getEntities({ pageSize: 100 }),
     services.topics.getTopics({ pageSize: 100 }),
     services.fixes.getFixes({ pageSize: 100 }),

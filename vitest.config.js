@@ -198,6 +198,7 @@ module.exports = {
       'tests/image-intelligence/image-contract-regression.test.ts',
       'tests/topic-autopilot.test.ts',
       'tests/scheduled-publish-dispatch.test.ts',
+      'tests/supabase-egress-optimization.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

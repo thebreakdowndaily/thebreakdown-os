@@ -1,4 +1,4 @@
-import type { Story, Topic } from '@/types/canonical';
+import type { Story, StorySummary, Topic } from '@/types/canonical';
 import { canPubliclyViewStory, storyPublicationContext } from '@/lib/story/publication';
 
 export interface PublicTopicStoryPreview {
@@ -21,7 +21,7 @@ export interface PublicTopicSummary {
  */
 export function buildPublicTopicSummaries(
   topics: Topic[],
-  stories: Story[],
+  stories: (Story | StorySummary)[],
 ): Map<string, PublicTopicSummary> {
   const publicStories = stories.filter((story) =>
     canPubliclyViewStory(storyPublicationContext(story)),
@@ -36,7 +36,7 @@ export function buildPublicTopicSummaries(
     ]);
     const topicIdentity = new Set([topic.id, topic.slug]);
 
-    const relatedById = new Map<string, Story>();
+    const relatedById = new Map<string, Story | StorySummary>();
     for (const story of publicStories) {
       const matchesTopicSide =
         topicStoryRefs.has(story.id) || topicStoryRefs.has(story.slug);

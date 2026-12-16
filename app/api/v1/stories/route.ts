@@ -16,7 +16,9 @@ export async function GET(request: NextRequest) {
     search: searchParams.get('search') || undefined,
   };
 
-  const result = await repo.getPublicStories(params);
+  const result = repo.getPublicStorySummaries
+    ? await repo.getPublicStorySummaries(params)
+    : await repo.getPublicStories(params);
   return NextResponse.json(result);
 }
 

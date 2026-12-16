@@ -1,4 +1,4 @@
-import type { Story, Topic, APIListParams, APIResponse } from '@/types/canonical';
+import type { Story, StorySummary, Topic, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
 import type { StoryService } from '../../interfaces/story';
 import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
@@ -9,6 +9,23 @@ import type { EvidenceVaultService } from '@/services/intelligence/evidence-vaul
 import { getServiceClient } from '@/supabase/client';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const DEFAULT_PAGE_SIZE = 20;
+const MAX_PAGE_SIZE = 100;
+
+/**
+ * Projected column list for story summaries/lists.
+ * Excludes large JSONB columns (blocks, claims, sources, timeline, faq, charts, gold_standard_audit)
+ * to avoid transferring ~443 KB per list request when only metadata/card fields are needed.
+ */
+export const STORY_SUMMARY_COLUMNS =
+  'id, slug, title, headline, summary, category, status, hero_image, hero_image_alt, hero_image_is_decorative, author, evidence_score, reading_time, published_at, created_at, updated_at, updated_by, tags, is_test_artifact, related_topic_ids';
+
+export function normalizePagination(params?: APIListParams): { page: number; pageSize: number } {
+  const page = Math.max(1, params?.page ?? 1);
+  const requested = params?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const pageSize = Math.min(Math.max(1, requested), MAX_PAGE_SIZE);
+  return { page, pageSize };
+}
 
 function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
@@ -31,14 +48,29 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
+    const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select('*', { count: 'exact' });
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
-    if (params?.page && params?.pageSize) {
-      query = query.range((params.page - 1) * params.pageSize, params.page * params.pageSize - 1);
-    }
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
     const { data, count, error } = await query.order('published_at', { ascending: false });
     if (error) throw error;
-    return { data: (data || []).map(rowToStory), meta: { total: count || 0, page: params?.page || 1, pageSize: params?.pageSize || (data?.length || 0) } };
+    return {
+      data: (data || []).map(rowToStory),
+      meta: { total: count || 0, page, pageSize },
+    };
+  }
+
+  async getStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map(rowToStorySummary),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
   async getStory(id: string, options?: { client?: any }) {
@@ -56,6 +88,10 @@ export class SupabaseStoryRepository implements StoryService {
     const { data, error } = await client.from('stories').select('*').eq('slug', slug).single();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? rowToStory(data) : undefined;
+  }
+
+  async getStoryDetailBySlug(slug: string, options?: { client?: any }) {
+    return this.getStoryBySlug(slug, options);
   }
 
   async saveStory(story: Story, options?: { publicationToken?: string; client?: any }) {
@@ -132,6 +168,7 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
+    const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select('*', { count: 'exact' });
     const now = new Date().toISOString();
     query = query
@@ -139,27 +176,44 @@ export class SupabaseStoryRepository implements StoryService {
       .eq('is_test_artifact', false)
       .lte('published_at', now);
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
-    if (params?.page && params?.pageSize) {
-      query = query.range((params.page - 1) * params.pageSize, params.page * params.pageSize - 1);
-    }
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
     const { data, count, error } = await query.order('published_at', { ascending: false });
     if (error) throw error;
-    return { data: (data || []).map(rowToStory), meta: { total: count || 0, page: params?.page || 1, pageSize: params?.pageSize || (data?.length || 0) } };
+    return {
+      data: (data || []).map(rowToStory),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
+  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
+    const now = new Date().toISOString();
+    query = query
+      .eq('status', 'published')
+      .eq('is_test_artifact', false)
+      .lte('published_at', now);
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map(rowToStorySummary),
+      meta: { total: count || 0, page, pageSize },
+    };
+  }
 
   /**
-   * Fetch only public stories connected to this topic by explicit canonical
-   * references. Each database request is paginated; unrelated public stories
-   * are never scanned by the topic-page path.
+   * Fetch only public story summaries connected to this topic by explicit canonical
+   * references. Each database request is paginated and excludes heavy JSONB blobs.
    */
   async getPublicStoriesForTopic(
     topic: Pick<Topic, 'id' | 'slug' | 'storyIds' | 'featuredStoryIds'>,
-  ): Promise<APIResponse<Story[]>> {
+  ): Promise<APIResponse<StorySummary[]>> {
     const now = new Date().toISOString();
     const buildPublicQuery = () => db()
       .from('stories')
-      .select('*', { count: 'exact' })
+      .select(STORY_SUMMARY_COLUMNS, { count: 'exact' })
       .eq('status', 'published')
       .eq('is_test_artifact', false)
       .lte('published_at', now)
@@ -185,9 +239,9 @@ export class SupabaseStoryRepository implements StoryService {
 
     const readAllPages = async (
       makeQuery: () => ReturnType<typeof buildPublicQuery>,
-    ): Promise<Story[]> => {
+    ): Promise<StorySummary[]> => {
       const pageSize = 250;
-      const stories: Story[] = [];
+      const stories: StorySummary[] = [];
       let page = 0;
 
       while (true) {
@@ -195,7 +249,7 @@ export class SupabaseStoryRepository implements StoryService {
         const { data, count, error } = await makeQuery().range(start, start + pageSize - 1);
         if (error) throw error;
 
-        const rows = (data ?? []).map(rowToStory);
+        const rows = (data ?? []).map(rowToStorySummary);
         stories.push(...rows);
         if (
           rows.length < pageSize ||
@@ -210,7 +264,7 @@ export class SupabaseStoryRepository implements StoryService {
     };
 
     const results = await Promise.all(queryFactories.map(readAllPages));
-    const uniqueStories = new Map<string, Story>();
+    const uniqueStories = new Map<string, StorySummary>();
     for (const story of results.flat()) uniqueStories.set(story.id, story);
     const data = [...uniqueStories.values()].sort(
       (left, right) => Date.parse(right.publishedAt) - Date.parse(left.publishedAt),
@@ -227,6 +281,58 @@ export class SupabaseStoryRepository implements StoryService {
     if (!story || story.isTestArtifact) return undefined;
     return isPubliclyPublished(storyPublicationContext(story)) ? story : undefined;
   }
+}
+
+export type StorySummaryRow = Pick<
+  import('@/supabase/client').TypedDatabase['public']['Tables']['stories']['Row'],
+  | 'id'
+  | 'slug'
+  | 'title'
+  | 'headline'
+  | 'summary'
+  | 'category'
+  | 'status'
+  | 'hero_image'
+  | 'hero_image_alt'
+  | 'hero_image_is_decorative'
+  | 'author'
+  | 'evidence_score'
+  | 'reading_time'
+  | 'published_at'
+  | 'created_at'
+  | 'updated_at'
+  | 'updated_by'
+  | 'tags'
+  | 'related_topic_ids'
+> & { is_test_artifact?: boolean | null };
+
+export function rowToStorySummary(row: StorySummaryRow): StorySummary {
+  return {
+    id: row.id,
+    slug: row.slug,
+    title: row.title,
+    headline: row.headline || row.title,
+    summary: row.summary || '',
+    heroImage: row.hero_image || '',
+    heroImageAlt: row.hero_image_alt || undefined,
+    heroImageIsDecorative: row.hero_image_is_decorative || undefined,
+    author: row.author || '',
+    category: row.category || '',
+    status: (row.status as import('@/types/canonical').StoryStatus) || 'draft',
+    publicationStatus: (['draft', 'review', 'scheduled', 'published', 'archived', 'superseded'].includes(row.status)
+      ? row.status as import('@/types/canonical').PublicationStatus
+      : 'draft'),
+    isTestArtifact: row.is_test_artifact ?? false,
+    storyType: 'standard' as import('@/types/canonical').StoryType,
+    evidenceScore: row.evidence_score || 0,
+    readingTime: row.reading_time || 0,
+    publishedAt: row.published_at || '',
+    createdAt: row.created_at,
+    updatedAt: row.updated_at,
+    updatedBy: row.updated_by || undefined,
+    tags: row.tags || [],
+    relatedTopicIds: row.related_topic_ids || [],
+  };
 }
 
 function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Tables']['stories']['Row']): Story {

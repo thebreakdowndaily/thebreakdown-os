@@ -2,7 +2,7 @@ import type { Story, DashboardStats, ActivityEntry } from '@/types/canonical';
 import type { Services } from '@/services/registry';
 
 export async function buildCMSDashboard(services: Services): Promise<DashboardStats> {
-  const stories = (await services.stories.getStories({ pageSize: 100 })).data;
+  const stories = (await services.stories.getStorySummaries({ pageSize: 100 })).data;
   const topics = (await services.topics.getTopics()).data;
   const entities = (await services.entities.getEntities()).data;
   const timelines = (await services.timelines.getTimelines()).data;

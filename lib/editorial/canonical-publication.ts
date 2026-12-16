@@ -303,17 +303,22 @@ export function executePostPublicationEffects(
     console.error('[CanonicalPublication] Failed to publish event:', err);
   }
 
-  // 2. Invalidate Next.js ISR caches dynamically (server-safe boundary)
+  // 2. Best-effort asynchronous Next.js ISR cache invalidation (not a durable retry queue;
+  // publication has already committed above, so failures are logged structurally without failing the HTTP response)
   void (async () => {
     try {
-      const { revalidatePath } = await import('next/cache');
-      revalidatePath('/');
-      revalidatePath('/stories');
-      if (story.slug) {
-        revalidatePath(`/story/${story.slug}`);
-      }
-    } catch {
-      // In test runners or worker contexts, revalidatePath may not be available
+      const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+      await invalidatePublicStoryCaches({
+        slug: story.slug,
+        relatedTopicIds: story.relatedTopicIds,
+        category: story.category,
+      });
+    } catch (err) {
+      console.error('[CanonicalPublication] Post-publication cache invalidation failed:', {
+        storyId: story.id,
+        slug: story.slug,
+        error: err instanceof Error ? err.message : String(err),
+      });
     }
   })();
 }

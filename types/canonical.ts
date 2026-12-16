@@ -120,6 +120,24 @@ export type VerificationState =
 /** Canonical reading mode — replaces both Tier (quick/standard/deep) and ReadingDepth (explorer/scholar/researcher). */
 export type ReadingMode = 'quick' | 'standard' | 'deep';
 
+/**
+ * Lightweight story projection for list views, homepage cards, topic directories,
+ * sitemaps, feeds, and CMS overview tables. Explicitly omits large JSONB fields
+ * (blocks, sources, claims, timeline, faq, charts, goldStandardAudit).
+ */
+export type StorySummary = Omit<
+  Story,
+  | 'blocks'
+  | 'sources'
+  | 'claims'
+  | 'timeline'
+  | 'faq'
+  | 'charts'
+  | 'relatedStoryIds'
+  | 'relatedEntityIds'
+  | 'goldStandardAudit'
+>;
+
 export interface Story {
   isTestArtifact?: boolean;
   version?: number;
@@ -1078,12 +1096,12 @@ export interface TOCItem {
 export interface TopicTerminalViewModel {
   topic: Topic;
   storyGroups: {
-    latest: Story[];
-    important: Story[];
-    highestEvidence: Story[];
-    trending: Story[];
-    historical: Story[];
-    recommended: Story[];
+    latest: (Story | StorySummary)[];
+    important: (Story | StorySummary)[];
+    highestEvidence: (Story | StorySummary)[];
+    trending: (Story | StorySummary)[];
+    historical: (Story | StorySummary)[];
+    recommended: (Story | StorySummary)[];
   };
   rankedEntities: {
     entity: Entity;

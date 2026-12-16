@@ -57,7 +57,7 @@ const entityTypeLabel: Record<string, string> = {
   country: 'Countries',
 };
 
-export const revalidate = 60;
+export const revalidate = 3600;
 
 export async function generateStaticParams() {
   const services = bootstrapServices({ publicOnly: true });

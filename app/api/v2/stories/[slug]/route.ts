@@ -117,6 +117,30 @@ export async function PUT(
 
     if (error) throw error;
     if (!data) return notFound('Story');
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    const affectedCategories = [
+      existing.category,
+      data.category,
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+    const affectedTopicRefs = [
+      ...(Array.isArray(existing.related_topic_ids) ? existing.related_topic_ids : []),
+      ...(Array.isArray(data.related_topic_ids) ? data.related_topic_ids : []),
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+    try {
+      await invalidatePublicStoryCaches({
+        slug,
+        category: affectedCategories,
+        relatedTopicIds: affectedTopicRefs,
+      });
+    } catch (invalidationError) {
+      // The story update has already committed. Do not return an ambiguous failure
+      // response that could cause clients to retry a successful mutation.
+      console.error('[StoriesAPI] Post-update cache invalidation failed:', {
+        storyId: data.id,
+        slug,
+        error: invalidationError instanceof Error ? invalidationError.message : String(invalidationError),
+      });
+    }
     return ok(data);
   } catch (e) { return serverError(e); }
 }
@@ -132,8 +156,31 @@ export async function DELETE(
     }
 
     const { slug } = await context.params;
+    const { data: existing, error: fetchError } = await db()
+      .from('stories')
+      .select('category,related_topic_ids')
+      .eq('slug', slug)
+      .maybeSingle();
+    if (fetchError) throw fetchError;
+
     const { error } = await db().from('stories').delete().eq('slug', slug);
     if (error) throw error;
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    try {
+      await invalidatePublicStoryCaches({
+        slug,
+        category: existing?.category || undefined,
+        relatedTopicIds: Array.isArray(existing?.related_topic_ids)
+          ? existing.related_topic_ids.filter((value): value is string => typeof value === 'string')
+          : [],
+      });
+    } catch (invalidationError) {
+      // The deletion has already committed; keep the response idempotently successful.
+      console.error('[StoriesAPI] Post-delete cache invalidation failed:', {
+        slug,
+        error: invalidationError instanceof Error ? invalidationError.message : String(invalidationError),
+      });
+    }
     return new Response(null, { status: 204 });
   } catch (e) { return serverError(e); }
 }
