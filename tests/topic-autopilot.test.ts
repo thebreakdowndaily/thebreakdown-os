@@ -11,6 +11,8 @@ import {
   SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
   cancelAutopilotRun,
+  dispatchDurableOutboxEffects,
+  recoverPendingAutopilotOutbox,
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
@@ -1028,13 +1030,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         claimOutboxEffects: baseStoreD.claimOutboxEffects.bind(baseStoreD),
         failOutboxEffect: baseStoreD.failOutboxEffect.bind(baseStoreD),
         transitionRun: baseStoreD.transitionRun.bind(baseStoreD),
-        completeOutboxEffect: async (effectId, completedAt) => {
+        completeOutboxEffect: async (effectId, completedAt, fencing) => {
           const box = await baseStoreD.getOutboxEffects(run.id);
           const target = box.find((e) => e.id === effectId);
           if (target?.effectType === 'isr_revalidate_paths') {
             throw new Error('HARD_KILL_BEFORE_SECOND_EFFECT_COMPLETE');
           }
-          return baseStoreD.completeOutboxEffect(effectId, completedAt);
+          return baseStoreD.completeOutboxEffect(effectId, completedAt, fencing);
         },
       };
       await expect(
@@ -1283,5 +1285,406 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
     const denyRes = await cancelAutopilotRun(pubRun.id, EDITOR_PRINCIPAL, store);
     expect(denyRes.cancelled).toBe(false);
     expect(denyRes.httpStatus).toBe(409);
+  });
+
+  describe('fail-closed outbox lease fencing', () => {
+    async function seedOutboxEntry(
+      store: TopicAutopilotStore,
+      runId: string,
+      nowIso: string,
+    ) {
+      await store.claimOrCreateRun(
+        {
+          id: runId,
+          idempotencyKey: `idem-${runId}`,
+          topic: 'Fencing Test Topic',
+          storyType: 'standard',
+          category: 'economy',
+          requestedBy: EDITOR_PRINCIPAL.userId,
+          stage: 'publishing',
+          version: 1,
+          attempts: 1,
+          storyId: `story-${runId}`,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId,
+          eventType: 'autopilot.publishing_claimed',
+          actorId: EDITOR_PRINCIPAL.userId,
+          fromStage: 'intake',
+          toStage: 'publishing',
+          createdAt: nowIso,
+        },
+      );
+      await store.transitionRun(
+        runId,
+        1,
+        { stage: 'published', publishedAt: nowIso },
+        {
+          runId,
+          eventType: 'autopilot.published',
+          actorId: EDITOR_PRINCIPAL.userId,
+          fromStage: 'publishing',
+          toStage: 'published',
+          createdAt: nowIso,
+        },
+        [
+          {
+            storyId: `story-${runId}`,
+            effectType: 'event_bus_story_published',
+            effectKey: `autopilot:${runId}:event_bus_story_published`,
+            payload: { storyId: `story-${runId}` },
+          },
+        ],
+      );
+    }
+
+    for (const storeKind of ['memory', 'file'] as const) {
+      it(`enforces fail-closed completeOutboxEffect & failOutboxEffect fencing for ${storeKind} store`, async () => {
+        const tmpFile =
+          storeKind === 'file'
+            ? path.join(os.tmpdir(), `tbos-fence-${Date.now()}-${Math.random()}.json`)
+            : null;
+        const makeStore = () =>
+          tmpFile ? new FileTopicAutopilotStore(tmpFile) : new InMemoryTopicAutopilotStore();
+
+        try {
+          const store = makeStore();
+          const t0 = new Date('2026-12-16T10:00:00.000Z');
+          const tWithinLease = new Date('2026-12-16T10:00:10.000Z');
+          const tExpired = new Date('2026-12-16T10:02:00.000Z');
+
+          // 3. Supplied token rejected when stored entry lacks a lease token (e.g. legacy pending/un-leased row)
+          const runNoTokenId = `run-notoken-${storeKind}`;
+          await seedOutboxEntry(store, runNoTokenId, t0.toISOString());
+          const [unclaimedEntry] = await store.getOutboxEffects(runNoTokenId);
+          expect(unclaimedEntry.leaseToken).toBeUndefined();
+          await expect(
+            store.completeOutboxEffect(unclaimedEntry.id, tWithinLease, { leaseToken: 'forged-token' }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(unclaimedEntry.id, 'stale error', tWithinLease, { leaseToken: 'forged-token' }),
+          ).resolves.toBeUndefined();
+          const unchangedUnclaimed = await store.getOutboxEffects(runNoTokenId);
+          expect(unchangedUnclaimed[0]).toEqual(unclaimedEntry);
+
+          // For file store, also verify a legacy status='claimed' persisted row lacking leaseToken fails closed
+          if (tmpFile) {
+            const raw = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+            const legacyTarget = raw.outbox.find((e: { id: string }) => e.id === unclaimedEntry.id);
+            legacyTarget.status = 'claimed';
+            legacyTarget.leaseExpiresAt = new Date('2026-12-16T10:05:00.000Z').toISOString();
+            delete legacyTarget.leaseToken;
+            fs.writeFileSync(tmpFile, JSON.stringify(raw, null, 2), 'utf8');
+
+            await expect(
+              store.completeOutboxEffect(unclaimedEntry.id, tWithinLease, { leaseToken: 'forged-token' }),
+            ).resolves.toBeUndefined();
+            await expect(
+              store.failOutboxEffect(unclaimedEntry.id, 'err', tWithinLease, { leaseToken: 'forged-token' }),
+            ).resolves.toBeUndefined();
+            const afterLegacyAttempt = (await store.getOutboxEffects(runNoTokenId)).find(
+              (e) => e.id === unclaimedEntry.id,
+            );
+            expect(afterLegacyAttempt?.status).toBe('claimed');
+            expect(afterLegacyAttempt?.leaseToken).toBeUndefined();
+          }
+
+          // Claim entry with active 60s lease -> test rejections without mutation
+          const runFenceId = `run-fence-${storeKind}`;
+          await seedOutboxEntry(store, runFenceId, t0.toISOString());
+          const [claimed1] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: t0 });
+          const snapshotBeforeRejects = (await store.getOutboxEffects(runFenceId))[0];
+
+          // 4. Missing token in fencing context rejected (omitted, undefined, empty, whitespace)
+          for (const badFencing of [undefined, {}, { leaseToken: '' }, { leaseToken: '   ' }]) {
+            await expect(
+              store.completeOutboxEffect(claimed1.id, tWithinLease, badFencing),
+            ).resolves.toBeUndefined();
+            await expect(
+              store.failOutboxEffect(claimed1.id, 'err', tWithinLease, badFencing),
+            ).resolves.toBeUndefined();
+          }
+
+          // 2. Incorrect token rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: 'wrong-token',
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: 'wrong-token',
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 5. Incorrect expectedAttempts rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts + 1,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts + 1,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 6. Incorrect expectedGeneration rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: (claimed1.claimGeneration ?? 1) + 1,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: (claimed1.claimGeneration ?? 1) + 1,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 7. Expired lease rejected even with matching token/attempts/generation
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tExpired, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tExpired, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 9. Verify every rejected operation left stored entry untouched
+          expect((await store.getOutboxEffects(runFenceId))[0]).toEqual(snapshotBeforeRejects);
+
+          // 8. Reclaim after expiry issues new token & generation; stale worker still cannot mutate entry
+          const [claimed2] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: tExpired });
+          expect(claimed2.leaseToken).not.toBe(claimed1.leaseToken);
+          expect(claimed2.claimGeneration).toBe(2);
+          const reclaimedSnapshot = (await store.getOutboxEffects(runFenceId))[0];
+
+          const tSecondLeaseValid = new Date('2026-12-16T10:02:10.000Z');
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tSecondLeaseValid, {
+              leaseToken: claimed1.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'stale worker fail', tSecondLeaseValid, {
+              leaseToken: claimed1.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+          expect((await store.getOutboxEffects(runFenceId))[0]).toEqual(reclaimedSnapshot);
+
+          // 1. Correct fail with matching fencing succeeds; re-claim then complete with matching fencing succeeds
+          const failedRes = await store.failOutboxEffect(claimed2.id, 'transient failure', tSecondLeaseValid, {
+            leaseToken: claimed2.leaseToken,
+            expectedAttempts: claimed2.attempts,
+            expectedGeneration: claimed2.claimGeneration,
+          });
+          expect(failedRes?.status).toBe('failed');
+          expect(failedRes?.leaseToken).toBeUndefined();
+
+          // Completed/failed entry cannot be completed with old token
+          await expect(
+            store.completeOutboxEffect(claimed2.id, tSecondLeaseValid, {
+              leaseToken: claimed2.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+
+          const tThirdClaim = new Date('2026-12-16T10:02:20.000Z');
+          const [claimed3] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: tThirdClaim });
+          const completedRes = await store.completeOutboxEffect(claimed3.id, new Date('2026-12-16T10:02:25.000Z'), {
+            leaseToken: claimed3.leaseToken,
+            expectedAttempts: claimed3.attempts,
+            expectedGeneration: claimed3.claimGeneration,
+          });
+          expect(completedRes?.status).toBe('completed');
+          expect(completedRes?.leaseToken).toBeUndefined();
+          expect((await store.getById(runFenceId))?.postEffectsCompletedAt).toBeDefined();
+        } finally {
+          if (tmpFile && fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        }
+      });
+    }
+
+    it('maps SupabaseTopicAutopilotStore RPC fencing arguments accurately and fails closed when leaseToken is missing', async () => {
+      const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      let mockRpcData: Record<string, unknown> | null = {
+        id: 'eff-1',
+        run_id: 'run-1',
+        story_id: 'story-1',
+        effect_type: 'event_bus_story_published',
+        effect_key: 'k-1',
+        payload: {},
+        status: 'completed',
+        attempts: 1,
+        max_attempts: 5,
+        lease_expires_at: null,
+        lease_token: null,
+        claim_generation: 2,
+        last_error: null,
+        completed_at: '2026-12-16T10:00:05.000Z',
+        created_at: '2026-12-16T10:00:00.000Z',
+        updated_at: '2026-12-16T10:00:05.000Z',
+      };
+      const fakeClient = {
+        schema: (schemaName: string) => {
+          expect(schemaName).toBe('newsroom');
+          return {
+            rpc: async (fn: string, args: Record<string, unknown>) => {
+              rpcCalls.push({ fn, args });
+              return { data: mockRpcData, error: null };
+            },
+          };
+        },
+      };
+      const supaStore = new SupabaseTopicAutopilotStore(fakeClient as never);
+
+      // Missing/empty leaseToken fails closed locally without calling RPC
+      expect(await supaStore.completeOutboxEffect('eff-1')).toBeUndefined();
+      expect(await supaStore.completeOutboxEffect('eff-1', new Date(), { leaseToken: '  ' })).toBeUndefined();
+      expect(await supaStore.failOutboxEffect('eff-1', 'boom')).toBeUndefined();
+      expect(await supaStore.failOutboxEffect('eff-1', 'boom', new Date(), { leaseToken: '' })).toBeUndefined();
+      expect(rpcCalls).toHaveLength(0);
+
+      // Valid fencing forwards exact RPC parameters
+      const ts = new Date('2026-12-16T10:00:05.000Z');
+      const completed = await supaStore.completeOutboxEffect('eff-1', ts, {
+        leaseToken: 'lease-uuid-123',
+        expectedAttempts: 2,
+        expectedGeneration: 3,
+      });
+      expect(completed?.status).toBe('completed');
+      expect(completed?.claimGeneration).toBe(2);
+      expect(rpcCalls[0]).toEqual({
+        fn: 'fn_autopilot_complete_outbox_effect',
+        args: {
+          p_effect_id: 'eff-1',
+          p_lease_token: 'lease-uuid-123',
+          p_completed_at: '2026-12-16T10:00:05.000Z',
+          p_expected_attempts: 2,
+          p_expected_generation: 3,
+        },
+      });
+
+      const failed = await supaStore.failOutboxEffect('eff-1', 'timeout', ts, {
+        leaseToken: 'lease-uuid-123',
+        expectedAttempts: 2,
+        expectedGeneration: 3,
+      });
+      expect(failed).toBeDefined();
+      expect(rpcCalls[1]).toEqual({
+        fn: 'fn_autopilot_fail_outbox_effect',
+        args: {
+          p_effect_id: 'eff-1',
+          p_lease_token: 'lease-uuid-123',
+          p_error: 'timeout',
+          p_now: '2026-12-16T10:00:05.000Z',
+          p_expected_attempts: 2,
+          p_expected_generation: 3,
+        },
+      });
+
+      // RPC returning null (fencing rejected by DB) maps to undefined
+      mockRpcData = null;
+      await expect(
+        supaStore.completeOutboxEffect('eff-1', ts, { leaseToken: 'stale-token' }),
+      ).resolves.toBeUndefined();
+      await expect(
+        supaStore.failOutboxEffect('eff-1', 'err', ts, { leaseToken: 'stale-token' }),
+      ).resolves.toBeUndefined();
+    });
+
+    it('rejects stale worker completion in dispatchDurableOutboxEffects and recoverPendingAutopilotOutbox without counting success', async () => {
+      const store = new InMemoryTopicAutopilotStore();
+      const storyRepo = new MemoryStoryService();
+      const t0 = new Date('2026-12-16T10:00:00.000Z');
+      const runId = 'run-stale-dispatch';
+
+      await storyRepo.saveStory({
+        id: `story-${runId}`,
+        title: 'Stale Dispatch Check',
+        slug: 'stale-dispatch-check',
+        headline: 'Stale Dispatch Check',
+        summary: 'Summary',
+        heroImage: '/images/stories/test.webp',
+        author: 'editor-1',
+        category: 'economy',
+        status: 'review',
+        publicationStatus: 'draft',
+        storyType: 'standard',
+        evidenceScore: 80,
+        readingTime: 2,
+        publishedAt: '',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        tags: ['economy'],
+        blocks: [{ id: 'b1', type: 'paragraph', data: { text: 'Body' } }],
+        sources: [],
+        claims: [],
+        timeline: [],
+        faq: [],
+        charts: [],
+        relatedStoryIds: [],
+        relatedEntityIds: [],
+        relatedTopicIds: [],
+      });
+      await seedOutboxEntry(store, runId, t0.toISOString());
+
+      // Case A: recoverPendingAutopilotOutbox rejects stale completion when lease expires/reclaimed mid-dispatch
+      const summary = await recoverPendingAutopilotOutbox(storyRepo, store, {
+        leaseSeconds: 60,
+        now: t0,
+        dispatchEffect: async () => {
+          // Simulate a second worker reclaiming after lease expiry while worker 1 was stalled
+          await store.claimOutboxEffects(runId, {
+            leaseSeconds: 60,
+            now: new Date(t0.getTime() + 120_000),
+          });
+        },
+      });
+      expect(summary.claimed).toBe(1);
+      expect(summary.completed).toBe(0);
+      expect(summary.failed).toBe(0);
+      expect(summary.deadLettered).toBe(0);
+      expect(summary.staleRejected).toBe(1);
+
+      // Case B: dispatchDurableOutboxEffects throws when its completion is rejected by a stolen/expired lease
+      const runObj = (await store.getById(runId))!;
+      const storyObj = (await storyRepo.getStory(`story-${runId}`))!;
+      await expect(
+        dispatchDurableOutboxEffects(runObj, storyObj, EDITOR_PRINCIPAL, store, undefined, {
+          leaseSeconds: 60,
+          now: new Date(t0.getTime() + 300_000),
+          dispatchEffect: async () => {
+            await store.claimOutboxEffects(runId, {
+              leaseSeconds: 60,
+              now: new Date(t0.getTime() + 420_000),
+            });
+          },
+        }),
+      ).rejects.toThrow('completion rejected due to stale or expired lease');
+    });
   });
 });

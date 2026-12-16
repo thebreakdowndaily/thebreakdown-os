@@ -1216,13 +1216,25 @@ async function runDirectDatabaseTests() {
     });
     assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
     assert(Boolean(expiredClaim[0].leaseToken) && (expiredClaim[0].claimGeneration ?? 0) >= 1, 'Issue #156 F-06: claimed outbox entries carry leaseToken and claimGeneration');
-    // Stale/wrong leaseToken cannot complete a claimed outbox row
+    // Stale/wrong/missing/expired leaseToken cannot complete a claimed outbox row
     const staleComplete = await pgAutopilotStore.completeOutboxEffect(
       expiredClaim[0].id,
       new Date(),
       { leaseToken: '00000000-0000-4000-8000-000000000000' },
     );
     assert(staleComplete === undefined, 'Issue #156 F-06: mismatched leaseToken rejected by fn_autopilot_complete_outbox_effect');
+    const missingTokenComplete = await pgAutopilotStore.completeOutboxEffect(expiredClaim[0].id, new Date());
+    assert(missingTokenComplete === undefined, 'Issue #156 F-06: missing leaseToken rejected by completeOutboxEffect');
+    const expiredLeaseComplete = await pgAutopilotStore.completeOutboxEffect(
+      expiredClaim[0].id,
+      new Date(),
+      {
+        leaseToken: expiredClaim[0].leaseToken,
+        expectedAttempts: expiredClaim[0].attempts,
+        expectedGeneration: expiredClaim[0].claimGeneration,
+      },
+    );
+    assert(expiredLeaseComplete === undefined, 'Issue #156 F-06: expired lease rejected even with matching leaseToken');
     eventBus.clear();
     let busDeliveries = 0;
     const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
