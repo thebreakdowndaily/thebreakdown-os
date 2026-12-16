@@ -1803,6 +1803,47 @@ async function runDirectDatabaseTests() {
     );
     const gsrAssignId = assignInsert.rows[0].id;
 
+    // Assignment INSERT RLS: managing editors can assign; ordinary reviewers cannot.
+    let editorAssignmentId = '';
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const editorAssignment = await client.query(
+      `INSERT INTO newsroom.gsr_review_assignments
+         (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+       VALUES ($1, 1, $2, $3, $4, 'fp-rls-test', 1, 'assigned')
+       RETURNING id`,
+      [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId]
+    );
+    editorAssignmentId = editorAssignment.rows[0].id;
+    assert(Boolean(editorAssignmentId), 'Issue #181 DB RLS: managing editor can insert reviewer assignment');
+    await client.query('ROLLBACK');
+
+    let rlsBlockedReviewerAssignment = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments
+           (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-rls-test-denied', 1, 'assigned')`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrReviewerId]
+      );
+    } catch {
+      rlsBlockedReviewerAssignment = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(
+      rlsBlockedReviewerAssignment,
+      'Issue #181 DB RLS: ordinary reviewer cannot create reviewer assignments',
+    );
+
     // Imposter cannot insert an event for another reviewer's assignment
     let imposterBlocked = false;
     await client.query('BEGIN');

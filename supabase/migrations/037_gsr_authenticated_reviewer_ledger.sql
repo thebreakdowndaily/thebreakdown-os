@@ -226,6 +226,7 @@ CREATE POLICY gsr_assignments_select_self_or_editor ON newsroom.gsr_review_assig
   );
 
 DROP POLICY IF EXISTS gsr_assignments_manage_editors ON newsroom.gsr_review_assignments;
+DROP POLICY IF EXISTS gsr_assignments_insert_editors ON newsroom.gsr_review_assignments;
 CREATE POLICY gsr_assignments_insert_editors ON newsroom.gsr_review_assignments
   FOR INSERT TO authenticated
   WITH CHECK (
@@ -233,7 +234,7 @@ CREATE POLICY gsr_assignments_insert_editors ON newsroom.gsr_review_assignments
     AND assigned_by_user_id = (SELECT auth.uid())
   );
 
-DROP POLICY IF EXISTS gsr_assignments_insert_editors ON newsroom.gsr_review_assignments;
+DROP POLICY IF EXISTS gsr_assignments_update_editors ON newsroom.gsr_review_assignments;
 CREATE POLICY gsr_assignments_update_editors ON newsroom.gsr_review_assignments
   FOR UPDATE TO authenticated
   USING (public.current_app_role() IN ('editor', 'managing_editor', 'owner'))
