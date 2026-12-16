@@ -118,7 +118,19 @@ export async function PUT(
     if (error) throw error;
     if (!data) return notFound('Story');
     const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
-    await invalidatePublicStoryCaches({ slug });
+    const affectedCategories = [
+      existing.category,
+      data.category,
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+    const affectedTopicRefs = [
+      ...(Array.isArray(existing.related_topic_ids) ? existing.related_topic_ids : []),
+      ...(Array.isArray(data.related_topic_ids) ? data.related_topic_ids : []),
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0);
+    await invalidatePublicStoryCaches({
+      slug,
+      category: affectedCategories,
+      relatedTopicIds: affectedTopicRefs,
+    });
     return ok(data);
   } catch (e) { return serverError(e); }
 }
@@ -134,10 +146,23 @@ export async function DELETE(
     }
 
     const { slug } = await context.params;
+    const { data: existing, error: fetchError } = await db()
+      .from('stories')
+      .select('category,related_topic_ids')
+      .eq('slug', slug)
+      .maybeSingle();
+    if (fetchError) throw fetchError;
+
     const { error } = await db().from('stories').delete().eq('slug', slug);
     if (error) throw error;
     const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
-    await invalidatePublicStoryCaches({ slug });
+    await invalidatePublicStoryCaches({
+      slug,
+      category: existing?.category || undefined,
+      relatedTopicIds: Array.isArray(existing?.related_topic_ids)
+        ? existing.related_topic_ids.filter((value): value is string => typeof value === 'string')
+        : [],
+    });
     return new Response(null, { status: 204 });
   } catch (e) { return serverError(e); }
 }
