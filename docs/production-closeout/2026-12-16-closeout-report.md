@@ -2,9 +2,12 @@
 
 **Date:** 2026-12-16  
 **Branch:** `fix/production-closeout-20261216`  
+**Follow-up PR:** [#194](https://github.com/thebreakdowndaily/thebreakdown-os/pull/194) (`OPEN`, base `main`)  
+**Verified Code & Migration Commit SHA:** `15ee100ad82904a81bda092874223692845beb7b`  
 **Baseline `main` Merge Commit:** `f8c5f218f8a75dda0872523ba0e04968e95d02b9` (PR #192 + PR #193)  
 **Production Domain:** `https://thebreakdown.in`  
 **Vercel Project:** `thebreakdown-os` (`prj_WcVDpSso6PPWWOPKwoBRC9lm0huO`, team `bholebababhakti108-makers-projects`)  
+**Vercel Preview Deployment:** `dpl_F6Pf3v5owBqHR6wyg5pWXemkicXs` (`Ready`, `https://thebreakdown-i7lioxmaz-bholebababhakti108-makers-projects.vercel.app`)  
 **Supabase Projects:** Production `mskyhaunnlwtwvsqcmav` (`ap-south-1`), Staging `lvfovvidtowadmnggzzf` (`ap-northeast-2`) under Free-plan Org `pwfzmsccchpaqwwimoih`
 
 ---
@@ -81,6 +84,8 @@ Full breakdown recorded in `docs/production-closeout/supabase-egress-evidence-20
 | Production Build | `npm run build` | **PASSED (`1,104` routes)** | `/country/[slug]` and `/organization/[slug]` dynamic; `/timeline` 1h ISR |
 | Playwright WCAG AA | `npx playwright test tests/e2e/accessibility.spec.ts --project=chromium --project="Mobile Chrome" --workers=1` | **PASSED (10/10)** | Desktop Chromium + Mobile Chrome across `/`, `/search`, `/topic/economy`, `/entity/un`, `/story/mgnrega-reform` |
 | Live `https://thebreakdown.in` Probe | `node` HTTP check (`2026-12-16T16:29:40Z`) | Liveness `200`, Readiness `503` | Homepage `200`, `/newsroom` `307 -> /login?redirect=%2Fnewsroom`, running SHA `9a2e36ac3e600f575126ab781226911be91e3bed` |
+| PR #194 CI & Security Checks (`15ee100a`) | `gh pr checks 194` | **PASSED (all active)** | Passed: `1. Validate & Test (CI)`, `Continuous Integration & Release Gates` (`pull_request` & `push`), `Gitleaks`, `OSV — block newly introduced dependency vulnerabilities / osv-scan`, `verify`, `Vercel`, `Vercel Preview Comments`. Skipped (event/schedule gated): `2. Verify Staging Deployment Health`, `3. Verify Production Edge Health & Canary Gate`, `OSV — scheduled/current dependency inventory`. |
+| Vercel Preview Deployment (`15ee100a`) | `dpl_F6Pf3v5owBqHR6wyg5pWXemkicXs` | **Ready** | URL `https://thebreakdown-i7lioxmaz-bholebababhakti108-makers-projects.vercel.app`; `GET /api/health?type=liveness` responds `302 -> https://vercel.com/sso-api` (`ssoProtection: all_except_custom_domains`). |
 
 ---
 
@@ -89,4 +94,4 @@ Full breakdown recorded in `docs/production-closeout/supabase-egress-evidence-20
 1. **Billing Owner (Supabase Org `pwfzmsccchpaqwwimoih`):** Clear `402 exceed_egress_quota` (upgrade to Pro or await cycle reset) and enable Auth Leaked Password Protection on `mskyhaunnlwtwvsqcmav` & `lvfovvidtowadmnggzzf`.
 2. **External Render / Node Poller Owner:** Locate the Node job hitting staging `/rest/v1/stories?select=id,title,publish_at&status=eq.scheduled` every 60s and retire or migrate it.
 3. **Database Promotion Authorization:** Explicitly approve running `20261216161710` and `20261216161804` on Staging first, run live authenticated GSR/outbox verification tests, then approve Promotion to Production.
-4. **PR Merge & Verification:** Review and merge the follow-up PR into `main`, verify Vercel Production deployment status `READY` for exact commit parity, and observe `https://thebreakdown.in/api/health` returning `200` with zero `402` logs for 30 minutes.
+4. **PR Merge & Verification:** Review and merge [PR #194](https://github.com/thebreakdowndaily/thebreakdown-os/pull/194) into `main`, verify Vercel Production deployment status `READY` for exact commit parity, and observe `https://thebreakdown.in/api/health` returning `200` with zero `402` logs for 30 minutes.
