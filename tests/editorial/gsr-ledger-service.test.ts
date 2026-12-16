@@ -1,4 +1,4 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import type { Principal } from '@/features/auth/principal';
 import type { Story } from '@/types/canonical';
@@ -189,6 +189,31 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
     expect(reviewerClient.schema).toHaveBeenCalledWith('newsroom');
     expect(reviewerClient.from).toHaveBeenCalledWith('gsr_review_events');
     expect(adminClient.schema).not.toHaveBeenCalled();
+  });
+
+
+  it('preserves reviewer profile identity when the same user/type is registered again', async () => {
+    const repository = new InMemoryGsrLedgerRepository();
+    const ledger = new GsrLedgerService(repository);
+    const manager = makePrincipal('u-manager-reregister', 'managing_editor');
+
+    const first = await ledger.approveOrRegisterProfile(manager, {
+      userId: 'u-reviewer-reregister',
+      displayName: 'Reviewer One',
+      profileType: 'journalist',
+    });
+    const second = await ledger.approveOrRegisterProfile(manager, {
+      userId: 'u-reviewer-reregister',
+      displayName: 'Reviewer One Updated',
+      profileType: 'journalist',
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.createdAt).toBe(first.createdAt);
+    expect(second.displayName).toBe('Reviewer One Updated');
+    expect((await repository.listProfiles()).filter(p =>
+      p.userId === 'u-reviewer-reregister' && p.profileType === 'journalist'
+    )).toHaveLength(1);
   });
 
   it('blocks profile self-approval and non-managing-editor profile registration', async () => {

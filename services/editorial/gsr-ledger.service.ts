@@ -72,8 +72,14 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
   }
 
   async upsertProfile(profile: ReviewerProfile): Promise<ReviewerProfile> {
-    this.profiles.set(profile.id, { ...profile });
-    return { ...profile };
+    const existing = Array.from(this.profiles.values()).find(
+      candidate => candidate.userId === profile.userId && candidate.profileType === profile.profileType,
+    );
+    const saved: ReviewerProfile = existing
+      ? { ...profile, id: existing.id, createdAt: existing.createdAt }
+      : { ...profile };
+    this.profiles.set(saved.id, saved);
+    return { ...saved };
   }
 
   async listAssignmentsForStory(storyId: string): Promise<StoryReviewAssignment[]> {
@@ -221,11 +227,32 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
   }
 
   async upsertProfile(profile: ReviewerProfile): Promise<ReviewerProfile> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_reviewer_profiles')
-      .upsert(
-        {
+    const table = this.client.schema('newsroom').from('gsr_reviewer_profiles');
+    const { data: existing, error: lookupError } = await table
+      .select('*')
+      .eq('user_id', profile.userId)
+      .eq('profile_type', profile.profileType)
+      .maybeSingle();
+
+    if (lookupError) {
+      throw new GsrLedgerError(`Failed to look up GSR reviewer profile: ${lookupError.message}`, 503);
+    }
+
+    const mutableFields = {
+      display_name: profile.displayName,
+      discipline_or_perspective: profile.disciplineOrPerspective ?? null,
+      verification_state: profile.verificationState,
+      approved_by_user_id: profile.approvedByUserId ?? null,
+      approved_at: profile.approvedAt ?? null,
+      revoked_by_user_id: profile.revokedByUserId ?? null,
+      revoked_at: profile.revokedAt ?? null,
+      revocation_reason: profile.revocationReason ?? null,
+      updated_at: profile.updatedAt,
+    };
+
+    const result = existing
+      ? await table.update(mutableFields).eq('id', existing.id).select('*').single()
+      : await table.insert({
           id: profile.id,
           user_id: profile.userId,
           display_name: profile.displayName,
@@ -239,15 +266,12 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           revocation_reason: profile.revocationReason ?? null,
           created_at: profile.createdAt,
           updated_at: profile.updatedAt,
-        },
-        { onConflict: 'user_id,profile_type' }
-      )
-      .select('*')
-      .single();
-    if (error || !data) {
-      throw new GsrLedgerError(`Failed to persist GSR reviewer profile: ${error?.message || 'unknown'}`, 503);
+        }).select('*').single();
+
+    if (result.error || !result.data) {
+      throw new GsrLedgerError(`Failed to persist GSR reviewer profile: ${result.error?.message || 'unknown'}`, 503);
     }
-    return this.mapProfile(data);
+    return this.mapProfile(result.data);
   }
 
   async listAssignmentsForStory(storyId: string): Promise<StoryReviewAssignment[]> {

@@ -1490,17 +1490,12 @@ async function defaultDispatchOutboxEffect(
   }
 
   if (effect.effectType === 'isr_revalidate_paths') {
-    try {
-      const { revalidatePath } = await import('next/cache');
-      const paths = Array.isArray(effect.payload?.paths)
-        ? (effect.payload.paths as string[])
-        : ['/', '/stories', ...(story.slug ? [`/story/${story.slug}`] : [])];
-      for (const p of paths) {
-        revalidatePath(p);
-      }
-    } catch {
-      // In test runners or worker contexts without Next.js request store, revalidatePath is a no-op
-    }
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches({
+      slug: story.slug,
+      relatedTopicIds: story.relatedTopicIds,
+      category: story.category,
+    });
   }
 }
 
