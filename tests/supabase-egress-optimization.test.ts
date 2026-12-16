@@ -271,10 +271,10 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
       'Unexpected revalidatePath internal failure',
     );
 
-    // 8c. Unavailable Next.js cache runtime (Vitest / CLI / Worker) falls back cleanly without hitting db()
+    // 8c. Known Next.js static-generation-store / incrementalCache errors trigger fallback cleanly without hitting db()
     mockState.selectCalls = [];
     mockState.revalidateTag.mockImplementationOnce(() => {
-      throw new Error('Static generation store missing');
+      throw new Error('Invariant: static generation store missing in revalidateTag');
     });
     await expect(
       invalidatePublicStoryCaches({
@@ -285,9 +285,47 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.selectCalls).toHaveLength(0);
 
     mockState.revalidateTag.mockImplementationOnce(() => {
-      throw new Error('Static generation store missing');
+      throw new Error('Invariant: static generation store missing in revalidateTag');
     });
     await expect(invalidateTaxonomyCache('topics', 'economy')).resolves.toBeUndefined();
+
+    await expect(
+      withPublicCache(
+        async () => 'fallback-ok',
+        ['fallback-key'],
+        [PUBLIC_CACHE_TAGS.TOPICS],
+      ),
+    ).resolves.toBe('fallback-ok');
+
+    // 8d. Unrelated `Invariant: ...` errors MUST propagate on both story and taxonomy invalidation
+    mockState.revalidatePath.mockImplementationOnce(() => {
+      throw new Error('Invariant: unexpected cache key corruption');
+    });
+    await expect(invalidatePublicStoryCaches({ slug: 'invariant-test' })).rejects.toThrow(
+      'Invariant: unexpected cache key corruption',
+    );
+
+    mockState.revalidateTag.mockImplementationOnce(() => {
+      throw new Error('Invariant: unexpected taxonomy tag state');
+    });
+    await expect(invalidateTaxonomyCache('fixes', 'water-policy')).rejects.toThrow(
+      'Invariant: unexpected taxonomy tag state',
+    );
+
+    // 8e. Missing unrelated application modules MUST propagate rather than falling back
+    mockState.revalidatePath.mockImplementationOnce(() => {
+      throw new Error("Cannot find module '@/lib/unrelated-app-module'");
+    });
+    await expect(invalidatePublicStoryCaches({ slug: 'missing-mod-story' })).rejects.toThrow(
+      "Cannot find module '@/lib/unrelated-app-module'",
+    );
+
+    mockState.revalidateTag.mockImplementationOnce(() => {
+      throw new Error("Cannot find module '@/services/unrelated-service'");
+    });
+    await expect(invalidateTaxonomyCache('topics', 'economy')).rejects.toThrow(
+      "Cannot find module '@/services/unrelated-service'",
+    );
   });
 
   it('9. withPublicCache executes loader and propagates database errors without masking', async () => {

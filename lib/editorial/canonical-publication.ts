@@ -303,7 +303,8 @@ export function executePostPublicationEffects(
     console.error('[CanonicalPublication] Failed to publish event:', err);
   }
 
-  // 2. Invalidate Next.js ISR caches dynamically (server-safe boundary)
+  // 2. Best-effort asynchronous Next.js ISR cache invalidation (not a durable retry queue;
+  // publication has already committed above, so failures are logged structurally without failing the HTTP response)
   void (async () => {
     try {
       const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');

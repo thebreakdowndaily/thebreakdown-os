@@ -30,11 +30,14 @@ function isCacheRuntimeUnavailable(err: unknown): boolean {
   const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
   return (
     message.includes('static generation store missing') ||
-    message.includes('incrementalcache') ||
-    message.includes('invariant') ||
+    message.includes('incrementalcache missing') ||
+    message.includes('incremental cache missing') ||
+    message.includes('no incremental cache') ||
     message.includes('requestasyncstorage') ||
-    message.includes('cannot find module') ||
-    message.includes('outside a request')
+    message.includes('workunitasyncstorage') ||
+    message.includes('outside a request scope') ||
+    message.includes("cannot find module 'next/cache'") ||
+    message.includes('cannot find module "next/cache"')
   );
 }
 
