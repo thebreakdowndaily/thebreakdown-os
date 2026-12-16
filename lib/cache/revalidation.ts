@@ -20,7 +20,7 @@ export const PUBLIC_CACHE_TAGS = {
 export interface StoryCacheInvalidationInput {
   slug?: string;
   relatedTopicIds?: string[];
-  category?: string;
+  category?: string | string[];
   includeCorrectionsPage?: boolean;
 }
 
@@ -100,8 +100,13 @@ export async function invalidatePublicStoryCaches(
       revalidatePath(`/story/${input.slug}`);
     }
 
+    const categoryRefs = Array.isArray(input.category)
+      ? input.category
+      : input.category
+        ? [input.category]
+        : [];
     const rawTopicRefs = [
-      ...(input.category ? [input.category] : []),
+      ...categoryRefs,
       ...(input.relatedTopicIds ?? []),
     ];
     const topicSlugs = await resolveTopicSlugs(rawTopicRefs);
