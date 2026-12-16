@@ -124,6 +124,30 @@ describe('Gold Standard Review Integrity Suite (CR-01, CR-02, CR-03)', () => {
     expect(gate11?.reason).not.toContain('foundational evidence and claim density requirements');
   });
 
+  it('Test 1b: Summary-only audit evaluation fails closed without story context', () => {
+    const story = buildBaseStory();
+    const audit = createValidGoldStandardAudit(story);
+
+    expect(evaluateGoldStandardPass(audit)).toBe(false);
+    expect(evaluateGoldStandardPass(audit, story)).toBe(true);
+  });
+
+  it('Test 4d: A passed phase must include an allowed reviewer role', () => {
+    const story = buildBaseStory();
+
+    const missingRole = createValidGoldStandardAudit(story);
+    missingRole.phases.phase3EvidenceAudit.auditorRole = undefined;
+    const missingRoleResult = validateGoldStandardAuditRecord(missingRole, story);
+    expect(missingRoleResult.valid).toBe(false);
+    expect(missingRoleResult.violations.some(v => v.includes('missing required auditor role'))).toBe(true);
+
+    const unauthorizedRole = createValidGoldStandardAudit(story);
+    unauthorizedRole.phases.phase3EvidenceAudit.auditorRole = 'reviewer';
+    const unauthorizedRoleResult = validateGoldStandardAuditRecord(unauthorizedRole, story);
+    expect(unauthorizedRoleResult.valid).toBe(false);
+    expect(unauthorizedRoleResult.violations.some(v => v.includes('auditor role "reviewer" is not authorized'))).toBe(true);
+  });
+
   // ─── Test 2: Mismatched storyId ───────────────────────────────────────────
   it('Test 2: Audit bound to mismatched storyId fails closed', () => {
     const storyA = buildBaseStory('story-alpha');

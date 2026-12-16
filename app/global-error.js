@@ -7,7 +7,7 @@ import { useEffect } from 'react';
 export default function GlobalError({ error }) {
   useEffect(() => { Sentry.captureException(error); }, [error]);
   return (
-    <html>
+    <html lang="en">
       <body>
         <NextError statusCode={500} title="Something went wrong" />
       </body>

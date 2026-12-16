@@ -10,11 +10,13 @@ import {
   InMemoryTopicAutopilotStore,
   SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
+  cancelAutopilotRun,
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
 import { handleAutopilotPost } from '@/app/api/v2/newsroom/autopilot/handlers';
 import { handleAutopilotApprovePost } from '@/app/api/v2/newsroom/autopilot/[id]/approve/handlers';
+import { handleAutopilotCancelPost } from '@/app/api/v2/newsroom/autopilot/[id]/cancel/handlers';
 import { handleAutopilotOutboxRecoverGet } from '@/app/api/v2/newsroom/autopilot/outbox/recover/handlers';
 import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
@@ -1189,5 +1191,97 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       if (prevSecret === undefined) delete process.env.CRON_SECRET;
       else process.env.CRON_SECRET = prevSecret;
     }
+  });
+
+  it('cancels an un-published run with audit trail and refuses to cancel published runs', async () => {
+    const store = new InMemoryTopicAutopilotStore();
+    const run = await store.claimOrCreateRun(
+      {
+        id: '11111111-1111-4111-8111-111111111111',
+        idempotencyKey: 'cancel_1',
+        topic: 'Cancellation Test Topic',
+        storyType: 'briefing',
+        category: 'policy',
+        requestedBy: EDITOR_PRINCIPAL.userId,
+        stage: 'intake',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 0,
+        claimsCount: 0,
+        contradictionsCount: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        runId: '11111111-1111-4111-8111-111111111111',
+        eventType: 'autopilot.intake',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: null,
+        toStage: 'intake',
+        createdAt: new Date().toISOString(),
+      },
+    );
+
+    const { run: createdRun } = run;
+    const cancelRes = await handleAutopilotCancelPost(
+      new NextRequest(`https://thebreakdown.in/api/v2/newsroom/autopilot/${createdRun.id}/cancel`, {
+        method: 'POST',
+        body: JSON.stringify({ reason: 'Insufficient primary sources' }),
+      }),
+      createdRun.id,
+      {
+        getPrincipal: async () => EDITOR_PRINCIPAL,
+        getStore: () => store,
+      },
+    );
+    expect(cancelRes.status).toBe(200);
+    const body = await cancelRes.json();
+    expect(body.ok).toBe(true);
+    expect(body.run.stage).toBe('blocked');
+    expect(body.run.approvedDecision).toBe('rejected');
+
+    // A published run cannot be cancelled
+    const { run: pubRun } = await store.claimOrCreateRun(
+      {
+        id: '22222222-2222-4222-8222-222222222222',
+        idempotencyKey: 'cancel_pub_1',
+        topic: 'Published Run',
+        storyType: 'briefing',
+        category: 'policy',
+        requestedBy: EDITOR_PRINCIPAL.userId,
+        stage: 'intake',
+        version: 1,
+        attempts: 1,
+        sourcesCount: 0,
+        claimsCount: 0,
+        contradictionsCount: 0,
+        createdAt: new Date().toISOString(),
+        updatedAt: new Date().toISOString(),
+      },
+      {
+        runId: '22222222-2222-4222-8222-222222222222',
+        eventType: 'autopilot.intake',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: null,
+        toStage: 'intake',
+        createdAt: new Date().toISOString(),
+      },
+    );
+    await store.transitionRun(
+      pubRun.id,
+      1,
+      { stage: 'published', publishedAt: new Date().toISOString() },
+      {
+        runId: pubRun.id,
+        eventType: 'autopilot.published',
+        actorId: EDITOR_PRINCIPAL.userId,
+        fromStage: 'intake',
+        toStage: 'published',
+        createdAt: new Date().toISOString(),
+      },
+    );
+    const denyRes = await cancelAutopilotRun(pubRun.id, EDITOR_PRINCIPAL, store);
+    expect(denyRes.cancelled).toBe(false);
+    expect(denyRes.httpStatus).toBe(409);
   });
 });

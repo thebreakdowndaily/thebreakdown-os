@@ -108,7 +108,7 @@ export default async function DynamicChapterPage({ params }: DynamicChapterPageP
           <div className="flex items-center gap-4 mt-6 text-xs text-gray-400 border-t border-gray-800 pt-4 flex-wrap">
             <span>Verified: <strong className="text-gray-200">{new Date(pkg.lastVerified).toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' })}</strong></span>
             <span>·</span>
-            <span>Auditor Signature: <code className="text-emerald-400 bg-gray-800 px-2 py-0.5 rounded">{auditCert.signOffSignature}</code></span>
+            <span>Auditor Signature: <code className="text-amber-300 bg-gray-800 px-2 py-0.5 rounded">{auditCert.signOffSignature ?? 'Pending authenticated EIC sign-off'}</code></span>
           </div>
         </header>
 

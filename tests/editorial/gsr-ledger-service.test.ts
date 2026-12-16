@@ -1,0 +1,384 @@
+import { describe, it, expect, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import type { Principal } from '@/features/auth/principal';
+import type { Story } from '@/types/canonical';
+import type { StoryService } from '@/services/interfaces/story';
+import { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publication';
+import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
+import {
+  GsrLedgerError,
+  GsrLedgerService,
+  InMemoryGsrLedgerRepository,
+  SupabaseGsrLedgerRepository,
+} from '@/services/editorial/gsr-ledger.service';
+import {
+  handleGsrAssignmentsPost,
+  handleGsrEventsPost,
+  handleGsrProfilesPost,
+  handleGsrStatusGet,
+} from '@/app/api/editorial/gsr/handlers';
+import type { ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
+
+function makePrincipal(userId: string, role: Principal['role']): Principal {
+  return {
+    userId,
+    email: `${userId}@thebreakdown.in`,
+    name: `User ${userId}`,
+    role,
+    isSuperAdmin: role === 'owner',
+    status: 'active',
+    organizationId: null,
+  };
+}
+
+function makeStory(overrides?: Partial<Story & { authorId?: string }>): Story & { authorId?: string } {
+  return {
+    id: 'story-gsr-ledger-001',
+    title: 'Parliamentary Committee Expenditure Audit',
+    slug: 'parliamentary-committee-expenditure-audit',
+    summary: 'Verified primary audit of ministry expenditure.',
+    author: 'Reporter One',
+    authorId: 'user-author-1',
+    status: 'review',
+    storyType: 'briefing',
+    publishedAt: '2026-12-16T00:00:00.000Z',
+    blocks: [{ id: 'b1', type: 'paragraph', content: 'Verified factual findings.' }],
+    sources: [
+      {
+        id: 'src-1',
+        title: 'CAG Audit Report',
+        url: 'https://cag.gov.in/report/1',
+        tier: 1,
+      },
+    ],
+    claims: [
+      {
+        id: 'clm-1',
+        claim: 'Allocation was revised downward by 14%.',
+        source: 'CAG Audit Report',
+        sourceId: 'src-1',
+        sourceUrl: 'https://cag.gov.in/report/1',
+        archiveId: 'arch-cag-001',
+        status: 'verified',
+        tier: 1,
+        confidence: 95,
+      },
+    ],
+    ...overrides,
+  } as unknown as Story & { authorId?: string };
+}
+
+function makeStoryRepo(story: Story): StoryService {
+  return {
+    getStory: async (id: string) => (id === story.id ? story : undefined),
+    getStoryBySlug: async (slug: string) => (slug === story.slug ? story : undefined),
+  } as unknown as StoryService;
+}
+
+async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: Story) {
+  const managingEditor = makePrincipal('user-me-1', 'managing_editor');
+  const reviewerSpecs = [
+    { userId: 'u-exp-1', type: 'external_expert' as const, phase: 1 as ReviewPhaseId },
+    { userId: 'u-exp-2', type: 'external_expert' as const, phase: 1 as ReviewPhaseId },
+    { userId: 'u-rdr-1', type: 'upsc_aspirant' as const, phase: 2 as ReviewPhaseId },
+    { userId: 'u-rdr-2', type: 'ma_history_student' as const, phase: 2 as ReviewPhaseId },
+    { userId: 'u-rdr-3', type: 'journalist' as const, phase: 2 as ReviewPhaseId },
+    { userId: 'u-rdr-4', type: 'curious_layperson' as const, phase: 2 as ReviewPhaseId },
+    { userId: 'u-fc-1', type: 'fact_checker' as const, phase: 3 as ReviewPhaseId },
+    { userId: 'u-bias-1', type: 'editor' as const, phase: 4 as ReviewPhaseId },
+    { userId: 'u-vis-1', type: 'visual_reviewer' as const, phase: 5 as ReviewPhaseId },
+    { userId: 'u-den-1', type: 'editor' as const, phase: 6 as ReviewPhaseId },
+    { userId: 'u-eic-1', type: 'editor_in_chief' as const, phase: 7 as ReviewPhaseId },
+  ];
+
+  const createdProfiles = [];
+  for (const spec of reviewerSpecs) {
+    const profile = await ledger.approveOrRegisterProfile(managingEditor, {
+      userId: spec.userId,
+      displayName: `Reviewer ${spec.userId}`,
+      profileType: spec.type,
+    });
+    createdProfiles.push({ ...spec, profile });
+
+    const assignment = await ledger.assignReviewer(managingEditor, story, {
+      phaseId: spec.phase,
+      reviewerProfileId: profile.id,
+    });
+
+    const reviewerPrincipal = makePrincipal(spec.userId, spec.type === 'fact_checker' ? 'fact_checker' : 'editor');
+    await ledger.submitReviewDecision(reviewerPrincipal, story, {
+      assignmentId: assignment.id,
+      decision: 'pass',
+      criteriaResponses: [{ id: `${spec.phase}.1`, passed: true }],
+      conflictOfInterestDeclared: false,
+      idempotencyKey: `idem-${spec.userId}-${spec.phase}`,
+    });
+  }
+
+  return createdProfiles;
+}
+
+describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () => {
+  it('requires the authenticated reviewer client for append-only event inserts', async () => {
+    const adminClient = { schema: vi.fn() } as any;
+    const adminOnlyRepo = new SupabaseGsrLedgerRepository(adminClient);
+    await expect(
+      adminOnlyRepo.insertEvent({
+        id: 'event-1',
+        assignmentId: 'assignment-1',
+        storyId: 'story-1',
+        phaseId: 1,
+        reviewerUserId: 'reviewer-1',
+        reviewerProfileId: 'profile-1',
+        profileType: 'external_expert',
+        contentFingerprint: 'fingerprint-1',
+        reviewedVersion: 1,
+        decision: 'pass',
+        eventKind: 'submitted',
+        criteriaResponses: [],
+        conflictOfInterestDeclared: false,
+        createdAt: new Date().toISOString(),
+      }),
+    ).rejects.toThrow(/Authenticated reviewer Supabase session is required/);
+    expect(adminClient.schema).not.toHaveBeenCalled();
+
+    const reviewerRow = {
+      id: 'event-2',
+      assignment_id: 'assignment-1',
+      story_id: 'story-1',
+      phase_id: 1,
+      reviewer_user_id: 'reviewer-1',
+      reviewer_profile_id: 'profile-1',
+      profile_type: 'external_expert',
+      content_fingerprint: 'fingerprint-1',
+      reviewed_version: 1,
+      decision: 'pass',
+      event_kind: 'submitted',
+      criteria_responses: [],
+      notes: null,
+      conflict_of_interest_declared: false,
+      superseded_event_id: null,
+      created_at: new Date().toISOString(),
+    };
+    const chain: any = {};
+    chain.schema = vi.fn(() => chain);
+    chain.from = vi.fn(() => chain);
+    chain.insert = vi.fn(() => chain);
+    chain.select = vi.fn(() => chain);
+    chain.single = vi.fn(async () => ({ data: reviewerRow, error: null }));
+    const reviewerClient = chain as any;
+    const repo = new SupabaseGsrLedgerRepository(adminClient, reviewerClient);
+    const saved = await repo.insertEvent({
+      id: 'event-2',
+      assignmentId: 'assignment-1',
+      storyId: 'story-1',
+      phaseId: 1,
+      reviewerUserId: 'reviewer-1',
+      reviewerProfileId: 'profile-1',
+      profileType: 'external_expert',
+      contentFingerprint: 'fingerprint-1',
+      reviewedVersion: 1,
+      decision: 'pass',
+      eventKind: 'submitted',
+      criteriaResponses: [],
+      conflictOfInterestDeclared: false,
+      createdAt: new Date().toISOString(),
+    });
+    expect(saved.id).toBe('event-2');
+    expect(reviewerClient.schema).toHaveBeenCalledWith('newsroom');
+    expect(reviewerClient.from).toHaveBeenCalledWith('gsr_review_events');
+    expect(adminClient.schema).not.toHaveBeenCalled();
+  });
+
+
+  it('preserves reviewer profile identity when the same user/type is registered again', async () => {
+    const repository = new InMemoryGsrLedgerRepository();
+    const ledger = new GsrLedgerService(repository);
+    const manager = makePrincipal('u-manager-reregister', 'managing_editor');
+
+    const first = await ledger.approveOrRegisterProfile(manager, {
+      userId: 'u-reviewer-reregister',
+      displayName: 'Reviewer One',
+      profileType: 'journalist',
+    });
+    const second = await ledger.approveOrRegisterProfile(manager, {
+      userId: 'u-reviewer-reregister',
+      displayName: 'Reviewer One Updated',
+      profileType: 'journalist',
+    });
+
+    expect(second.id).toBe(first.id);
+    expect(second.createdAt).toBe(first.createdAt);
+    expect(second.displayName).toBe('Reviewer One Updated');
+    expect((await repository.listProfiles()).filter(p =>
+      p.userId === 'u-reviewer-reregister' && p.profileType === 'journalist'
+    )).toHaveLength(1);
+  });
+
+  it('blocks profile self-approval and non-managing-editor profile registration', async () => {
+    const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    const editor = makePrincipal('u-ed-1', 'editor');
+    const me = makePrincipal('u-me-1', 'managing_editor');
+
+    await expect(
+      ledger.approveOrRegisterProfile(editor, {
+        userId: 'u-exp-1',
+        displayName: 'Expert',
+        profileType: 'external_expert',
+      })
+    ).rejects.toThrow(GsrLedgerError);
+
+    await expect(
+      ledger.approveOrRegisterProfile(me, {
+        userId: 'u-me-1',
+        displayName: 'Self',
+        profileType: 'editor_in_chief',
+      })
+    ).rejects.toThrow(/self-approved/);
+  });
+
+  it('rejects publication when story has forged JSONB audit without authenticated GSR ledger quorum', async () => {
+    const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    const story = makeStory();
+    // Attach a valid-looking synthetic JSONB audit, but ledger has zero real approvals
+    story.goldStandardAudit = createValidGoldStandardAudit(story);
+    story.contentFingerprint = story.goldStandardAudit.contentFingerprint;
+
+    const publisher = makePrincipal('u-pub-1', 'managing_editor');
+    const decision = await evaluatePublicationContractAsync(story, story, publisher, {
+      vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+      gsrLedger: ledger,
+    });
+
+    expect(decision.allowed).toBe(false);
+    expect(decision.httpStatus).toBe(422);
+    expect(decision.error).toContain('Authenticated Gold Standard Review quorum failed');
+  });
+
+  it('allows publication only when full authenticated 7-phase quorum is satisfied, and rejects after revocation or edit', async () => {
+    const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    const story = makeStory();
+    const created = await completeFullAuthenticatedQuorum(ledger, story);
+    const publisher = makePrincipal('u-pub-1', 'managing_editor');
+    const mockVault = {
+      getArtifactMetadata: async () => ({
+        id: 'arch-cag-001',
+        retentionState: 'verified',
+        preservationState: 'preserved',
+        byteLength: 1024,
+      }),
+      verifyCryptographicIntegrity: async () => true,
+    } as unknown as EvidenceVaultService;
+
+    const passDecision = await evaluatePublicationContractAsync(story, story, publisher, {
+      vault: mockVault,
+      gsrLedger: ledger,
+    });
+    expect(passDecision.allowed).toBe(true);
+    expect(passDecision.httpStatus).toBe(200);
+    expect(passDecision.publicationToken).toBeDefined();
+
+    // Material edit invalidates quorum immediately
+    const editedStory = makeStory({
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'Altered narrative after review.' }],
+    });
+    const editDecision = await evaluatePublicationContractAsync(editedStory, editedStory, publisher, {
+      vault: mockVault,
+      gsrLedger: ledger,
+    });
+    expect(editDecision.allowed).toBe(false);
+    expect(editDecision.httpStatus).toBe(422);
+
+    // Revoking EIC profile invalidates original story quorum
+    const eicProfile = created.find(c => c.type === 'editor_in_chief')!.profile;
+    await ledger.setProfileVerificationState(publisher, eicProfile.id, 'revoked', 'Conflict discovered');
+    const revokedDecision = await evaluatePublicationContractAsync(story, story, publisher, {
+      vault: mockVault,
+      gsrLedger: ledger,
+    });
+    expect(revokedDecision.allowed).toBe(false);
+    expect(revokedDecision.error).toContain('Phase 7');
+  });
+
+  it('API handlers enforce authentication, editorial permissions, and server-derived reviewer identity', async () => {
+    const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    const story = makeStory();
+    const depsBase = {
+      getLedger: () => ledger,
+      getStoryRepo: async () => makeStoryRepo(story),
+    };
+
+    // Unauthenticated request rejected 401
+    const unauthRes = await handleGsrStatusGet(
+      new NextRequest('http://localhost/api/editorial/gsr?storyId=story-gsr-ledger-001'),
+      { ...depsBase, getPrincipal: async () => null }
+    );
+    expect(unauthRes.status).toBe(401);
+
+    // Managing editor registers expert profile
+    const me = makePrincipal('u-me-1', 'managing_editor');
+    const profRes = await handleGsrProfilesPost(
+      new NextRequest('http://localhost/api/editorial/gsr/profiles', {
+        method: 'POST',
+        body: JSON.stringify({
+          userId: 'u-exp-99',
+          displayName: 'Dr. Rao',
+          profileType: 'external_expert',
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => me }
+    );
+    expect(profRes.status).toBe(201);
+    const { profile } = await profRes.json();
+
+    // Managing editor assigns expert
+    const assignRes = await handleGsrAssignmentsPost(
+      new NextRequest('http://localhost/api/editorial/gsr/assignments', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          phaseId: 1,
+          reviewerProfileId: profile.id,
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => me }
+    );
+    expect(assignRes.status).toBe(201);
+    const { assignment } = await assignRes.json();
+
+    // Different user attempting to submit for Dr. Rao's assignment is rejected 403
+    const imposter = makePrincipal('u-imposter', 'editor');
+    const imposterRes = await handleGsrEventsPost(
+      new NextRequest('http://localhost/api/editorial/gsr/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          assignmentId: assignment.id,
+          decision: 'pass',
+          criteriaResponses: [{ id: '1.1', passed: true }],
+          conflictOfInterestDeclared: false,
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => imposter }
+    );
+    expect(imposterRes.status).toBe(403);
+
+    // Actual assigned reviewer submits successfully
+    const expert = makePrincipal('u-exp-99', 'analyst');
+    const okRes = await handleGsrEventsPost(
+      new NextRequest('http://localhost/api/editorial/gsr/events', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          assignmentId: assignment.id,
+          decision: 'pass',
+          criteriaResponses: [{ id: '1.1', passed: true }],
+          conflictOfInterestDeclared: false,
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => expert }
+    );
+    expect(okRes.status).toBe(201);
+  });
+});

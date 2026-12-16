@@ -31,8 +31,9 @@ describe('TEST-MISSION-CONTROL: Editorial Mission Control Dashboard (Phase 15B)'
 
   it('TEST-MC-03: Gold Standard Audit Integration & Drill-Down Link Resolution', () => {
     const cert = GoldStandardAuditService.auditChapter1(CHAPTER_1_PACKAGE);
-    expect(cert.overallPassed).toBe(true);
-    expect(cert.percentage).toBe(100);
+    expect(cert.isAuthenticatedHumanApproval).toBe(false);
+    expect(cert.overallPassed).toBe(false);
+    expect(cert.signOffSignature).toBeNull();
     expect(cert.chapterSlug).toBe('foundations-of-strategic-autonomy-1947-1962');
   });
 

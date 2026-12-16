@@ -1728,6 +1728,180 @@ async function runDirectDatabaseTests() {
     }
 
     // ─────────────────────────────────────────────────────────────────
+    // Issue #181: Migration 037 GSR Ledger Triggers, FKs & RLS
+    // ─────────────────────────────────────────────────────────────────
+    const gsrEditorId = 'aaaaaaaa-1111-4111-8111-111111111111';
+    const gsrReviewerId = 'bbbbbbbb-2222-4222-8222-222222222222';
+    const gsrImposterId = 'cccccccc-3333-4333-8333-333333333333';
+    const gsrStoryId = 'dddddddd-4444-4444-8444-444444444444';
+
+    await client.query(
+      `INSERT INTO auth.users (id, email) VALUES ($1, 'me-gsr@thebreakdown.in'), ($2, 'rev-gsr@thebreakdown.in'), ($3, 'imp-gsr@thebreakdown.in') ON CONFLICT (id) DO NOTHING`,
+      [gsrEditorId, gsrReviewerId, gsrImposterId]
+    );
+    await client.query(
+      `INSERT INTO public.user_roles (user_id, role, status) VALUES ($1, 'managing_editor', 'active'), ($2, 'researcher', 'active'), ($3, 'researcher', 'active') ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, status = EXCLUDED.status`,
+      [gsrEditorId, gsrReviewerId, gsrImposterId]
+    );
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status) VALUES ($1, 'GSR DB Test Story', 'gsr-db-test-story', 'Summary', 'review') ON CONFLICT (id) DO NOTHING`,
+      [gsrStoryId]
+    );
+
+    // Non-managing-editor cannot insert a reviewer profile via RLS
+    let rlsBlockedNonEditorProfile = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_reviewer_profiles (user_id, display_name, profile_type, verification_state) VALUES ($1, 'Self Approved', 'external_expert', 'active')`,
+        [gsrReviewerId]
+      );
+    } catch {
+      rlsBlockedNonEditorProfile = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(rlsBlockedNonEditorProfile, 'Issue #181 DB RLS: non-editor cannot self-create active reviewer profile');
+
+    // Managing editor may create a reviewer profile under authenticated RLS.
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const managerProfileInsert = await client.query(
+      `INSERT INTO newsroom.gsr_reviewer_profiles
+         (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
+       VALUES ($1, 'Manager-approved expert', 'external_expert', 'active', $2, now())
+       RETURNING id`,
+      [gsrImposterId, gsrEditorId]
+    );
+    assert(
+      Boolean(managerProfileInsert.rows[0]?.id),
+      'Issue #181 DB RLS: managing editor can insert reviewer profile',
+    );
+    await client.query('ROLLBACK');
+
+    // Managing editor creates active profile & assignment
+    const profInsert = await client.query(
+      `INSERT INTO newsroom.gsr_reviewer_profiles (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
+       VALUES ($1, 'Dr. DB Expert', 'external_expert', 'active', $2, now())
+       ON CONFLICT (user_id, profile_type) DO UPDATE SET verification_state = 'active'
+       RETURNING id`,
+      [gsrReviewerId, gsrEditorId]
+    );
+    const gsrProfileId = profInsert.rows[0].id;
+    const assignInsert = await client.query(
+      `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+       VALUES ($1, 1, $2, $3, $4, 'fp-v1-sha256', 1, 'assigned')
+       RETURNING id`,
+      [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId]
+    );
+    const gsrAssignId = assignInsert.rows[0].id;
+
+    // Assignment INSERT RLS: managing editors can assign; ordinary reviewers cannot.
+    let editorAssignmentId = '';
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const editorAssignment = await client.query(
+      `INSERT INTO newsroom.gsr_review_assignments
+         (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+       VALUES ($1, 1, $2, $3, $4, 'fp-rls-test', 1, 'assigned')
+       RETURNING id`,
+      [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId]
+    );
+    editorAssignmentId = editorAssignment.rows[0].id;
+    assert(Boolean(editorAssignmentId), 'Issue #181 DB RLS: managing editor can insert reviewer assignment');
+    await client.query('ROLLBACK');
+
+    let rlsBlockedReviewerAssignment = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments
+           (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-rls-test-denied', 1, 'assigned')`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrReviewerId]
+      );
+    } catch {
+      rlsBlockedReviewerAssignment = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(
+      rlsBlockedReviewerAssignment,
+      'Issue #181 DB RLS: ordinary reviewer cannot create reviewer assignments',
+    );
+
+    // Imposter cannot insert an event for another reviewer's assignment
+    let imposterBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrImposterId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, conflict_of_interest_declared)
+         VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-v1-sha256', 1, 'pass', false)`,
+        [gsrAssignId, gsrStoryId, gsrReviewerId, gsrProfileId]
+      );
+    } catch {
+      imposterBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(imposterBlocked, 'Issue #181 DB RLS: imposter cannot insert event for another reviewer assignment');
+
+    // Assigned reviewer submits event; trigger overrides any spoofed fingerprint/user
+    let reviewerEventId = '';
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+    ]);
+    const evRes = await client.query(
+      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, conflict_of_interest_declared)
+       VALUES ($1, $2, 1, $3, $4, 'external_expert', 'spoofed-fp', 99, 'pass', false)
+       RETURNING id, content_fingerprint, reviewed_version, reviewer_user_id`,
+      [gsrAssignId, gsrStoryId, gsrImposterId, gsrProfileId]
+    );
+    await client.query('COMMIT');
+    reviewerEventId = evRes.rows[0].id;
+    assert(
+      evRes.rows[0].content_fingerprint === 'fp-v1-sha256' &&
+      Number(evRes.rows[0].reviewed_version) === 1 &&
+      evRes.rows[0].reviewer_user_id === gsrReviewerId,
+      'Issue #181 DB Trigger: fn_gsr_bind_review_event binds identity, fingerprint, and version from trusted assignment'
+    );
+
+    // Append-only trigger blocks UPDATE and DELETE even as superuser/service_role
+    let updateBlocked = false;
+    let deleteBlocked = false;
+    try {
+      await client.query(`UPDATE newsroom.gsr_review_events SET decision = 'fail' WHERE id = $1`, [reviewerEventId]);
+    } catch {
+      updateBlocked = true;
+    }
+    try {
+      await client.query(`DELETE FROM newsroom.gsr_review_events WHERE id = $1`, [reviewerEventId]);
+    } catch {
+      deleteBlocked = true;
+    }
+    assert(updateBlocked && deleteBlocked, 'Issue #181 DB Trigger: gsr_review_events is strictly append-only (UPDATE & DELETE blocked)');
+
+    // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
     console.log('\n───────────────────────────────────────────────────────');

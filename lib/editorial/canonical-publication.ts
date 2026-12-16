@@ -20,6 +20,10 @@ import { validateStoryForPublication, validateStoryForPublicationAsync } from '.
 import type { PublicationGateResult } from '@/types/editorial-calendar';
 import { eventBus } from '@/lib/events/event-bus';
 import { getEvidenceVaultService, type EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+import {
+  createProductionGsrLedgerService,
+  type GsrLedgerService,
+} from '@/services/editorial/gsr-ledger.service';
 import { issuePublicationToken, consumePublicationToken } from './publication-token';
 
 export { issuePublicationToken, consumePublicationToken };
@@ -40,6 +44,8 @@ export interface PublicationOptions {
   now?: Date;
   triggeredBy?: 'manual' | 'cron' | 'fallback';
   vault?: EvidenceVaultService;
+  gsrLedger?: GsrLedgerService;
+  requireAuthenticatedGsrLedger?: boolean;
 }
 
 /**
@@ -86,8 +92,44 @@ export async function evaluatePublicationContractAsync(
   }
 
   // 4. Publication Gate Check (All 12 editorial gates + Gate 13 Evidence Vault)
+  let effectiveTargetStory: Story = targetStory;
+  const enforceLedger =
+    Boolean(options.gsrLedger) ||
+    Boolean(options.requireAuthenticatedGsrLedger) ||
+    process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER === 'true';
+
+  if (enforceLedger) {
+    let gsrLedger = options.gsrLedger;
+    if (!gsrLedger) {
+      try {
+        gsrLedger = createProductionGsrLedgerService();
+      } catch (err: any) {
+        return {
+          allowed: false,
+          httpStatus: 500,
+          error: `Authenticated GSR ledger unavailable: ${err?.message || 'configuration error'}`,
+        };
+      }
+    }
+
+    const ledgerVerification = await gsrLedger.verifyStoryForPublication(targetStory);
+    if (!ledgerVerification.verified || !ledgerVerification.projectedAuditRecord) {
+      return {
+        allowed: false,
+        httpStatus: 422,
+        error: `Authenticated Gold Standard Review quorum failed: ${ledgerVerification.violations.join('; ')}`,
+      };
+    }
+
+    effectiveTargetStory = {
+      ...targetStory,
+      goldStandardAudit: ledgerVerification.projectedAuditRecord,
+      contentFingerprint: ledgerVerification.projectedAuditRecord.contentFingerprint,
+    };
+  }
+
   const storyToValidate: Story = {
-    ...targetStory,
+    ...effectiveTargetStory,
     status: fromStatus === 'draft' ? 'draft' : (fromStatus === 'published' ? 'scheduled' : fromStatus),
   };
 

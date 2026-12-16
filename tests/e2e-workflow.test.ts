@@ -25,6 +25,7 @@ import {
 } from '../lib/editorial/workflow-state-machine';
 import {
   createDefaultGoldStandardAudit,
+  createValidGoldStandardAudit,
   evaluateGoldStandardPass,
 } from '../lib/editorial/gold-standard-review';
 import { transformStoryToViewModel } from '../lib/projections/story/transformStory';
@@ -110,17 +111,16 @@ function runE2EWorkflowTests() {
     res = transitionEditorialState(editorialState, 'gold_standard_review', 'editor_sarah', 'editor');
     editorialState = res.record;
 
-    // 6. Gold Standard Review Audit Pass
-    const audit = createDefaultGoldStandardAudit('story_foundations_1947');
-    audit.phases.phase1ExpertReview.passed = true;
-    audit.phases.phase2ReaderReview.passed = true;
-    audit.phases.phase3EvidenceAudit.passed = true;
-    audit.phases.phase4BiasAudit.passed = true;
-    audit.phases.phase5VisualAudit.passed = true;
-    audit.phases.phase6KnowledgeDensityAudit.passed = true;
-    audit.phases.phase7DefensibilityAudit.passed = true;
-
-    assert(evaluateGoldStandardPass(audit) === true, 'Step 5a: Gold Standard 7-Phase audit passes');
+    // 6. Gold Standard Review Audit Pass (requires story context + fingerprint binding)
+    const summaryOnlyAudit = createDefaultGoldStandardAudit('story_foundations_1947');
+    summaryOnlyAudit.phases.phase1ExpertReview.passed = true;
+    summaryOnlyAudit.phases.phase2ReaderReview.passed = true;
+    summaryOnlyAudit.phases.phase3EvidenceAudit.passed = true;
+    summaryOnlyAudit.phases.phase4BiasAudit.passed = true;
+    summaryOnlyAudit.phases.phase5VisualAudit.passed = true;
+    summaryOnlyAudit.phases.phase6KnowledgeDensityAudit.passed = true;
+    summaryOnlyAudit.phases.phase7DefensibilityAudit.passed = true;
+    assert(evaluateGoldStandardPass(summaryOnlyAudit) === false, 'Summary-only audit without story context fails closed');
 
     res = transitionEditorialState(editorialState, 'approved', 'editor_sarah', 'editor');
     editorialState = res.record;
@@ -155,6 +155,9 @@ function runE2EWorkflowTests() {
       relatedEntityIds: [],
       relatedTopicIds: [],
     };
+
+    const storyBoundAudit = createValidGoldStandardAudit(storyModel);
+    assert(evaluateGoldStandardPass(storyBoundAudit, storyModel) === true, 'Step 5a: Gold Standard 7-Phase audit passes');
 
     const storyVM = transformStoryToViewModel(storyModel);
     assert(storyVM.evidenceDrawer.verifiedClaimsCount === 1, 'Step 6a: Reader StoryViewModel includes promoted verified claim');

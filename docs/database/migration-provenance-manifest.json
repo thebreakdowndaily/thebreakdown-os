@@ -1,0 +1,246 @@
+{
+  "generatedAt": "2026-12-16T11:34:00.000Z",
+  "canonicalMigrations": [
+    {
+      "file": "001_create_tables.sql",
+      "sha256": "88f2cc846135a7f1211f29cce5c7a0003e429964cd3e189010a068058b2f3480",
+      "bytes": 6572
+    },
+    {
+      "file": "002_canonical_schema.sql",
+      "sha256": "d67e26c276db3e6a95ec1e37fca5c0fc568651f880849058832f8537d7bcd1de",
+      "bytes": 28997
+    },
+    {
+      "file": "003_image_intelligence_schema.sql",
+      "sha256": "054fe4ddb447870d31399d262d607099b27ce2db4f76ef3ed9240a8aaf5a3ba5",
+      "bytes": 1445
+    },
+    {
+      "file": "004_canonical_research_schema.sql",
+      "sha256": "c70fec7a5ea9df39e70d57673105d3e6488214e911e07e2a11ca6a8a60e3efd6",
+      "bytes": 22668
+    },
+    {
+      "file": "005_research_gap_schema.sql",
+      "sha256": "7587bec2121af94fcaf46f888c81e44eb0281ae21061835b76bfba0187458a2c",
+      "bytes": 11345
+    },
+    {
+      "file": "006_financial_record_identity_and_geography.sql",
+      "sha256": "4946fd2244288e00e0d352e5cece630659ccad3d6f2c7931522d0cea5d552438",
+      "bytes": 2598
+    },
+    {
+      "file": "007_close_financial_canonical_id_nulls.sql",
+      "sha256": "5b7326e8cb4b8222eae41d395a88357079c90569186434e27417f3ee54a20039",
+      "bytes": 1019
+    },
+    {
+      "file": "008_relax_constituency_canonical_id_check.sql",
+      "sha256": "60786f03b3ba082e9cf441660b1a367a0af36e23f71aeb622750813b9fe8d528",
+      "bytes": 1114
+    },
+    {
+      "file": "009_knowledge_acquisition_platform.sql",
+      "sha256": "e0150b5e0a35b499d1e0a3e7cface58f68ffdeadc5b31c4a540111a0e1be5935",
+      "bytes": 6953
+    },
+    {
+      "file": "010_investigation_workspace.sql",
+      "sha256": "783bf4bf9080d7b063eefe8cd582b156143b4f465c1d99fb2d63309f625f77d9",
+      "bytes": 10181
+    },
+    {
+      "file": "011_governance_intelligence.sql",
+      "sha256": "ef35ed5b1e8c878865b162cfa066a2e0b2ee1d14280a976bc9e438b4b790b508",
+      "bytes": 8128
+    },
+    {
+      "file": "012_create_intelligence_schema.sql",
+      "sha256": "3f66fd4b3d934360e4be97e2f6fc4f6d2ce2ff7532adc3cf0071eee4a94aadea",
+      "bytes": 13077
+    },
+    {
+      "file": "013_create_corrections_schema.sql",
+      "sha256": "b944f211213a4fb305614bb2aad759fab1ec4b63aa62f5463ca00e565d00b9c1",
+      "bytes": 6587
+    },
+    {
+      "file": "014_editorial_calendar.sql",
+      "sha256": "ff04d98f31b545e6d5107e7fb4e74d0689600c1f66e4da6d418d354599fde43a",
+      "bytes": 5926
+    },
+    {
+      "file": "015_enable_rls_and_consolidate_roles.sql",
+      "sha256": "5afb23f79c21a0787d9cb7b49115c2e31927170e94720e8c525f832618eb0ea8",
+      "bytes": 20814
+    },
+    {
+      "file": "016_api_keys_and_rate_limiting.sql",
+      "sha256": "013e644fd02d640893631b338f97d2c8205e0989c05fa57e2dc5612fdc1e534a",
+      "bytes": 5306
+    },
+    {
+      "file": "017_geo_measurement_schema.sql",
+      "sha256": "1e1ade2b58b024791de0746a52d3cd95184811e65773e500584747efa827eed2",
+      "bytes": 2975
+    },
+    {
+      "file": "018_geo_observation_lifecycle.sql",
+      "sha256": "3f4614eb29de0e59ea142d32f863e1da0b67fbbcf5aa531c8722c0f7797d96f3",
+      "bytes": 3173
+    },
+    {
+      "file": "019_geo_diagnostic_attribution.sql",
+      "sha256": "59f751789746382ac78ff1b1455e8a101ae847ea2881153eb23ee6d1ccae87a8",
+      "bytes": 2845
+    },
+    {
+      "file": "020_geo_evidence_attribution.sql",
+      "sha256": "4052ee3e671b7fa050a24997da973164e6e8c34adb9b2199be016e7aaf28f389",
+      "bytes": 4314
+    },
+    {
+      "file": "021_publication_compatibility_schema.sql",
+      "sha256": "d42a86c7a0c5a22a47535df4f9dbe2df6d86d0cb46ac50f9e1c446231c85c04f",
+      "bytes": 7699
+    },
+    {
+      "file": "022_test_artifact_quarantine.sql",
+      "sha256": "6b15d12b937187f6b47303aee52dc7c9ea18eb40b1b9ee06e58b9b57672ad963",
+      "bytes": 2741
+    },
+    {
+      "file": "023_radar_persistence_schema.sql",
+      "sha256": "636e7bd21d47ba2653e58ef59219f65dfa54d6be7c511175aa3104cd7ac947f2",
+      "bytes": 9241
+    },
+    {
+      "file": "024_durable_notification_deliveries.sql",
+      "sha256": "9841ed57635bf5ee1d4b735864e134953ef55f1d44113d4bb5430899191072a7",
+      "bytes": 9235
+    },
+    {
+      "file": "025_evidence_preservation_vault.sql",
+      "sha256": "8bdce64d0f757cc0833f0335b7d1ac9c2f128c3cc5fe8ca93e3d5bce92ea1902",
+      "bytes": 4965
+    },
+    {
+      "file": "026_evidence_provenance_remediation.sql",
+      "sha256": "243286c6dd60a72e26a6bd90980bac955eedd39016fa7973e4835b7deb13c077",
+      "bytes": 4166
+    },
+    {
+      "file": "027_story_publication_invariants.sql",
+      "sha256": "d00b01a692865d47428ee6335fc20f9dd0279fcd09af4277c73b07d4cb765738",
+      "bytes": 2436
+    },
+    {
+      "file": "028_legacy_cohort_demarcation.sql",
+      "sha256": "2559c5802b2f3962a295a20102b4f27097f913cda0d97d4de81eb36e5f1c392a",
+      "bytes": 1323
+    },
+    {
+      "file": "029_audit_trigger_security_definer.sql",
+      "sha256": "6a025a4cc5a68b0a1f5a97da07e2e99aae81625750f16766df7314a67fc38c56",
+      "bytes": 469
+    },
+    {
+      "file": "030_publisher_worker_rpc.sql",
+      "sha256": "ed6a26870c04c0892bf59972761d4db1153459868c5fc75bc4b81eb68ef0dc74",
+      "bytes": 2184
+    },
+    {
+      "file": "031_publisher_worker_authenticator_grant.sql",
+      "sha256": "89df44f5b2fa046a88d33a2b7887178c8e545b433ec6e7174570ab4e550a506b",
+      "bytes": 41
+    },
+    {
+      "file": "032_hero_image_accessibility.sql",
+      "sha256": "abbd760593a2b319a15b760ebb3c3d2d0aeba9282cd3a64bfe03a2d8f9b5b2c7",
+      "bytes": 3387
+    },
+    {
+      "file": "033_gold_standard_review_integrity.sql",
+      "sha256": "8d0706af479eb64218069803d408ddba1bd04f4535493ec3bce02af8980b785f",
+      "bytes": 1183
+    },
+    {
+      "file": "034_sec003_rpc_authorization_hardening.sql",
+      "sha256": "aa571c01d48d7f4d3206edfbf3ac0abc62b29e8b731453aa8bc770f151ccaad8",
+      "bytes": 11912
+    },
+    {
+      "file": "035_sec004_sec006_search_path_and_identity_rls.sql",
+      "sha256": "4d4afeaa7c37290a1c9db8cc21244a27adecc58f1687e47566d4124287efe62d",
+      "bytes": 2783
+    },
+    {
+      "file": "036_story_production_runs.sql",
+      "sha256": "5b31e20ce012c6cfb655eb657f4e6e69504f697edb418466ba5fab93e6b6a42d",
+      "bytes": 22424
+    },
+    {
+      "file": "037_gsr_authenticated_reviewer_ledger.sql",
+      "sha256": "43dcf10cf3fc0da57ec59a122554088ee0948d0531776b05d0bed971ab694a20",
+      "bytes": 13164
+    }
+  ],
+  "archivedHotfixes": [
+    {
+      "file": "20261201101827_harden_append_evidence_checkpoint_authorization.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "6936878ad958395d9f94bebb19e0b99dde18f435dc2da0a969cd8ee8f59b7553",
+      "bytes": 5238
+    },
+    {
+      "file": "20261201101920_restrict_publication_and_harden_rls_event_trigger.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "a8bae455658ea93f9039af70db108e50d24f5907fec3b9aee0f63b40c3a2d71a",
+      "bytes": 927
+    },
+    {
+      "file": "20261201102054_bind_publication_actor_to_authenticated_identity.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "1ac61f09f34c8a9dac01e95827d9cb3c385b013c2bc6c41a45ba2d42b96f2de2",
+      "bytes": 929
+    },
+    {
+      "file": "20261201102434_bind_checkpoint_creator_to_authenticated_identity.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "650e3d457fd543e8f258148761c3bd727570741a204297f3fe86c65ef7ac4e2a",
+      "bytes": 1103
+    },
+    {
+      "file": "20261201102802_restrict_claim_verification_and_rate_limit_rpcs.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "df25d1a262ee85501ccbbe4bf0ee9a06b3822da58deaa15e9646980524955e0b",
+      "bytes": 493
+    },
+    {
+      "file": "20261201102941_restrict_trigger_function_api_execution.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "24cc4ab8c70bb3a397968fba7540c3a7863efd4cd41c0e0516fd6447840f4269",
+      "bytes": 1096
+    },
+    {
+      "file": "20261201103018_enforce_checkpoint_no_truncate.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "952081b444da0bf3dd7bc1e06c87b8ecdd9c6a58d417f9cbd3b4e9103b0b68f7",
+      "bytes": 928
+    },
+    {
+      "file": "20261201105336_pin_trigger_function_search_paths.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "6787c62499a5e385e9ff4ff5fb2a0f6cae180b725d5bd49ff6ea16656dbe57fe",
+      "bytes": 758
+    },
+    {
+      "file": "20261201_move_btree_gist_to_extensions.sql",
+      "provenance": "non_canonical_applied_hotfix_dec_2026",
+      "sha256": "ec5aef6f6965ae0874d79a015603a38c45782fb2b79a983c2cdc97461c3c64b6",
+      "bytes": 283
+    }
+  ]
+}

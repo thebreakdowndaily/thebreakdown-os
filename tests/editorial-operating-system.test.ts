@@ -88,7 +88,10 @@ function runEditorialOSTests() {
     audit.phases.phase6KnowledgeDensityAudit.passed = true;
     audit.phases.phase7DefensibilityAudit.passed = true;
 
-    assert(evaluateGoldStandardPass(audit) === true, 'Audit passes when all 7 phases pass with 0 blocking issues');
+    assert(
+      evaluateGoldStandardPass(audit) === false,
+      'Summary-only audit cannot pass without story identity and content fingerprint context',
+    );
   } catch (err) {
     console.error('  ✗ FAIL: Gold Standard Review evaluation threw exception', err);
     failed++;

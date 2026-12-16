@@ -208,7 +208,7 @@ function SearchButton({ onClick }: { onClick: () => void }) {
   return (
     <button
       onClick={onClick}
-      className="hidden md:flex items-center gap-2 px-3 py-1.5 text-sm transition-colors duration-150 rounded"
+      className="flex items-center gap-2 px-2.5 md:px-3 py-1.5 text-sm transition-colors duration-150 rounded"
       style={{
         color: 'var(--color-text-muted)',
         border: '1px solid var(--color-border-default)',
@@ -219,7 +219,7 @@ function SearchButton({ onClick }: { onClick: () => void }) {
       <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" aria-hidden="true">
         <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={1.5} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
       </svg>
-      <span>Search</span>
+      <span className="hidden md:inline">Search</span>
       <kbd
         className="hidden lg:inline font-mono text-[10px] px-1.5 py-0.5 rounded"
         style={{

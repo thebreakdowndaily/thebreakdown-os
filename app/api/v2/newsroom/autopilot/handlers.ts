@@ -27,6 +27,50 @@ export interface AutopilotRouteDeps {
   getAdapters?: () => ResearchSourceAdapter[];
 }
 
+export async function handleAutopilotGet(
+  req: NextRequest,
+  deps: AutopilotRouteDeps = {},
+): Promise<NextResponse> {
+  const principal = await (deps.getPrincipal ? deps.getPrincipal() : getCurrentPrincipal());
+  if (!principal) {
+    return NextResponse.json({ error: 'unauthenticated' }, { status: 401 });
+  }
+  if (principal.status === 'suspended' || !can(principal, 'intel.newsroom')) {
+    return NextResponse.json({ error: 'forbidden' }, { status: 403 });
+  }
+
+  try {
+    const store = deps.getStore ? deps.getStore() : createTopicAutopilotStore();
+    const limitParam = Number(req.nextUrl.searchParams.get('limit') || '50');
+    const limit = Number.isFinite(limitParam) && limitParam > 0 && limitParam <= 200 ? Math.floor(limitParam) : 50;
+    const runs = store.listRuns ? await store.listRuns(limit) : [];
+    const deadLetterOutbox = store.listDeadLetterOutboxEffects
+      ? await store.listDeadLetterOutboxEffects(50)
+      : [];
+
+    const countsByStage: Record<string, number> = {};
+    for (const r of runs) {
+      countsByStage[r.stage] = (countsByStage[r.stage] || 0) + 1;
+    }
+
+    return NextResponse.json({
+      ok: true,
+      runs,
+      deadLetterOutbox,
+      countsByStage,
+      timestamp: new Date().toISOString(),
+    });
+  } catch (err) {
+    if (err instanceof AutopilotPersistenceError) {
+      return NextResponse.json({ error: 'persistence_unavailable', detail: err.message }, { status: 503 });
+    }
+    return NextResponse.json(
+      { error: 'autopilot_list_failed', detail: err instanceof Error ? err.message : 'Unknown error' },
+      { status: 500 },
+    );
+  }
+}
+
 export async function handleAutopilotPost(
   req: NextRequest,
   deps: AutopilotRouteDeps = {},

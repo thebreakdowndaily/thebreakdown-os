@@ -64,8 +64,12 @@ export default function Chapter1FoundingPage() {
             <span className="bg-amber-500/10 text-amber-300 text-xs font-bold px-3 py-1 rounded-full border border-amber-500/30 uppercase tracking-wider">
               Founding Edition v1.0 · Volume I (1947–1962)
             </span>
-            <span className="bg-emerald-500/10 text-emerald-400 text-xs font-bold px-3 py-1 rounded-full border border-emerald-500/30">
-              Gold Standard Audit Passed ({auditCert.percentage}%)
+            <span className={auditCert.overallPassed
+              ? 'bg-emerald-500/10 text-emerald-400 text-xs font-bold px-3 py-1 rounded-full border border-emerald-500/30'
+              : 'bg-amber-500/10 text-amber-300 text-xs font-bold px-3 py-1 rounded-full border border-amber-500/30'}>
+              {auditCert.overallPassed
+                ? `Gold Standard Audit Passed (${auditCert.percentage}%)`
+                : `Automated Checks (${auditCert.percentage}%) · Human Review Pending`}
             </span>
             <span className="text-xs text-gray-400 font-mono">
               Evidence Score: {CHAPTER_1_PACKAGE.evidenceScore}/100 · {CHAPTER_1_PACKAGE.readingTime} min read ({CHAPTER_1_PACKAGE.wordCount.toLocaleString()} words)
@@ -85,7 +89,7 @@ export default function Chapter1FoundingPage() {
           <div className="flex items-center gap-4 mt-6 text-xs text-gray-400 border-t border-gray-800 pt-4 flex-wrap">
             <span>Verified: <strong className="text-gray-200">{new Date(CHAPTER_1_PACKAGE.lastVerified).toLocaleDateString('en-IN', { year: 'numeric', month: 'long', day: 'numeric' })}</strong></span>
             <span>·</span>
-            <span>Auditor Signature: <code className="text-emerald-400 bg-gray-800 px-2 py-0.5 rounded">{auditCert.signOffSignature}</code></span>
+            <span>Auditor Signature: <code className="text-amber-300 bg-gray-800 px-2 py-0.5 rounded">{auditCert.signOffSignature ?? 'Pending authenticated EIC sign-off'}</code></span>
           </div>
         </header>
 
