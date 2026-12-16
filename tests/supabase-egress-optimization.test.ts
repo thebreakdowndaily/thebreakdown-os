@@ -23,12 +23,16 @@ const mockState = vi.hoisted(() => ({
   rows: [] as any[],
   topicRows: [] as Array<{ id: string; slug: string }>,
   topicError: null as { message: string } | null,
+  unstableCacheCallError: null as Error | null,
 }));
 
 vi.mock('next/cache', () => ({
   revalidatePath: mockState.revalidatePath,
   revalidateTag: mockState.revalidateTag,
-  unstable_cache: (fn: () => Promise<unknown>) => fn,
+  unstable_cache: (fn: () => Promise<unknown>) => async () => {
+    if (mockState.unstableCacheCallError) throw mockState.unstableCacheCallError;
+    return fn();
+  },
 }));
 
 function buildMockQuery(table: string) {
@@ -98,6 +102,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
       { id: '11111111-1111-4111-8111-111111111111', slug: 'semiconductors' },
     ];
     mockState.topicError = null;
+    mockState.unstableCacheCallError = null;
     mockState.rows = [
       {
         id: 'story-1',
@@ -224,7 +229,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
   it('7. invalidatePublicStoryCaches handles successful UUID-to-slug resolution, mixed UUID/slug refs, and missing topic records', async () => {
     await invalidatePublicStoryCaches({
       slug: 'mgnrega-reform',
-      category: 'economy',
+      category: ['economy', 'energy'],
       relatedTopicIds: ['employment', '11111111-1111-4111-8111-111111111111'],
       includeCorrectionsPage: true,
     });
@@ -235,6 +240,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topics');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/story/mgnrega-reform');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/economy');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/energy');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/employment');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/semiconductors');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/transparency/corrections');
@@ -289,13 +295,39 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     });
     await expect(invalidateTaxonomyCache('topics', 'economy')).resolves.toBeUndefined();
 
+    let fallbackLoaderCalls = 0;
+    mockState.unstableCacheCallError = new Error(
+      'Invariant: incrementalCache missing in unstable_cache test',
+    );
     await expect(
       withPublicCache(
-        async () => 'fallback-ok',
+        async () => {
+          fallbackLoaderCalls += 1;
+          return 'fallback-ok';
+        },
         ['fallback-key'],
         [PUBLIC_CACHE_TAGS.TOPICS],
       ),
     ).resolves.toBe('fallback-ok');
+    expect(fallbackLoaderCalls).toBe(1);
+    mockState.unstableCacheCallError = null;
+
+    let unexpectedLoaderCalls = 0;
+    mockState.unstableCacheCallError = new Error(
+      'Invariant invalid cacheEntry returned for unrelated cache key',
+    );
+    await expect(
+      withPublicCache(
+        async () => {
+          unexpectedLoaderCalls += 1;
+          return 'must-not-fallback';
+        },
+        ['unexpected-cache-key'],
+        [PUBLIC_CACHE_TAGS.TOPICS],
+      ),
+    ).rejects.toThrow('Invariant invalid cacheEntry returned for unrelated cache key');
+    expect(unexpectedLoaderCalls).toBe(0);
+    mockState.unstableCacheCallError = null;
 
     // 8d. Unrelated `Invariant: ...` errors MUST propagate on both story and taxonomy invalidation
     mockState.revalidatePath.mockImplementationOnce(() => {
