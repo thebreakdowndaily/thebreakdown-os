@@ -117,6 +117,8 @@ export async function PUT(
 
     if (error) throw error;
     if (!data) return notFound('Story');
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches({ slug });
     return ok(data);
   } catch (e) { return serverError(e); }
 }
@@ -134,6 +136,8 @@ export async function DELETE(
     const { slug } = await context.params;
     const { error } = await db().from('stories').delete().eq('slug', slug);
     if (error) throw error;
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches({ slug });
     return new Response(null, { status: 204 });
   } catch (e) { return serverError(e); }
 }

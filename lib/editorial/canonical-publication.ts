@@ -305,15 +305,11 @@ export function executePostPublicationEffects(
 
   // 2. Invalidate Next.js ISR caches dynamically (server-safe boundary)
   void (async () => {
-    try {
-      const { revalidatePath } = await import('next/cache');
-      revalidatePath('/');
-      revalidatePath('/stories');
-      if (story.slug) {
-        revalidatePath(`/story/${story.slug}`);
-      }
-    } catch {
-      // In test runners or worker contexts, revalidatePath may not be available
-    }
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches({
+      slug: story.slug,
+      relatedTopicIds: story.relatedTopicIds,
+      category: story.category,
+    });
   })();
 }

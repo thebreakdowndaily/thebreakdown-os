@@ -20,7 +20,7 @@ export const metadata: Metadata = {
   robots: { index: true, follow: true },
 };
 
-export const revalidate = 60;
+export const revalidate = 3600;
 
 export default async function StoriesPage() {
   const services = bootstrapServices({ publicOnly: true });

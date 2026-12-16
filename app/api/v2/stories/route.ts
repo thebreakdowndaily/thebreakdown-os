@@ -3,16 +3,17 @@ import { db, ok, list, created, serverError } from '@/lib/api-v2';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
+import { STORY_SUMMARY_COLUMNS } from '@/services/repositories/supabase/story';
 import type { Story } from '@/types/canonical';
 
 export async function GET(request: NextRequest) {
   try {
     const { searchParams } = new URL(request.url);
-    const page = parseInt(searchParams.get('page') || '1', 10);
-    const pageSize = parseInt(searchParams.get('pageSize') || '20', 10);
+    const page = Math.max(1, parseInt(searchParams.get('page') || '1', 10) || 1);
+    const pageSize = Math.min(Math.max(1, parseInt(searchParams.get('pageSize') || '20', 10) || 20), 100);
     const search = searchParams.get('search') || '';
     const category = searchParams.get('category') || '';
-    let query = db().from('stories').select('*', { count: 'exact' });
+    let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
 
     if (search) query = query.or(`title.ilike.%${search}%,summary.ilike.%${search}%`);
     if (category) query = query.eq('category', category);

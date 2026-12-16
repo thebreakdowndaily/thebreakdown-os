@@ -657,6 +657,13 @@ export async function triageReaderCorrection(
     } catch (err) {
       console.error('[CorrectionsService] Failed to publish correction:published event:', err);
     }
+
+    void import('@/lib/cache/revalidation').then(({ invalidatePublicStoryCaches }) =>
+      invalidatePublicStoryCaches({
+        slug: record.storySlug,
+        includeCorrectionsPage: true,
+      }),
+    );
   }
 
   try {

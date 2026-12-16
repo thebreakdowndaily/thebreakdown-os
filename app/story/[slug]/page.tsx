@@ -22,7 +22,7 @@ interface StoryEntityRef {
 }
 
 export const dynamicParams = true;
-export const revalidate = 60;
+export const revalidate = 3600;
 
 export async function generateStaticParams() {
   return getAllStoryAndChapterSlugs();

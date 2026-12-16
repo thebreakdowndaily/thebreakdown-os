@@ -118,6 +118,18 @@ export class MemoryStoryService implements StoryService {
     return false;
   }
 
+  async getStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+    return this.getStories(params);
+  }
+
+  async getStoryDetailBySlug(slug: string): Promise<Story | undefined> {
+    return this.getStoryBySlug(slug);
+  }
+
+  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+    return this.getPublicStories(params);
+  }
+
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
     const now = new Date();
     let list = Array.from(this.stories.values()).filter(s => this.isPublic(s, now));

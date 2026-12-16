@@ -82,8 +82,11 @@ export async function buildHomepage(services: Services): Promise<HomepageData> {
   const allStoriesRaw = [...(await services.stories.getPublicStories({ pageSize: 100 })).data]
     .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
 
-  // 1. Lead Story — dominant editorial priority
-  const rawLead = allStoriesRaw[0];
+  // 1. Lead Story — dominant editorial priority (hydrate only the single lead story for full claim/source counts)
+  const rawLeadSummary = allStoriesRaw[0];
+  const rawLead = rawLeadSummary
+    ? (await services.stories.getPublicStoryBySlug(rawLeadSummary.slug)) ?? rawLeadSummary
+    : undefined;
   let leadStory: HomepageLeadStory | null = null;
 
   if (rawLead) {

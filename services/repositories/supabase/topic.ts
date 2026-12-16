@@ -2,6 +2,12 @@ import type { Topic, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
 import type { TypedDatabase } from '@/supabase/client';
 import type { TopicService } from '../../interfaces/topic';
+import {
+  PUBLIC_CACHE_TAGS,
+  PUBLIC_CACHE_TTL_SECONDS,
+  invalidateTaxonomyCache,
+  withPublicCache,
+} from '@/lib/cache/revalidation';
 
 type TopicRow = TypedDatabase['public']['Tables']['topics']['Row'];
 type TopicInsert = TypedDatabase['public']['Tables']['topics']['Insert'];
@@ -14,40 +20,65 @@ function isUuid(value: string): boolean {
 
 export class SupabaseTopicRepository implements TopicService {
   async getTopics(params?: APIListParams): Promise<APIResponse<Topic[]>> {
-    let query = db().from('topics').select('*', { count: 'exact' });
-    if (params?.search) query = query.or(`name.ilike.%${params.search}%,description.ilike.%${params.search}%`);
-    if (params?.page && params?.pageSize) {
-      query = query.range((params.page - 1) * params.pageSize, params.page * params.pageSize - 1);
-    }
-    const { data, count, error } = await query.order('name');
-    if (error) throw error;
-    return { data: (data || []).map(rowToTopic), meta: { total: count || 0, page: params?.page || 1, pageSize: params?.pageSize || (data?.length || 0) } };
+    const page = Math.max(1, params?.page ?? 1);
+    const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
+    const run = async (): Promise<APIResponse<Topic[]>> => {
+      let query = db().from('topics').select('*', { count: 'exact' });
+      if (params?.search) query = query.or(`name.ilike.%${params.search}%,description.ilike.%${params.search}%`);
+      query = query.range((page - 1) * pageSize, page * pageSize - 1);
+      const { data, count, error } = await query.order('name');
+      if (error) throw error;
+      return { data: (data || []).map(rowToTopic), meta: { total: count || 0, page, pageSize } };
+    };
+    if (params?.search) return run();
+    return withPublicCache(
+      run,
+      ['supabase-topics-list', String(page), String(pageSize)],
+      [PUBLIC_CACHE_TAGS.TOPICS],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   async getTopic(id: string) {
     // Callers historically pass both UUIDs and slugs. Do not send a slug to
     // the UUID-typed id column: PostgreSQL rejects it with 22P02.
     const column = isUuid(id) ? 'id' : 'slug';
-    const { data, error } = await db().from('topics').select('*').eq(column, id).maybeSingle();
-    if (error) throw error;
-    return data ? rowToTopic(data) : undefined;
+    return withPublicCache(
+      async () => {
+        const { data, error } = await db().from('topics').select('*').eq(column, id).maybeSingle();
+        if (error) throw error;
+        return data ? rowToTopic(data) : undefined;
+      },
+      ['supabase-topic', column, id],
+      [PUBLIC_CACHE_TAGS.TOPICS, `topic:${id}`],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   async getTopicBySlug(slug: string) {
-    const { data, error } = await db().from('topics').select('*').eq('slug', slug).single();
-    if (error && error.code !== 'PGRST116') throw error;
-    return data ? rowToTopic(data) : undefined;
+    return withPublicCache(
+      async () => {
+        const { data, error } = await db().from('topics').select('*').eq('slug', slug).single();
+        if (error && error.code !== 'PGRST116') throw error;
+        return data ? rowToTopic(data) : undefined;
+      },
+      ['supabase-topic-slug', slug],
+      [PUBLIC_CACHE_TAGS.TOPICS, `topic:${slug}`],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   async saveTopic(topic: Topic) {
     const { data, error } = await db().from('topics').upsert(rowFromTopic(topic)).select().single();
     if (error) throw error;
+    await invalidateTaxonomyCache('topics', topic.slug);
     return rowToTopic(data);
   }
 
   async deleteTopic(id: string) {
     const { error } = await db().from('topics').delete().eq('id', id);
     if (error) throw error;
+    await invalidateTaxonomyCache('topics');
   }
 
   async count() {

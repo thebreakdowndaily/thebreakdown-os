@@ -10,7 +10,7 @@ import { enrichClaimLazy } from '@/lib/knowledge/knowledge-core';
 import { createArticleSchema, createBreadcrumbSchema } from '@/lib/seo/jsonld';
 import { isPubliclyPublished } from '@/lib/story/publication';
 
-export const revalidate = 60;
+export const revalidate = 3600;
 
 export async function generateStaticParams() {
   const repo = RepositoryFactory.getKnowledgeLibraryRepository(getKnowledgeLibrarySeedData());
