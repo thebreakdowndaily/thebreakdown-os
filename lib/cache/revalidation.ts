@@ -95,6 +95,10 @@ export async function invalidatePublicStoryCaches(
     revalidatePath('/sitemap.xml');
     revalidatePath('/rss');
     revalidatePath('/feed.xml');
+    revalidatePath('/news-sitemap.xml');
+    revalidatePath('/api/stories');
+    revalidatePath('/api/v1/stories');
+    revalidatePath('/api/v2/stories');
 
     if (input.slug) {
       revalidatePath(`/story/${input.slug}`);
@@ -136,9 +140,11 @@ export async function invalidateTaxonomyCache(
     const slugs = [...new Set((Array.isArray(slug) ? slug : slug ? [slug] : []).filter(Boolean))];
     if (tag === 'topics') {
       revalidatePath('/topics');
+      revalidatePath('/api/v2/topics');
       for (const value of slugs) revalidatePath(`/topic/${value}`);
     } else if (tag === 'fixes') {
       revalidatePath('/fix');
+      revalidatePath('/api/v2/fixes');
       for (const value of slugs) revalidatePath(`/fix/${value}`);
     }
   } catch (err) {

@@ -1,5 +1,6 @@
 import type { NextRequest } from 'next/server';
 import { db, list, created, serverError } from '@/lib/api-v2';
+import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
 
 export async function GET(request: NextRequest) {
   try {
@@ -31,8 +32,7 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { data, error } = await db().from('fixes').insert(body as import('@/supabase/schema').Database['public']['Tables']['fixes']['Insert']).select().single();
     if (error) throw error;
-    const { invalidateTaxonomyCache } = await import('@/lib/cache/revalidation');
-    await invalidateTaxonomyCache('fixes', (data as { slug?: string } | null)?.slug);
+    await invalidateTaxonomyCacheBestEffort('fixes', (data as { slug?: string } | null)?.slug, 'v2 fix creation');
     return created(data);
   } catch (e) { return serverError(e); }
 }
