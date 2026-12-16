@@ -56,16 +56,18 @@ async function resolveTopicSlugs(refs: string[]): Promise<string[]> {
   }
 
   if (uuidRefs.length > 0) {
-    try {
-      const { db } = await import('@/lib/api-v2');
-      const { data } = await db().from('topics').select('slug').in('id', uuidRefs);
-      for (const row of data ?? []) {
-        if (row && typeof row.slug === 'string' && row.slug) {
-          resolved.add(row.slug);
-        }
+    const { db } = await import('@/lib/api-v2');
+    const { data, error } = await db().from('topics').select('slug').in('id', uuidRefs);
+    if (error) {
+      throw new Error(
+        `Failed to resolve topic UUIDs to slugs: ${error.message || String(error)}`,
+        { cause: error },
+      );
+    }
+    for (const row of data ?? []) {
+      if (row && typeof row.slug === 'string' && row.slug) {
+        resolved.add(row.slug);
       }
-    } catch (err) {
-      console.error('[CacheRevalidation] Failed to resolve topic UUIDs to slugs:', err);
     }
   }
 

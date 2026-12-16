@@ -658,12 +658,11 @@ export async function triageReaderCorrection(
       console.error('[CorrectionsService] Failed to publish correction:published event:', err);
     }
 
-    void import('@/lib/cache/revalidation').then(({ invalidatePublicStoryCaches }) =>
-      invalidatePublicStoryCaches({
-        slug: record.storySlug,
-        includeCorrectionsPage: true,
-      }),
-    );
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches({
+      slug: record.storySlug,
+      includeCorrectionsPage: true,
+    });
   }
 
   try {

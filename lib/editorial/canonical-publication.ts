@@ -305,11 +305,19 @@ export function executePostPublicationEffects(
 
   // 2. Invalidate Next.js ISR caches dynamically (server-safe boundary)
   void (async () => {
-    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
-    await invalidatePublicStoryCaches({
-      slug: story.slug,
-      relatedTopicIds: story.relatedTopicIds,
-      category: story.category,
-    });
+    try {
+      const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+      await invalidatePublicStoryCaches({
+        slug: story.slug,
+        relatedTopicIds: story.relatedTopicIds,
+        category: story.category,
+      });
+    } catch (err) {
+      console.error('[CanonicalPublication] Post-publication cache invalidation failed:', {
+        storyId: story.id,
+        slug: story.slug,
+        error: err instanceof Error ? err.message : String(err),
+      });
+    }
   })();
 }

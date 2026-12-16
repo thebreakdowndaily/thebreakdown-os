@@ -22,6 +22,7 @@ const mockState = vi.hoisted(() => ({
   revalidateTag: vi.fn(),
   rows: [] as any[],
   topicRows: [] as Array<{ id: string; slug: string }>,
+  topicError: null as { message: string } | null,
 }));
 
 vi.mock('next/cache', () => ({
@@ -70,9 +71,9 @@ function buildMockQuery(table: string) {
     }),
     then: (resolve: (value: any) => void) =>
       resolve({
-        data: table === 'topics' ? mockState.topicRows : mockState.rows,
+        data: table === 'topics' ? (mockState.topicError ? null : mockState.topicRows) : mockState.rows,
         count: table === 'topics' ? mockState.topicRows.length : mockState.rows.length,
-        error: null,
+        error: table === 'topics' ? mockState.topicError : null,
       }),
   };
   return chain;
@@ -96,6 +97,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     mockState.topicRows = [
       { id: '11111111-1111-4111-8111-111111111111', slug: 'semiconductors' },
     ];
+    mockState.topicError = null;
     mockState.rows = [
       {
         id: 'story-1',
@@ -219,7 +221,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     }
   });
 
-  it('7. invalidatePublicStoryCaches resolves UUID topic IDs to slugs and invalidates homepage, stories, story detail, topic hubs, feeds, and corrections', async () => {
+  it('7. invalidatePublicStoryCaches handles successful UUID-to-slug resolution, mixed UUID/slug refs, and missing topic records', async () => {
     await invalidatePublicStoryCaches({
       slug: 'mgnrega-reform',
       category: 'economy',
@@ -236,15 +238,51 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/employment');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/semiconductors');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/transparency/corrections');
+
+    // Missing topic record (empty data, no error) still invalidates direct slug refs without failing
+    mockState.revalidatePath.mockClear();
+    mockState.topicRows = [];
+    await invalidatePublicStoryCaches({
+      slug: 'orphan-topic-story',
+      category: 'economy',
+      relatedTopicIds: ['22222222-2222-4222-8222-222222222222'],
+    });
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/story/orphan-topic-story');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/economy');
+    expect(mockState.revalidatePath).not.toHaveBeenCalledWith('/topic/22222222-2222-4222-8222-222222222222');
   });
 
-  it('8. invalidatePublicStoryCaches & invalidateTaxonomyCache propagate genuine cache errors instead of silently swallowing them', async () => {
+  it('8. invalidatePublicStoryCaches propagates Supabase lookup errors, genuine cache failures, and falls back safely outside Next runtime', async () => {
+    // 8a. Failed Supabase topic lookup must NOT silently report success
+    mockState.topicError = { message: 'connection terminated unexpectedly' };
+    await expect(
+      invalidatePublicStoryCaches({
+        slug: 'test-slug',
+        relatedTopicIds: ['11111111-1111-4111-8111-111111111111'],
+      }),
+    ).rejects.toThrow('Failed to resolve topic UUIDs to slugs: connection terminated unexpectedly');
+    mockState.topicError = null;
+
+    // 8b. Genuine Next.js cache invalidation failure propagates
     mockState.revalidatePath.mockImplementationOnce(() => {
       throw new Error('Unexpected revalidatePath internal failure');
     });
     await expect(invalidatePublicStoryCaches({ slug: 'test-slug' })).rejects.toThrow(
       'Unexpected revalidatePath internal failure',
     );
+
+    // 8c. Unavailable Next.js cache runtime (Vitest / CLI / Worker) falls back cleanly without hitting db()
+    mockState.selectCalls = [];
+    mockState.revalidateTag.mockImplementationOnce(() => {
+      throw new Error('Static generation store missing');
+    });
+    await expect(
+      invalidatePublicStoryCaches({
+        slug: 'non-next-slug',
+        relatedTopicIds: ['11111111-1111-4111-8111-111111111111'],
+      }),
+    ).resolves.toBeUndefined();
+    expect(mockState.selectCalls).toHaveLength(0);
 
     mockState.revalidateTag.mockImplementationOnce(() => {
       throw new Error('Static generation store missing');
