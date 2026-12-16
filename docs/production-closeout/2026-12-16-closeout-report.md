@@ -3,11 +3,11 @@
 **Date:** 2026-12-16  
 **Branch:** `fix/production-closeout-20261216`  
 **Follow-up PR:** [#194](https://github.com/thebreakdowndaily/thebreakdown-os/pull/194) (`OPEN`, base `main`)  
-**Verified Code & Migration Commit SHA:** `15ee100ad82904a81bda092874223692845beb7b`  
+**Verified Code, Test & Migration Commit SHA:** `4628eba7dca924ab5485bbc851072f0cc6603777`  
 **Baseline `main` Merge Commit:** `f8c5f218f8a75dda0872523ba0e04968e95d02b9` (PR #192 + PR #193)  
 **Production Domain:** `https://thebreakdown.in`  
 **Vercel Project:** `thebreakdown-os` (`prj_WcVDpSso6PPWWOPKwoBRC9lm0huO`, team `bholebababhakti108-makers-projects`)  
-**Vercel Preview Deployment:** `dpl_F6Pf3v5owBqHR6wyg5pWXemkicXs` (`Ready`, `https://thebreakdown-i7lioxmaz-bholebababhakti108-makers-projects.vercel.app`)  
+**Vercel Preview Deployment (`4628eba7`):** `dpl_5Y67eSGLx6Mp3Bs3459wpa5hxs7E` (`Ready`, `https://thebreakdown-2gs3e4tro-bholebababhakti108-makers-projects.vercel.app`)  
 **Supabase Projects:** Production `mskyhaunnlwtwvsqcmav` (`ap-south-1`), Staging `lvfovvidtowadmnggzzf` (`ap-northeast-2`) under Free-plan Org `pwfzmsccchpaqwwimoih`
 
 ---
@@ -30,7 +30,8 @@ Repository-side engineering, build fixes, health diagnostics, outbox-fencing par
 - **Observed Failure:** Build `dpl_5D1N6KrMzVrCUgt3zkK54mZiNrhx` (Production target, commit `f8c5f21` on `main`) passed Next.js `15.5.31` webpack compilation and TypeScript validation, then crashed in `Collecting page data for /country/[slug]` when `bootstrapServices({ publicOnly: true })` triggered `SupabaseEntityRepository.getEntitiesByType('country')` under `DATA_PROVIDER=supabase`, hitting Supabase's `402 exceed_egress_quota` response.
 - **Root Cause & Fix:**
   - `app/country/[slug]/page.tsx` and `app/organization/[slug]/page.tsx` were pure 1-line `redirect('/entity/' + slug)` routes that needlessly ran `generateStaticParams()` against Supabase. Both were converted to `export const dynamic = 'force-dynamic'`.
-  - Added `safeBuildStaticParams()` in `lib/isr/static-params.ts` across `app/entity/[slug]/page.tsx`, `app/fix/[slug]/page.tsx`, `app/topic/[slug]/page.tsx`, `app/investigation/[slug]/page.tsx`, and `lib/story/resolver.ts` (`getAllStoryAndChapterSlugs`) so build-time static pre-warming degrades cleanly to on-demand ISR (`dynamicParams = true`, `revalidate = 3600`) if Supabase is quota-restricted during `DATA_PROVIDER=supabase` builds without returning mock data at runtime.
+  - Added `classifyBuildStaticParamsError()` and `safeBuildStaticParams()` in `lib/isr/static-params.ts` across `app/entity/[slug]/page.tsx`, `app/fix/[slug]/page.tsx`, `app/topic/[slug]/page.tsx`, `app/investigation/[slug]/page.tsx`, and `lib/story/resolver.ts` (`getAllStoryAndChapterSlugs`).
+  - **PR #194 Review Fix — Fail-Closed Transient Build Error Classification:** Initial `safeBuildStaticParams()` caught every exception under `DATA_PROVIDER=supabase`, which could mask missing tables (`42P01`/`PGRST205`), invalid queries (`400`/`42703`/`PGRST100`), auth/permission failures (`401`/`403`/`42501`), or programming errors (`TypeError`, etc.). Updated `classifyBuildStaticParamsError()` in `lib/isr/static-params.ts` to allow `[]` fallback with a sanitized `[build]` reason (`routeLabel` + classified reason only, no credentials/URLs/headers) **strictly** for HTTP `402` (`exceed_egress_quota`), HTTP `429`, HTTP `5xx`, transient PostgreSQL connection codes (`08*`/`53300`/`57P01..03`), and recognized network connection/timeout failures (`ECONNRESET`, `ETIMEDOUT`, `fetch failed`, `AbortError`/`TimeoutError`), while rethrowing all schema, auth, query, programming, unrecognized, and `memory`-provider errors.
 - **Live Vercel Checks Preserved:** Production `/api/health` readiness remains fail-closed (requires Supabase REST root HTTP `200`). Enhanced `lib/health/checker.ts` with `probePersistenceDiagnostics()` reporting sanitized `diagnostics.persistence` (`verified`, `quota_restricted`, `unauthorized`, `unavailable`, `not_configured`, `cross_environment_mismatch`, `unexpected_response`) only to authorized monitoring callers. Stopped partial bypass-token / service-key prefix logging in `scripts/verify-deployment-health.ts` and `scripts/verify-staging-corrections-smoke.ts` (`configured` / `not configured` only).
 
 ---
@@ -51,7 +52,10 @@ Read-only inspection documented in:
 - **Forward-Only Migrations Created (via `supabase migration new`):**
   1. `supabase/migrations/20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` (`22,932` bytes, `sha256: cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e`)
   2. `supabase/migrations/20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` (`13,251` bytes, `sha256: 9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956`)
-- **Application Outbox Fencing Parity:** Updated `services/editorial/topic-autopilot.ts` to carry `leaseToken` and `claimGeneration` and pass `p_lease_token`, `p_expected_attempts`, and `p_expected_generation` when completing or failing claimed outbox effects.
+- **Application Outbox Fencing Parity & PR #194 Fail-Closed Fix:**
+  - Updated `services/editorial/topic-autopilot.ts` so `dispatchDurableOutboxEffects()` and `recoverPendingAutopilotOutbox()` capture and pass `leaseToken`, `claimGeneration`, and `attempts` (`OutboxFencingOptions`) to `completeOutboxEffect()` / `failOutboxEffect()`.
+  - **Root Cause & Fix:** Initial in-memory and file-backed fencing checks used `fencing?.leaseToken && entry.leaseToken && ...`, which allowed mutation when either the supplied token or stored token was absent, did not check `status === 'claimed'` or non-expired `leaseExpiresAt`, allowed `SupabaseTopicAutopilotStore` to forward empty strings toward UUID RPC params, and silently ignored `undefined` returns in `dispatchDurableOutboxEffects()` / `recoverPendingAutopilotOutbox()`.
+  - Added shared `canMutateClaimedOutboxEntry()` across `InMemoryTopicAutopilotStore` and `FileTopicAutopilotStore` requiring non-empty matching `leaseToken`, `status === 'claimed'`, unexpired `leaseExpiresAt > now`, and matching `expectedAttempts` / `expectedGeneration` without mutating rejected entries; made `SupabaseTopicAutopilotStore` fail closed locally when `leaseToken` is missing/blank; updated `dispatchDurableOutboxEffects()` to throw `AutopilotPersistenceError` on rejected completion and `recoverPendingAutopilotOutbox()` to record `staleRejected` instead of counting rejected stale completions/failures as `completed` or `failed`; cleared `leaseToken` on `requeueOutboxEffect()`; and updated `tests/topic-autopilot.test.ts` (`killSecondEffectStore` + full fencing regression matrix).
 - **Migration Verifier Updated:** `scripts/verify-migrations.ts` validates legacy `001`–`037` plus strictly ordered 14-digit timestamped forward migrations (`39/39` files pass) and requires `ENABLE ROW LEVEL SECURITY` on every new forward table.
 
 ### Advisor Baselines (`get_advisors`)
@@ -69,23 +73,23 @@ Full breakdown recorded in `docs/production-closeout/supabase-egress-evidence-20
 
 ---
 
-## 5. Verification Results Run on Closeout Branch
+## 5. Verification Results Run on Closeout Branch (`4628eba7`)
 
 | Check / Suite | Command | Outcome | Notes |
 |---|---|---|---|
-| TypeScript strict | `npm run check:type` | **PASSED (0 errors)** | Clean on closeout branch |
-| ESLint | `npm run check:lint` | **PASSED (0 errors)** | 514 pre-existing warnings |
-| Migration Safety & Embedded PG Enforcement | `npm run test:migration` | **PASSED (39/39 migrations, 115/115 PG assertions)** | Verifies `001`..`037` + `20261216161710` + `20261216161804`, RLS, F-03 direct write block, F-06 `lease_token` fencing, GSR anti-self-approval |
+| TypeScript strict | `npm run check:type` | **PASSED (0 errors)** | Clean on `4628eba7` |
+| ESLint | `npm run check:lint` | **PASSED (0 errors)** | Pre-existing warnings only |
+| Migration Safety & Embedded PG Enforcement | `npm run test:migration` | **PASSED (39/39 migrations, 117/117 PG assertions)** | Verifies `001`..`037` + `20261216161710` + `20261216161804`, RLS, F-03 direct write block, F-06 `lease_token` / missing-token / expired-lease fencing, GSR anti-self-approval |
 | Dual-Path Reconciliation | `npx tsx tests/security/migration-reconciliation.test.ts` | **PASSED (6/6 assertions)** | Proves clean convergence on both Prod-like (`001..035`) and Staging-like (`001..036 + 037_auth_hardening + 038_outbox_fencing`) schemas |
-| Security Suite | `npm run test:security` | **PASSED (exit 0)** | Includes `verify-migrations`, `auth-regression`, `auth-redirect`, `rls`, `api-security`, `intel-auth`, `sec-003` (78/78) |
+| Security Suite | `npm run test:security` | **PASSED (exit 0)** | Includes `verify-migrations` (39/39), `auth-regression` (30/30), `auth-redirect` (9/9), `rls` (75/75), `api-security` (45/45; live DB check skipped without remote credentials), `intel-auth` (1222/1222), `sec-003` (78/78) |
 | Core Test Chain | `npm run test` | **PASSED (exit 0)** | All 35 chained script suites passed |
-| Focused Regression Vitest | `npx vitest run tests/build-static-params.test.ts tests/health-contract.test.ts tests/verify-deployment-health.test.ts tests/staging-corrections-smoke.test.ts tests/topic-autopilot.test.ts tests/editorial/gsr-ledger-service.test.ts tests/supabase-egress-optimization.test.ts` | **PASSED (7/7 files, 72/72 tests)** | Covers static-params guard, health `402`/`401`/redaction, autopilot outbox fencing, GSR ledger, egress cache |
-| Full Vitest Suite | `npm run test:vitest` | **155/160 files passed (1585/1601 tests); 4 pre-existing baseline files failed, 1 skipped** | Pre-existing failures untouched from `origin/main` (`f8c5f218`): 3 image-manifest tests affected by `main` commit `9bb03787` (`tests/editorial-remediation-quality.test.ts`, `tests/story-image-context-gate.test.ts`, `tests/image-intelligence/image-contract-regression.test.ts`) + live Supabase `tests/phase2b1-reconciliation.test.ts` (`fetch failed`) |
-| Production Build | `npm run build` | **PASSED (`1,104` routes)** | `/country/[slug]` and `/organization/[slug]` dynamic; `/timeline` 1h ISR |
-| Playwright WCAG AA | `npx playwright test tests/e2e/accessibility.spec.ts --project=chromium --project="Mobile Chrome" --workers=1` | **PASSED (10/10)** | Desktop Chromium + Mobile Chrome across `/`, `/search`, `/topic/economy`, `/entity/un`, `/story/mgnrega-reform` |
-| Live `https://thebreakdown.in` Probe | `node` HTTP check (`2026-12-16T16:29:40Z`) | Liveness `200`, Readiness `503` | Homepage `200`, `/newsroom` `307 -> /login?redirect=%2Fnewsroom`, running SHA `9a2e36ac3e600f575126ab781226911be91e3bed` |
-| PR #194 CI & Security Checks (`15ee100a`) | `gh pr checks 194` | **PASSED (all active)** | Passed: `1. Validate & Test (CI)`, `Continuous Integration & Release Gates` (`pull_request` & `push`), `Gitleaks`, `OSV — block newly introduced dependency vulnerabilities / osv-scan`, `verify`, `Vercel`, `Vercel Preview Comments`. Skipped (event/schedule gated): `2. Verify Staging Deployment Health`, `3. Verify Production Edge Health & Canary Gate`, `OSV — scheduled/current dependency inventory`. |
-| Vercel Preview Deployment (`15ee100a`) | `dpl_F6Pf3v5owBqHR6wyg5pWXemkicXs` | **Ready** | URL `https://thebreakdown-i7lioxmaz-bholebababhakti108-makers-projects.vercel.app`; `GET /api/health?type=liveness` responds `302 -> https://vercel.com/sso-api` (`ssoProtection: all_except_custom_domains`). |
+| Focused Review Regression Vitest | `npx vitest run tests/build-static-params.test.ts tests/topic-autopilot.test.ts tests/editorial/gsr-ledger-service.test.ts tests/health-contract.test.ts tests/supabase-egress-optimization.test.ts` | **PASSED (5/5 files, 55/55 tests)** | Covers `safeBuildStaticParams` transient allowlist (10 tests), InMemory/File/Supabase outbox fencing & caller rejection (15 tests), GSR ledger (6), health contract (14), egress cache (10) |
+| Full Vitest Suite | `npm run test:vitest` | **156/161 files passed (1599/1615 tests); 4 pre-existing baseline files failed, 1 skipped** | Zero new failures. Pre-existing failures untouched from `origin/main` (`f8c5f218`): 3 image-manifest tests affected by `main` commit `9bb03787` (`tests/editorial-remediation-quality.test.ts`, `tests/story-image-context-gate.test.ts`, `tests/image-intelligence/image-contract-regression.test.ts`) + live Supabase `tests/phase2b1-reconciliation.test.ts` (`fetch failed`) |
+| Production Build | `npm run build` | **PASSED (`exit 0`)** | `/country/[slug]` and `/organization/[slug]` dynamic; `/timeline` 1h ISR |
+| Playwright WCAG AA (`15ee100a`) | `npx playwright test tests/e2e/accessibility.spec.ts --project=chromium --project="Mobile Chrome" --workers=1` | **PASSED (10/10)** | Desktop Chromium + Mobile Chrome across `/`, `/search`, `/topic/economy`, `/entity/un`, `/story/mgnrega-reform` |
+| Live `https://thebreakdown.in` Probe (`15ee100a`) | `node` HTTP check (`2026-12-16T16:29:40Z`) | Liveness `200`, Readiness `503` | Homepage `200`, `/newsroom` `307 -> /login?redirect=%2Fnewsroom`, running SHA `9a2e36ac3e600f575126ab781226911be91e3bed` |
+| PR #194 CI & Security Checks (`4628eba7`) | `gh pr checks 194` | **PASSED (all active)** | Passed: `1. Validate & Test (CI)` (`5m36s`), `Continuous Integration & Release Gates` (`7m13s` & `5m9s`), `Gitleaks` (`9s`), `OSV — block newly introduced dependency vulnerabilities / osv-scan` (`40s`), `verify` (`1m1s`), `Vercel`, `Vercel Preview Comments`. Skipped (event/schedule gated): `2. Verify Staging Deployment Health`, `3. Verify Production Edge Health & Canary Gate`, `OSV — scheduled/current dependency inventory`. |
+| Vercel Preview Deployment (`4628eba7`) | `dpl_5Y67eSGLx6Mp3Bs3459wpa5hxs7E` | **Ready** | URL `https://thebreakdown-2gs3e4tro-bholebababhakti108-makers-projects.vercel.app` |
 
 ---
 
