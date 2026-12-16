@@ -14,6 +14,17 @@ type FixInsert = TypedDatabase['public']['Tables']['fixes']['Insert'];
 
 function sb() { return getSupabaseClient().from('fixes'); }
 
+async function invalidateFixCacheBestEffort(slug?: string): Promise<void> {
+  try {
+    await invalidateTaxonomyCache('fixes', slug);
+  } catch (error) {
+    console.error('[SupabaseFixRepository] Cache invalidation failed after committed mutation:', {
+      slug,
+      error: error instanceof Error ? error.message : String(error),
+    });
+  }
+}
+
 export class SupabaseFixRepository implements FixService {
   async getFixes(params?: APIListParams): Promise<APIResponse<Fix[]>> {
     const page = Math.max(1, params?.page ?? 1);
@@ -64,15 +75,20 @@ export class SupabaseFixRepository implements FixService {
 
   async saveFix(fix: Fix) {
     const id = fix.id || crypto.randomUUID();
-    await sb().upsert(rowFromFix(fix, id)).select().single();
-    await invalidateTaxonomyCache('fixes', fix.slug);
+    const { data, error } = await sb().upsert(rowFromFix(fix, id)).select('id,slug').single();
+    if (error) throw error;
+    if (!data) throw new Error('Fix upsert completed without returning a row');
+    await invalidateFixCacheBestEffort(data.slug || fix.slug);
     return fix;
   }
 
   async deleteFix(id: string) {
+    const { data: existing, error: lookupError } = await sb().select('slug').eq('id', id).maybeSingle();
+    if (lookupError) throw lookupError;
+
     const { error } = await sb().delete().eq('id', id);
     if (error) throw error;
-    await invalidateTaxonomyCache('fixes');
+    await invalidateFixCacheBestEffort(existing?.slug || undefined);
   }
 
   async count() {
