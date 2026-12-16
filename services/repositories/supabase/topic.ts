@@ -5,7 +5,7 @@ import type { TopicService } from '../../interfaces/topic';
 import {
   PUBLIC_CACHE_TAGS,
   PUBLIC_CACHE_TTL_SECONDS,
-  invalidateTaxonomyCache,
+  invalidateTaxonomyCacheBestEffort,
   withPublicCache,
 } from '@/lib/cache/revalidation';
 
@@ -69,16 +69,34 @@ export class SupabaseTopicRepository implements TopicService {
   }
 
   async saveTopic(topic: Topic) {
+    const { data: existing, error: lookupError } = await db()
+      .from('topics')
+      .select('slug')
+      .eq('id', topic.id)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+
     const { data, error } = await db().from('topics').upsert(rowFromTopic(topic)).select().single();
     if (error) throw error;
-    await invalidateTaxonomyCache('topics', topic.slug);
+    if (!data) throw new Error('Topic upsert completed without returning a row');
+
+    const affectedSlugs = [existing?.slug, data.slug, topic.slug]
+      .filter((value): value is string => typeof value === 'string' && value.length > 0);
+    await invalidateTaxonomyCacheBestEffort('topics', affectedSlugs, 'topic upsert');
     return rowToTopic(data);
   }
 
   async deleteTopic(id: string) {
+    const { data: existing, error: lookupError } = await db()
+      .from('topics')
+      .select('slug')
+      .eq('id', id)
+      .maybeSingle();
+    if (lookupError) throw lookupError;
+
     const { error } = await db().from('topics').delete().eq('id', id);
     if (error) throw error;
-    await invalidateTaxonomyCache('topics');
+    await invalidateTaxonomyCacheBestEffort('topics', existing?.slug || undefined, 'topic deletion');
   }
 
   async count() {
