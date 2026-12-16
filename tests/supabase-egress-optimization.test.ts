@@ -92,29 +92,7 @@ vi.mock('@/lib/api-v2', async (importOriginal) => {
       from: (table: string) => buildMockQuery(table),
     }),
   };
-  it('10. Taxonomy invalidation refreshes cached API routes and best-effort writes remain successful', async () => {
-    mockState.revalidatePath.mockClear();
-    await invalidateTaxonomyCache('topics', ['old-topic-slug', 'new-topic-slug']);
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/api/v2/topics');
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/old-topic-slug');
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/new-topic-slug');
 
-    mockState.revalidatePath.mockClear();
-    await invalidateTaxonomyCache('fixes', ['old-fix-slug', 'new-fix-slug']);
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/api/v2/fixes');
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/fix/old-fix-slug');
-    expect(mockState.revalidatePath).toHaveBeenCalledWith('/fix/new-fix-slug');
-
-    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
-    mockState.revalidatePath.mockImplementationOnce(() => {
-      throw new Error('Cache runtime unavailable after committed taxonomy write');
-    });
-    await expect(
-      invalidateTaxonomyCacheBestEffort('topics', 'committed-topic', 'test topic update'),
-    ).resolves.toBeUndefined();
-    expect(log).toHaveBeenCalled();
-    log.mockRestore();
-  });
 
 });
 
@@ -407,5 +385,29 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
         [PUBLIC_CACHE_TAGS.TOPICS],
       ),
     ).rejects.toThrow('Database connection refused');
+  });
+
+  it('10. Taxonomy invalidation refreshes cached API routes and best-effort writes remain successful', async () => {
+    mockState.revalidatePath.mockClear();
+    await invalidateTaxonomyCache('topics', ['old-topic-slug', 'new-topic-slug']);
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/api/v2/topics');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/old-topic-slug');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/new-topic-slug');
+
+    mockState.revalidatePath.mockClear();
+    await invalidateTaxonomyCache('fixes', ['old-fix-slug', 'new-fix-slug']);
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/api/v2/fixes');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/fix/old-fix-slug');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/fix/new-fix-slug');
+
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    mockState.revalidatePath.mockImplementationOnce(() => {
+      throw new Error('Cache runtime unavailable after committed taxonomy write');
+    });
+    await expect(
+      invalidateTaxonomyCacheBestEffort('topics', 'committed-topic', 'test topic update'),
+    ).resolves.toBeUndefined();
+    expect(log).toHaveBeenCalled();
+    log.mockRestore();
   });
 });

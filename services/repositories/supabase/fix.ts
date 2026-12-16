@@ -64,10 +64,16 @@ export class SupabaseFixRepository implements FixService {
 
   async saveFix(fix: Fix) {
     const id = fix.id || crypto.randomUUID();
+    const { data: existing, error: lookupError } = await sb().select('slug').eq('id', id).maybeSingle();
+    if (lookupError) throw lookupError;
+
     const { data, error } = await sb().upsert(rowFromFix(fix, id)).select('id,slug').single();
     if (error) throw error;
     if (!data) throw new Error('Fix upsert completed without returning a row');
-    await invalidateTaxonomyCacheBestEffort('fixes', data.slug || fix.slug, 'fix upsert');
+
+    const affectedSlugs = [existing?.slug, data.slug || fix.slug]
+      .filter((value): value is string => typeof value === 'string' && value.length > 0);
+    await invalidateTaxonomyCacheBestEffort('fixes', affectedSlugs, 'fix upsert');
     return { ...fix, id, slug: data.slug || fix.slug };
   }
 

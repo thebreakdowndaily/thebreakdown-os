@@ -33,7 +33,14 @@ export async function GET(): Promise<Response> {
 
   // Fetch published stories from the service layer
   const services = bootstrapServices({ publicOnly: true });
-  const allStories = (await services.stories.getPublicStorySummaries({ pageSize: 100 })).data;
+  const firstPage = await services.stories.getPublicStorySummaries({ page: 1, pageSize: 100 });
+  const allStories = [...firstPage.data];
+  const totalStories = Math.min(firstPage.meta?.total ?? firstPage.data.length, 200);
+  const totalPages = Math.ceil(totalStories / 100);
+  if (totalPages > 1) {
+    const secondPage = await services.stories.getPublicStorySummaries({ page: 2, pageSize: 100 });
+    allStories.push(...secondPage.data);
+  }
 
   // Filter to only stories published within the news window
   const recentStories = allStories.filter((story) => {
