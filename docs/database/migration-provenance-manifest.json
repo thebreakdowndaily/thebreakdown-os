@@ -1,5 +1,5 @@
 {
-  "generatedAt": "2026-12-16T06:54:28.505Z",
+  "generatedAt": "2026-12-16T11:34:00.000Z",
   "canonicalMigrations": [
     {
       "file": "001_create_tables.sql",
@@ -183,8 +183,8 @@
     },
     {
       "file": "037_gsr_authenticated_reviewer_ledger.sql",
-      "sha256": "59e40af802582c057aaa717a3c4130e99749bd54eedd3285bb30e12ac636d294",
-      "bytes": 12981
+      "sha256": "43dcf10cf3fc0da57ec59a122554088ee0948d0531776b05d0bed971ab694a20",
+      "bytes": 13164
     }
   ],
   "archivedHotfixes": [
