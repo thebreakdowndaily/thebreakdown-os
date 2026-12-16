@@ -1,4 +1,4 @@
-import type { Story, Topic, APIListParams, APIResponse } from '@/types/canonical';
+import type { Story, StorySummary, Topic, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
 import type { StoryService } from '../../interfaces/story';
 import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
@@ -18,7 +18,7 @@ const MAX_PAGE_SIZE = 100;
  * to avoid transferring ~443 KB per list request when only metadata/card fields are needed.
  */
 export const STORY_SUMMARY_COLUMNS =
-  'id, slug, title, headline, summary, category, status, hero_image, hero_image_alt, hero_image_is_decorative, author, evidence_score, reading_time, published_at, created_at, updated_at, tags, is_test_artifact, related_topic_ids';
+  'id, slug, title, headline, summary, category, status, hero_image, hero_image_alt, hero_image_is_decorative, author, evidence_score, reading_time, published_at, created_at, updated_at, updated_by, tags, is_test_artifact, related_topic_ids';
 
 export function normalizePagination(params?: APIListParams): { page: number; pageSize: number } {
   const page = Math.max(1, params?.page ?? 1);
@@ -48,10 +48,19 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getStorySummaries(params);
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select('*', { count: 'exact' });
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map(rowToStory),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
-  async getStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+  async getStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
@@ -159,10 +168,24 @@ export class SupabaseStoryRepository implements StoryService {
   }
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getPublicStorySummaries(params);
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select('*', { count: 'exact' });
+    const now = new Date().toISOString();
+    query = query
+      .eq('status', 'published')
+      .eq('is_test_artifact', false)
+      .lte('published_at', now);
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map(rowToStory),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
-  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
     const now = new Date().toISOString();
@@ -186,7 +209,7 @@ export class SupabaseStoryRepository implements StoryService {
    */
   async getPublicStoriesForTopic(
     topic: Pick<Topic, 'id' | 'slug' | 'storyIds' | 'featuredStoryIds'>,
-  ): Promise<APIResponse<Story[]>> {
+  ): Promise<APIResponse<StorySummary[]>> {
     const now = new Date().toISOString();
     const buildPublicQuery = () => db()
       .from('stories')
@@ -216,9 +239,9 @@ export class SupabaseStoryRepository implements StoryService {
 
     const readAllPages = async (
       makeQuery: () => ReturnType<typeof buildPublicQuery>,
-    ): Promise<Story[]> => {
+    ): Promise<StorySummary[]> => {
       const pageSize = 250;
-      const stories: Story[] = [];
+      const stories: StorySummary[] = [];
       let page = 0;
 
       while (true) {
@@ -241,7 +264,7 @@ export class SupabaseStoryRepository implements StoryService {
     };
 
     const results = await Promise.all(queryFactories.map(readAllPages));
-    const uniqueStories = new Map<string, Story>();
+    const uniqueStories = new Map<string, StorySummary>();
     for (const story of results.flat()) uniqueStories.set(story.id, story);
     const data = [...uniqueStories.values()].sort(
       (left, right) => Date.parse(right.publishedAt) - Date.parse(left.publishedAt),
@@ -278,11 +301,12 @@ export type StorySummaryRow = Pick<
   | 'published_at'
   | 'created_at'
   | 'updated_at'
+  | 'updated_by'
   | 'tags'
   | 'related_topic_ids'
 > & { is_test_artifact?: boolean | null };
 
-export function rowToStorySummary(row: StorySummaryRow): Story {
+export function rowToStorySummary(row: StorySummaryRow): StorySummary {
   return {
     id: row.id,
     slug: row.slug,
@@ -305,15 +329,8 @@ export function rowToStorySummary(row: StorySummaryRow): Story {
     publishedAt: row.published_at || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,
+    updatedBy: row.updated_by || undefined,
     tags: row.tags || [],
-    blocks: [],
-    sources: [],
-    claims: [],
-    timeline: [],
-    faq: [],
-    charts: [],
-    relatedStoryIds: [],
-    relatedEntityIds: [],
     relatedTopicIds: row.related_topic_ids || [],
   };
 }

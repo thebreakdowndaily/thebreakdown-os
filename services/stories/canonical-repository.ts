@@ -1,4 +1,4 @@
-import type { Story, APIListParams, APIResponse } from '@/types/canonical';
+import type { Story, StorySummary, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
 import type { StoryService } from '@/services/interfaces/story';
 import {
@@ -23,10 +23,16 @@ export class CanonicalStoryService implements StoryService {
     return this.evidenceVault;
   }
   async getStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getStorySummaries(params);
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select('*', { count: 'exact' });
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return { data: (data || []).map(rowToStory), meta: { total: count || 0, page, pageSize } };
   }
 
-  async getStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+  async getStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
@@ -155,10 +161,21 @@ export class CanonicalStoryService implements StoryService {
   }
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getPublicStorySummaries(params);
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select('*', { count: 'exact' });
+    const now = new Date().toISOString();
+    query = query
+      .eq('status', 'published')
+      .eq('is_test_artifact', false)
+      .lte('published_at', now);
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return { data: (data || []).map(rowToStory), meta: { total: count || 0, page, pageSize } };
   }
 
-  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
+  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const { page, pageSize } = normalizePagination(params);
     let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
     const now = new Date().toISOString();

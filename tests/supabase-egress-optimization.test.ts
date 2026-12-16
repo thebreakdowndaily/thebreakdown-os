@@ -5,20 +5,23 @@ import {
   STORY_SUMMARY_COLUMNS,
   SupabaseStoryRepository,
 } from '@/services/repositories/supabase/story';
+import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { CanonicalStoryService } from '@/services/stories/canonical-repository';
 import {
   PUBLIC_CACHE_TAGS,
   PUBLIC_CACHE_TTL_SECONDS,
   invalidatePublicStoryCaches,
+  invalidateTaxonomyCache,
   withPublicCache,
 } from '@/lib/cache/revalidation';
 import { REMEDIATED_SEMICONDUCTOR_STORY } from '@/lib/editorial/drafts/remediated-stories';
 
 const mockState = vi.hoisted(() => ({
-  selectCalls: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]>; range?: [number, number] }>,
+  selectCalls: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] }>,
   revalidatePath: vi.fn(),
   revalidateTag: vi.fn(),
   rows: [] as any[],
+  topicRows: [] as Array<{ id: string; slug: string }>,
 }));
 
 vi.mock('next/cache', () => ({
@@ -28,10 +31,11 @@ vi.mock('next/cache', () => ({
 }));
 
 function buildMockQuery(table: string) {
-  const entry: { table: string; columns: string; eqs: Array<[string, unknown]>; range?: [number, number] } = {
+  const entry: { table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] } = {
     table,
     columns: '',
     eqs: [],
+    ins: [],
   };
 
   const chain: any = {
@@ -44,9 +48,12 @@ function buildMockQuery(table: string) {
       entry.eqs.push([col, val]);
       return chain;
     },
+    in: (col: string, vals: unknown[]) => {
+      entry.ins.push([col, vals]);
+      return chain;
+    },
     lte: () => chain,
     or: () => chain,
-    in: () => chain,
     contains: () => chain,
     order: () => chain,
     range: (from: number, to: number) => {
@@ -63,8 +70,8 @@ function buildMockQuery(table: string) {
     }),
     then: (resolve: (value: any) => void) =>
       resolve({
-        data: mockState.rows,
-        count: mockState.rows.length,
+        data: table === 'topics' ? mockState.topicRows : mockState.rows,
+        count: table === 'topics' ? mockState.topicRows.length : mockState.rows.length,
         error: null,
       }),
   };
@@ -84,8 +91,11 @@ vi.mock('@/lib/api-v2', async (importOriginal) => {
 describe('Supabase Egress Optimization & Cache Contracts', () => {
   beforeEach(() => {
     mockState.selectCalls = [];
-    mockState.revalidatePath.mockClear();
-    mockState.revalidateTag.mockClear();
+    mockState.revalidatePath.mockReset();
+    mockState.revalidateTag.mockReset();
+    mockState.topicRows = [
+      { id: '11111111-1111-4111-8111-111111111111', slug: 'semiconductors' },
+    ];
     mockState.rows = [
       {
         id: 'story-1',
@@ -104,6 +114,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
         published_at: '2026-10-01T00:00:00.000Z',
         created_at: '2026-10-01T00:00:00.000Z',
         updated_at: '2026-10-01T00:00:00.000Z',
+        updated_by: 'editor-1',
         tags: REMEDIATED_SEMICONDUCTOR_STORY.tags,
         is_test_artifact: false,
         related_topic_ids: ['technology', 'economy'],
@@ -122,12 +133,12 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     for (const col of forbidden) {
       expect(STORY_SUMMARY_COLUMNS).not.toContain(col);
     }
-    for (const required of ['id', 'slug', 'title', 'headline', 'summary', 'category', 'status', 'hero_image', 'published_at', 'updated_at', 'reading_time', 'tags']) {
+    for (const required of ['id', 'slug', 'title', 'headline', 'summary', 'category', 'status', 'hero_image', 'published_at', 'updated_at', 'updated_by', 'reading_time', 'tags']) {
       expect(STORY_SUMMARY_COLUMNS).toContain(required);
     }
   });
 
-  it('2. List & public summary methods use STORY_SUMMARY_COLUMNS and enforce public visibility filters', async () => {
+  it('2. Summary methods use STORY_SUMMARY_COLUMNS and omit JSONB fields across Supabase, Canonical, and Memory repos', async () => {
     const repo = new SupabaseStoryRepository();
     const res = await repo.getPublicStorySummaries({ page: 2, pageSize: 15 });
 
@@ -136,23 +147,31 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.selectCalls[0].eqs).toContainEqual(['status', 'published']);
     expect(mockState.selectCalls[0].eqs).toContainEqual(['is_test_artifact', false]);
     expect(mockState.selectCalls[0].range).toEqual([15, 29]);
-    expect(res.data[0].blocks).toEqual([]);
-    expect(res.data[0].claims).toEqual([]);
-    expect(res.data[0].sources).toEqual([]);
+    expect('blocks' in res.data[0]).toBe(false);
+    expect('claims' in res.data[0]).toBe(false);
+    expect('sources' in res.data[0]).toBe(false);
 
     const canonical = new CanonicalStoryService();
-    await canonical.getPublicStories({ page: 1, pageSize: 200 });
+    await canonical.getPublicStorySummaries({ page: 1, pageSize: 200 });
     expect(mockState.selectCalls[1].columns).toBe(STORY_SUMMARY_COLUMNS);
-    // Clamped to max 100
     expect(mockState.selectCalls[1].range).toEqual([0, 99]);
+
+    const mem = new MemoryStoryService([{ ...REMEDIATED_SEMICONDUCTOR_STORY, status: 'published', publicationStatus: 'published', publishedAt: '2026-10-01T00:00:00.000Z', isTestArtifact: false }]);
+    const memSummary = await mem.getPublicStorySummaries({ page: 1, pageSize: 10 });
+    expect(memSummary.data).toHaveLength(1);
+    expect('blocks' in memSummary.data[0]).toBe(false);
+    expect('claims' in memSummary.data[0]).toBe(false);
   });
 
-  it('3. Story detail methods retrieve full content via select(*)', async () => {
+  it('3. Full-detail getStories(), getPublicStories(), and getPublicStoryBySlug() retrieve complete content via select(*)', async () => {
     const repo = new SupabaseStoryRepository();
-    const detail = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
-
-    expect(mockState.selectCalls).toHaveLength(1);
+    const listFull = await repo.getPublicStories({ page: 1, pageSize: 10 });
     expect(mockState.selectCalls[0].columns).toBe('*');
+    expect(listFull.data[0].blocks.length).toBeGreaterThan(0);
+    expect(listFull.data[0].timeline.length).toBeGreaterThan(0);
+
+    const detail = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
+    expect(mockState.selectCalls[1].columns).toBe('*');
     expect(detail).toBeDefined();
     expect(detail!.blocks.length).toBeGreaterThan(0);
     expect(detail!.claims.length).toBeGreaterThan(0);
@@ -200,11 +219,11 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     }
   });
 
-  it('7. invalidatePublicStoryCaches invalidates homepage, stories, story detail, topic hubs, feeds, and corrections', async () => {
+  it('7. invalidatePublicStoryCaches resolves UUID topic IDs to slugs and invalidates homepage, stories, story detail, topic hubs, feeds, and corrections', async () => {
     await invalidatePublicStoryCaches({
       slug: 'mgnrega-reform',
       category: 'economy',
-      relatedTopicIds: ['employment'],
+      relatedTopicIds: ['employment', '11111111-1111-4111-8111-111111111111'],
       includeCorrectionsPage: true,
     });
 
@@ -215,10 +234,25 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/story/mgnrega-reform');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/economy');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/employment');
+    expect(mockState.revalidatePath).toHaveBeenCalledWith('/topic/semiconductors');
     expect(mockState.revalidatePath).toHaveBeenCalledWith('/transparency/corrections');
   });
 
-  it('8. withPublicCache executes loader and caches safely', async () => {
+  it('8. invalidatePublicStoryCaches & invalidateTaxonomyCache propagate genuine cache errors instead of silently swallowing them', async () => {
+    mockState.revalidatePath.mockImplementationOnce(() => {
+      throw new Error('Unexpected revalidatePath internal failure');
+    });
+    await expect(invalidatePublicStoryCaches({ slug: 'test-slug' })).rejects.toThrow(
+      'Unexpected revalidatePath internal failure',
+    );
+
+    mockState.revalidateTag.mockImplementationOnce(() => {
+      throw new Error('Static generation store missing');
+    });
+    await expect(invalidateTaxonomyCache('topics', 'economy')).resolves.toBeUndefined();
+  });
+
+  it('9. withPublicCache executes loader and propagates database errors without masking', async () => {
     let calls = 0;
     const result = await withPublicCache(
       async () => {
@@ -230,5 +264,15 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     );
     expect(result).toEqual(['economy']);
     expect(calls).toBe(1);
+
+    await expect(
+      withPublicCache(
+        async () => {
+          throw new Error('Database connection refused');
+        },
+        ['test-fail-key'],
+        [PUBLIC_CACHE_TAGS.TOPICS],
+      ),
+    ).rejects.toThrow('Database connection refused');
   });
 });

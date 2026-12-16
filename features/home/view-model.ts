@@ -79,14 +79,15 @@ export interface HomepageData {
 }
 
 export async function buildHomepage(services: Services): Promise<HomepageData> {
-  const allStoriesRaw = [...(await services.stories.getPublicStories({ pageSize: 100 })).data]
+  const allStoriesRaw = [...(await services.stories.getPublicStorySummaries({ pageSize: 100 })).data]
     .sort((a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime());
 
   // 1. Lead Story — dominant editorial priority (hydrate only the single lead story for full claim/source counts)
   const rawLeadSummary = allStoriesRaw[0];
-  const rawLead = rawLeadSummary
-    ? (await services.stories.getPublicStoryBySlug(rawLeadSummary.slug)) ?? rawLeadSummary
+  const fullLead = rawLeadSummary
+    ? await services.stories.getPublicStoryBySlug(rawLeadSummary.slug)
     : undefined;
+  const rawLead = fullLead ?? rawLeadSummary;
   let leadStory: HomepageLeadStory | null = null;
 
   if (rawLead) {
@@ -112,7 +113,7 @@ export async function buildHomepage(services: Services): Promise<HomepageData> {
       actionText: 'Understand the story →',
       stats: {
         claims: getStoryEvidenceSummary(rawLead).claimsTotal,
-        sources: getStoryEvidenceSummary(rawLead).primarySourcesCount || rawLead.sources.length,
+        sources: getStoryEvidenceSummary(rawLead).primarySourcesCount || (fullLead ? fullLead.sources.length : 0),
         evidenceGrade: getStoryEvidenceSummary(rawLead).evidenceGrade,
         reviewStatus: getStoryEvidenceSummary(rawLead).reviewStatus,
       },

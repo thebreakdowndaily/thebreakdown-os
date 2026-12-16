@@ -24,10 +24,59 @@ export interface StoryCacheInvalidationInput {
   includeCorrectionsPage?: boolean;
 }
 
+const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+
+function isCacheRuntimeUnavailable(err: unknown): boolean {
+  const message = err instanceof Error ? err.message.toLowerCase() : String(err).toLowerCase();
+  return (
+    message.includes('static generation store missing') ||
+    message.includes('incrementalcache') ||
+    message.includes('invariant') ||
+    message.includes('requestasyncstorage') ||
+    message.includes('cannot find module') ||
+    message.includes('outside a request')
+  );
+}
+
+/**
+ * Resolves any topic UUIDs in `relatedTopicIds` to canonical topic slugs so
+ * `/topic/<slug>` ISR routes are invalidated accurately even when UUIDs are passed.
+ */
+async function resolveTopicSlugs(refs: string[]): Promise<string[]> {
+  const resolved = new Set<string>();
+  const uuidRefs: string[] = [];
+
+  for (const ref of refs) {
+    if (!ref) continue;
+    if (UUID_PATTERN.test(ref)) {
+      uuidRefs.push(ref);
+    } else {
+      resolved.add(ref);
+    }
+  }
+
+  if (uuidRefs.length > 0) {
+    try {
+      const { db } = await import('@/lib/api-v2');
+      const { data } = await db().from('topics').select('slug').in('id', uuidRefs);
+      for (const row of data ?? []) {
+        if (row && typeof row.slug === 'string' && row.slug) {
+          resolved.add(row.slug);
+        }
+      }
+    } catch (err) {
+      console.error('[CacheRevalidation] Failed to resolve topic UUIDs to slugs:', err);
+    }
+  }
+
+  return [...resolved];
+}
+
 /**
  * Invalidate Next.js ISR paths & cache tags after story publication,
  * editorial update, correction publication, or deletion.
- * Safe no-op in non-Next runtimes (Vitest, CLI scripts, Cloudflare Workers).
+ * Safe no-op in non-Next runtimes (Vitest, CLI scripts, Cloudflare Workers);
+ * logs genuine cache invalidation errors rather than swallowing them silently.
  */
 export async function invalidatePublicStoryCaches(
   input: StoryCacheInvalidationInput = {},
@@ -46,11 +95,11 @@ export async function invalidatePublicStoryCaches(
       revalidatePath(`/story/${input.slug}`);
     }
 
-    const topicSlugs = new Set<string>();
-    if (input.category) topicSlugs.add(input.category);
-    for (const topicId of input.relatedTopicIds ?? []) {
-      if (topicId) topicSlugs.add(topicId);
-    }
+    const rawTopicRefs = [
+      ...(input.category ? [input.category] : []),
+      ...(input.relatedTopicIds ?? []),
+    ];
+    const topicSlugs = await resolveTopicSlugs(rawTopicRefs);
     for (const topicSlug of topicSlugs) {
       revalidatePath(`/topic/${topicSlug}`);
     }
@@ -58,8 +107,11 @@ export async function invalidatePublicStoryCaches(
     if (input.includeCorrectionsPage) {
       revalidatePath('/transparency/corrections');
     }
-  } catch {
-    // Non-Next execution context (test runners / workers) — no incremental cache present
+  } catch (err) {
+    if (!isCacheRuntimeUnavailable(err)) {
+      console.error('[CacheRevalidation] Story cache invalidation failed:', err);
+      throw err;
+    }
   }
 }
 
@@ -74,9 +126,15 @@ export async function invalidateTaxonomyCache(
     if (tag === 'topics') {
       revalidatePath('/topics');
       if (slug) revalidatePath(`/topic/${slug}`);
+    } else if (tag === 'fixes') {
+      revalidatePath('/fix');
+      if (slug) revalidatePath(`/fix/${slug}`);
     }
-  } catch {
-    // Non-Next execution context
+  } catch (err) {
+    if (!isCacheRuntimeUnavailable(err)) {
+      console.error(`[CacheRevalidation] Taxonomy cache invalidation failed (${tag}):`, err);
+      throw err;
+    }
   }
 }
 
@@ -84,6 +142,7 @@ export async function invalidateTaxonomyCache(
  * Wraps a public, non-user-specific read query with Next.js `unstable_cache`.
  * Falls back transparently to direct execution when Next's incremental cache
  * store is unavailable (e.g., unit tests, standalone CLI scripts).
+ * Database errors inside `loader()` always propagate and are never masked.
  */
 export async function withPublicCache<T>(
   loader: () => Promise<T>,
@@ -91,20 +150,24 @@ export async function withPublicCache<T>(
   tags: string[],
   revalidateSeconds: number = PUBLIC_CACHE_TTL_SECONDS,
 ): Promise<T> {
+  let cachedFn: (() => Promise<T>) | null = null;
   try {
     const { unstable_cache } = await import('next/cache');
-    const cachedFn = unstable_cache(loader, keyParts, {
+    cachedFn = unstable_cache(loader, keyParts, {
       revalidate: revalidateSeconds,
       tags,
     });
+  } catch (err) {
+    if (isCacheRuntimeUnavailable(err)) {
+      return loader();
+    }
+    throw err;
+  }
+
+  try {
     return await cachedFn();
   } catch (err) {
-    const message = err instanceof Error ? err.message : '';
-    if (
-      message.includes('incrementalCache') ||
-      message.includes('Invariant') ||
-      message.includes('unstable_cache')
-    ) {
+    if (isCacheRuntimeUnavailable(err)) {
       return loader();
     }
     throw err;

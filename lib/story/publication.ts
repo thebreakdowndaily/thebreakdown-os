@@ -10,7 +10,7 @@
  */
 
 import type { APIStory, PublicationStatus } from '@/utils/data-layer/types';
-import type { Story } from '@/types/canonical';
+import type { Story, StorySummary } from '@/types/canonical';
 
 // ─── Date validation ───────────────────────────────────────────────────────────
 
@@ -99,16 +99,16 @@ export function shouldIncludeInDiscovery(
 
 // ─── Canonical Story helpers ──────────────────────────────────────────────────
 
-export function storyPublicationContext(story: Story): PublicationContext {
+export function storyPublicationContext(story: Story | StorySummary): PublicationContext {
   return {
-    publicationStatus: (story as Story & { publicationStatus?: PublicationStatus }).publicationStatus,
+    publicationStatus: (story as (Story | StorySummary) & { publicationStatus?: PublicationStatus }).publicationStatus,
     publishedAt: story.publishedAt,
     isTestArtifact: story.isTestArtifact,
   };
 }
 
 export function isCanonicalStoryPublic(
-  story: Story,
+  story: Story | StorySummary,
   now: Date = new Date(),
 ): boolean {
   return isPubliclyPublished(storyPublicationContext(story), now);

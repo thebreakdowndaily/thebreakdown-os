@@ -1,14 +1,14 @@
-import type { Topic, Story, Entity, TimelineEvent } from '@/types/canonical';
+import type { Topic, Story, StorySummary, Entity, TimelineEvent } from '@/types/canonical';
 
 export interface KnowledgeTopic {
   topic: Topic;
   storyGroups?: {
-    latest: Story[];
-    important: Story[];
-    highestEvidence: Story[];
-    trending: Story[];
-    historical: Story[];
-    recommended: Story[];
+    latest: (Story | StorySummary)[];
+    important: (Story | StorySummary)[];
+    highestEvidence: (Story | StorySummary)[];
+    trending: (Story | StorySummary)[];
+    historical: (Story | StorySummary)[];
+    recommended: (Story | StorySummary)[];
   };
   rankedEntities?: {
     entity: Entity;

@@ -333,7 +333,7 @@ export async function resolveStory(slug: string): Promise<StoryResolution> {
 
 export async function getAllStoryAndChapterSlugs(): Promise<{ slug: string }[]> {
   const services = bootstrapServices({ publicOnly: true });
-  const storySlugs = (await services.stories.getPublicStories()).data.map((s) => ({ slug: s.slug }));
+  const storySlugs = (await services.stories.getPublicStorySummaries({ pageSize: 100 })).data.map((s) => ({ slug: s.slug }));
   const chapterSlugs: { slug: string }[] = [];
   try {
     seedAll();

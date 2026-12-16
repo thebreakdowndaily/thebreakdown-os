@@ -24,7 +24,7 @@ export const revalidate = 3600;
 
 export default async function StoriesPage() {
   const services = bootstrapServices({ publicOnly: true });
-  const { data: stories } = await services.stories.getPublicStories({ pageSize: 100 });
+  const { data: stories } = await services.stories.getPublicStorySummaries({ pageSize: 100 });
 
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-white">

@@ -4,11 +4,11 @@ import React, { useState, useMemo } from 'react';
 import Link from 'next/link';
 import Image from 'next/image';
 import type { APIStory } from '@/utils/data-layer/types';
-import type { Story } from '@/types/canonical';
+import type { Story, StorySummary } from '@/types/canonical';
 import { getStoryImagePresentation } from '@/lib/image-intelligence/presentation';
 
 interface StoriesArchiveProps {
-  initialStories: (APIStory | Story)[];
+  initialStories: (APIStory | Story | StorySummary)[];
 }
 
 const CATEGORIES = [

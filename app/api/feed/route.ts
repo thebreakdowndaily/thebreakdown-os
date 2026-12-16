@@ -1,9 +1,9 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/lib/bootstrap';
+import type { Story, StorySummary } from '@/types/canonical';
 import { buildRssXml, getRssAuthor } from '@/lib/rss/generator';
-import type { Story } from '@/types/canonical';
 
-function buildJsonFeed(stories: Story[]) {
+function buildJsonFeed(stories: StorySummary[]) {
   return {
     version: 'https://jsonfeed.org/version/1.1',
     title: 'The Breakdown',
@@ -30,7 +30,7 @@ export async function GET(request: NextRequest) {
   const format = searchParams.get('format') || 'rss';
 
   const services = bootstrapServices({ publicOnly: true });
-  const { data: stories } = await services.stories.getPublicStories({ pageSize: 100 });
+  const { data: stories } = await services.stories.getPublicStorySummaries({ pageSize: 100 });
   const sortedStories = [...stories].sort(
     (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime()
   );

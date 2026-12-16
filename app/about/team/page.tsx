@@ -10,7 +10,7 @@ export const metadata: Metadata = {
 
 export default async function TeamPage() {
   const services = bootstrapServices({ publicOnly: true });
-  const { data: stories } = await services.stories.getPublicStories({ pageSize: 50 });
+  const { data: stories } = await services.stories.getPublicStorySummaries({ pageSize: 50 });
   const authorMap = new Map<string, { name: string; stories: string[] }>();
   for (const s of stories) {
     const name = typeof s.author === 'string' ? s.author : (s.author as any)?.name || 'The Breakdown';

@@ -33,7 +33,7 @@ export async function GET(): Promise<Response> {
 
   // Fetch published stories from the service layer
   const services = bootstrapServices({ publicOnly: true });
-  const allStories = (await services.stories.getPublicStories({ pageSize: 200 })).data;
+  const allStories = (await services.stories.getPublicStorySummaries({ pageSize: 100 })).data;
 
   // Filter to only stories published within the news window
   const recentStories = allStories.filter((story) => {

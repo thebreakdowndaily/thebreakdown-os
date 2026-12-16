@@ -31,6 +31,8 @@ export async function POST(request: NextRequest) {
     const body = await request.json();
     const { data, error } = await db().from('fixes').insert(body as import('@/supabase/schema').Database['public']['Tables']['fixes']['Insert']).select().single();
     if (error) throw error;
+    const { invalidateTaxonomyCache } = await import('@/lib/cache/revalidation');
+    await invalidateTaxonomyCache('fixes', (data as { slug?: string } | null)?.slug);
     return created(data);
   } catch (e) { return serverError(e); }
 }

@@ -28,7 +28,7 @@ export default async function TopicsPage() {
   const storyPageSize = 100;
   const [{ data: topics }, firstStoriesPage] = await Promise.all([
     services.topics.getTopics({ pageSize: 100 }),
-    services.stories.getPublicStories({ page: 1, pageSize: storyPageSize }),
+    services.stories.getPublicStorySummaries({ page: 1, pageSize: storyPageSize }),
   ]);
 
   // Reconcile topic relationships against the actual public story set. Stored
@@ -38,7 +38,7 @@ export default async function TopicsPage() {
   const storyPageCount = Math.ceil(totalPublicStories / storyPageSize);
   const remainingStoryPages = await Promise.all(
     Array.from({ length: Math.max(0, storyPageCount - 1) }, (_, index) =>
-      services.stories.getPublicStories({ page: index + 2, pageSize: storyPageSize }),
+      services.stories.getPublicStorySummaries({ page: index + 2, pageSize: storyPageSize }),
     ),
   );
   const publicStories = [

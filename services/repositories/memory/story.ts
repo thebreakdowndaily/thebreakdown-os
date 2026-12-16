@@ -1,4 +1,4 @@
-import type { Story, Topic, APIListParams, APIResponse } from '@/types/canonical';
+import type { Story, StorySummary, Topic, APIListParams, APIResponse } from '@/types/canonical';
 import type { StoryService } from '../../interfaces/story';
 import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 import { LEGACY_PUBLIC_SLUGS } from '@/utils/data-layer/store';
@@ -6,6 +6,22 @@ import { LEGACY_PUBLIC_SLUGS } from '@/utils/data-layer/store';
 import { validateStoryEvidenceCompleteness, PublicationBlockedError, DirectPublicationForbiddenError } from '@/lib/story/evidence-guard';
 import { consumePublicationToken } from '@/lib/editorial/publication-token';
 import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+
+function toStorySummary(story: Story): StorySummary {
+  const {
+    blocks: _blocks,
+    sources: _sources,
+    claims: _claims,
+    timeline: _timeline,
+    faq: _faq,
+    charts: _charts,
+    relatedStoryIds: _relatedStoryIds,
+    relatedEntityIds: _relatedEntityIds,
+    goldStandardAudit: _goldStandardAudit,
+    ...summary
+  } = story;
+  return summary;
+}
 
 export class MemoryStoryService implements StoryService {
   private stories: Map<string, Story>;
@@ -118,16 +134,18 @@ export class MemoryStoryService implements StoryService {
     return false;
   }
 
-  async getStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getStories(params);
+  async getStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
+    const res = await this.getStories(params);
+    return { data: res.data.map(toStorySummary), meta: res.meta };
   }
 
   async getStoryDetailBySlug(slug: string): Promise<Story | undefined> {
     return this.getStoryBySlug(slug);
   }
 
-  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<Story[]>> {
-    return this.getPublicStories(params);
+  async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
+    const res = await this.getPublicStories(params);
+    return { data: res.data.map(toStorySummary), meta: res.meta };
   }
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
@@ -153,7 +171,7 @@ export class MemoryStoryService implements StoryService {
 
   async getPublicStoriesForTopic(
     topic: Pick<Topic, 'id' | 'slug' | 'storyIds' | 'featuredStoryIds'>,
-  ): Promise<APIResponse<Story[]>> {
+  ): Promise<APIResponse<StorySummary[]>> {
     const now = new Date();
     const storedStoryRefs = new Set([
       ...(topic.storyIds ?? []),
@@ -176,9 +194,10 @@ export class MemoryStoryService implements StoryService {
       (a, b) => new Date(b.publishedAt).getTime() - new Date(a.publishedAt).getTime(),
     );
 
+    const summaries = uniqueStories.map(toStorySummary);
     return {
-      data: uniqueStories,
-      meta: { total: uniqueStories.length, page: 1, pageSize: uniqueStories.length },
+      data: summaries,
+      meta: { total: summaries.length, page: 1, pageSize: summaries.length },
     };
   }
 }

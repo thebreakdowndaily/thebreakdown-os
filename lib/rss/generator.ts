@@ -15,7 +15,7 @@
  */
 
 import { bootstrapServices } from '@/lib/bootstrap';
-import type { Story } from '@/types/canonical';
+import type { Story, StorySummary } from '@/types/canonical';
 
 export const RSS_CANONICAL_FEED_URL = 'https://thebreakdown.in/rss';
 export const RSS_SITE_URL = 'https://thebreakdown.in';
@@ -61,7 +61,7 @@ export function getValidRssPubDate(
 /**
  * Resolves author name safely without exposing private metadata.
  */
-export function getRssAuthor(story: Story): string {
+export function getRssAuthor(story: Pick<Story | StorySummary, 'author'>): string {
   if (typeof story.author === 'string' && story.author.trim()) {
     return story.author.trim();
   }
@@ -81,7 +81,7 @@ export function getRssAuthor(story: Story): string {
  * Generates the authoritative RSS 2.0 XML string from a list of validated stories.
  */
 export function buildRssXml(
-  stories: Story[],
+  stories: StorySummary[],
   options: RssGeneratorOptions = {}
 ): string {
   const selfUrl = options.selfUrl || RSS_CANONICAL_FEED_URL;
@@ -89,7 +89,7 @@ export function buildRssXml(
 
   // Deduplicate by slug
   const seenSlugs = new Set<string>();
-  const uniqueStories: Story[] = [];
+  const uniqueStories: StorySummary[] = [];
   for (const s of stories) {
     if (!s || !s.slug || seenSlugs.has(s.slug)) continue;
     seenSlugs.add(s.slug);
@@ -97,7 +97,7 @@ export function buildRssXml(
   }
 
   // Filter to stories with valid, truthful, non-future publication dates
-  const eligibleStoriesWithDate: Array<{ story: Story; pubDate: string; time: number }> = [];
+  const eligibleStoriesWithDate: Array<{ story: StorySummary; pubDate: string; time: number }> = [];
   for (const s of uniqueStories) {
     const pubDate = getValidRssPubDate(s.publishedAt, now);
     if (!pubDate) continue; // Skip stories with invalid or absent dates (NEVER synthesize)
@@ -151,7 +151,7 @@ export async function generateAuthoritativeRssResponse(options: {
   cacheControl?: string;
 } = {}): Promise<Response> {
   const services = bootstrapServices({ publicOnly: true });
-  const response = await services.stories.getPublicStories({ pageSize: 100 });
+  const response = await services.stories.getPublicStorySummaries({ pageSize: 100 });
   const stories = response?.data || [];
 
   const xml = buildRssXml(stories, {

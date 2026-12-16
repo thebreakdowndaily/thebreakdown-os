@@ -24,6 +24,8 @@ export async function PUT(
     const { data, error } = await db().from('fixes').update(body as import('@/supabase/schema').Database['public']['Tables']['fixes']['Update']).eq('slug', slug).select().single();
     if (error) throw error;
     if (!data) return notFound('Fix');
+    const { invalidateTaxonomyCache } = await import('@/lib/cache/revalidation');
+    await invalidateTaxonomyCache('fixes', slug);
     return ok(data);
   } catch (e) { return serverError(e); }
 }
@@ -36,6 +38,8 @@ export async function DELETE(
     const { slug } = await context.params;
     const { error } = await db().from('fixes').delete().eq('slug', slug);
     if (error) throw error;
+    const { invalidateTaxonomyCache } = await import('@/lib/cache/revalidation');
+    await invalidateTaxonomyCache('fixes', slug);
     return new Response(null, { status: 204 });
   } catch (e) { return serverError(e); }
 }
