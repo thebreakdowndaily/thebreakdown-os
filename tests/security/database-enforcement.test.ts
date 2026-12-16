@@ -147,10 +147,10 @@ async function runDirectDatabaseTests() {
     console.log('Bootstrapping Supabase-compatible roles & auth stubs...');
     await client.query(BOOTSTRAP_SQL);
 
-    // Apply migrations 001..015
+    // Apply sequential legacy (001..037) + timestamped forward migrations in order
     const migrationsDir = path.join(__dirname, '..', '..', 'supabase', 'migrations');
     const files = fs.readdirSync(migrationsDir)
-      .filter(f => /^\d{3}_.*\.sql$/.test(f))
+      .filter(f => /^\d{3}_.*\.sql$/.test(f) || /^\d{14}_.*\.sql$/.test(f))
       .sort();
 
     console.log(`Applying ${files.length} migrations in sequence...`);
@@ -504,17 +504,28 @@ async function runDirectDatabaseTests() {
     `);
 
     const runIdA = 'aaaa1111-1111-4111-8111-111111111111';
+    // Direct authenticated INSERT on story_production_runs is denied; mutations must flow through service_role RPCs
+    let directAuthInsertDenied = false;
     await client.query('BEGIN');
     await actAs(client, 'authenticated', { sub: writerA });
+    try {
+      await client.query(`
+        INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
+        VALUES ('${runIdA}', 'idem-key-a-direct', 'Direct Denied', 'analysis', 'economy', '${writerA}', 'intake')
+      `);
+    } catch {
+      directAuthInsertDenied = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(directAuthInsertDenied, 'Issue #156 F-03: authenticated caller denied direct INSERT on story_production_runs');
+
     await client.query(`
-      INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
-      VALUES ('${runIdA}', 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}', 'awaiting_human_approval')
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${runIdA}'::uuid, 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}',
+        'awaiting_human_approval', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+      )
     `);
-    await client.query(`
-      INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
-      VALUES ('${runIdA}', 'autopilot.intake', '${writerA}', NULL, 'intake', 1)
-    `);
-    await client.query('COMMIT');
 
     // Writer B cannot read Writer A's run or audit events
     await client.query('BEGIN');
@@ -759,15 +770,28 @@ async function runDirectDatabaseTests() {
             }
             if (fnName === 'fn_autopilot_complete_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
-                [params.p_effect_id, params.p_completed_at],
+                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::uuid,$3::timestamptz,$4::integer,$5::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_completed_at,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
             if (fnName === 'fn_autopilot_fail_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
-                [params.p_effect_id, params.p_error, params.p_now],
+                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2::uuid,$3,$4::timestamptz,$5::integer,$6::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_error,
+                  params.p_now,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
@@ -1185,12 +1209,20 @@ async function runDirectDatabaseTests() {
       },
       buildPublicationOutboxEffects(pgLeaseRunId, pgStory, editorPrincipal),
     );
-    // Claim with 0-second lease (immediately expired) & simulate crash after eventBus.publish before completeOutboxEffect
+    // Claim with minimum valid 1-second lease anchored 5s in the past (already expired) & simulate crash
     const expiredClaim = await pgAutopilotStore.claimOutboxEffects(pgLeaseRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
+    assert(Boolean(expiredClaim[0].leaseToken) && (expiredClaim[0].claimGeneration ?? 0) >= 1, 'Issue #156 F-06: claimed outbox entries carry leaseToken and claimGeneration');
+    // Stale/wrong leaseToken cannot complete a claimed outbox row
+    const staleComplete = await pgAutopilotStore.completeOutboxEffect(
+      expiredClaim[0].id,
+      new Date(),
+      { leaseToken: '00000000-0000-4000-8000-000000000000' },
+    );
+    assert(staleComplete === undefined, 'Issue #156 F-06: mismatched leaseToken rejected by fn_autopilot_complete_outbox_effect');
     eventBus.clear();
     let busDeliveries = 0;
     const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
@@ -1446,7 +1478,7 @@ async function runDirectDatabaseTests() {
       if (firstTime) businessEffects++;
     });
     const claimed1 = await pgAutopilotStore.claimOutboxEffects(restartRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     const ev1 = claimed1.find((e) => e.effectType === 'event_bus_story_published')!;
@@ -1550,7 +1582,11 @@ async function runDirectDatabaseTests() {
       `Issue #156 Ops Concurrency: concurrent batch claims yielded exactly 1 owner (${cA.length} + ${cB.length})`,
     );
     const dlqEntry = cA[0] ?? cB[0];
-    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1');
+    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1', undefined, {
+      leaseToken: dlqEntry.leaseToken,
+      expectedAttempts: dlqEntry.attempts,
+      expectedGeneration: dlqEntry.claimGeneration,
+    });
 
     // Exhaust remaining 4 attempts (total 5) -> transitions to dead_letter + audit event
     for (let attempt = 2; attempt <= 5; attempt++) {
@@ -1785,6 +1821,30 @@ async function runDirectDatabaseTests() {
       'Issue #181 DB RLS: managing editor can insert reviewer profile',
     );
     await client.query('ROLLBACK');
+
+    // Managing editor cannot self-approve their own active reviewer profile at the DB level
+    let rlsBlockedSelfActiveProfile = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_reviewer_profiles
+           (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
+         VALUES ($1, 'Self-Approved Managing Editor', 'editor', 'active', $1, now())`,
+        [gsrEditorId]
+      );
+    } catch {
+      rlsBlockedSelfActiveProfile = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(
+      rlsBlockedSelfActiveProfile,
+      'Issue #181 DB Constraint/RLS: managing editor cannot self-approve active reviewer profile',
+    );
 
     // Managing editor creates active profile & assignment
     const profInsert = await client.query(

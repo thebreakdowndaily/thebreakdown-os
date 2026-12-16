@@ -203,6 +203,7 @@ module.exports = {
       'tests/ai/gemini-provider.test.ts',
       'tests/newsroom/agent-handoffs.test.ts',
       'tests/supabase-egress-optimization.test.ts',
+      'tests/build-static-params.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

@@ -185,6 +185,16 @@
       "file": "037_gsr_authenticated_reviewer_ledger.sql",
       "sha256": "43dcf10cf3fc0da57ec59a122554088ee0948d0531776b05d0bed971ab694a20",
       "bytes": 13164
+    },
+    {
+      "file": "20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql",
+      "sha256": "cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e",
+      "bytes": 22932
+    },
+    {
+      "file": "20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql",
+      "sha256": "9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956",
+      "bytes": 13251
     }
   ],
   "archivedHotfixes": [

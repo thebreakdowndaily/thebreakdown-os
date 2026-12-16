@@ -13,9 +13,12 @@ interface Props {
 }
 
 export async function generateStaticParams() {
-  const services = bootstrapServices({ publicOnly: true });
-  const { data: investigations } = await services.investigations.getInvestigations();
-  return investigations.map((inv) => ({ slug: inv.slug }));
+  const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
+  return safeBuildStaticParams('/investigation/[slug]', async () => {
+    const services = bootstrapServices({ publicOnly: true });
+    const { data: investigations } = await services.investigations.getInvestigations();
+    return investigations.map((inv) => ({ slug: inv.slug }));
+  });
 }
 
 export async function generateMetadata({ params }: Props): Promise<Metadata> {

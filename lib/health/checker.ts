@@ -37,6 +37,21 @@ export type SubsystemHealthState =
   | 'not_configured'
   | 'not_checked';
 
+export type PersistenceDiagnosticDetail =
+  | 'verified'
+  | 'quota_restricted'
+  | 'unauthorized'
+  | 'unavailable'
+  | 'not_configured'
+  | 'cross_environment_mismatch'
+  | 'unexpected_response';
+
+export interface PersistenceProbeResult {
+  status: SubsystemHealthState;
+  detail: PersistenceDiagnosticDetail;
+  httpStatus?: number;
+}
+
 export interface SubsystemStatus {
   domainRegistry: SubsystemHealthState;
   projectionEngine: SubsystemHealthState;
@@ -107,7 +122,7 @@ export function resolveEnvironment(req?: Request): TargetEnvironment {
   return (process.env.NODE_ENV as TargetEnvironment) || 'development';
 }
 
-export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+export async function probePersistenceDiagnostics(req?: Request): Promise<PersistenceProbeResult> {
   const env = resolveEnvironment(req);
   let sbUrl = '';
   let sbKey = '';
@@ -119,12 +134,12 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
     sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { status: 'not_configured', detail: 'not_configured' };
     }
 
     // A staging database cannot satisfy production readiness
     if (isStagingSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { status: 'degraded', detail: 'cross_environment_mismatch' };
     }
   } else if (env === 'staging') {
     // Staging readiness must use only staging configuration.
@@ -139,12 +154,12 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { status: 'not_configured', detail: 'not_configured' };
     }
 
     // A production database cannot satisfy staging readiness
     if (isProdSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { status: 'degraded', detail: 'cross_environment_mismatch' };
     }
   } else {
     // Test or local development
@@ -160,7 +175,7 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { status: 'not_configured', detail: 'not_configured' };
     }
   }
 
@@ -181,15 +196,30 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
     if (res.status === 200) {
       const contentType = res.headers.get('content-type') || '';
       if (contentType.includes('json') || contentType.includes('openapi')) {
-        return 'verified';
+        return { status: 'verified', detail: 'verified', httpStatus: 200 };
       }
-      return 'degraded';
+      return { status: 'degraded', detail: 'unexpected_response', httpStatus: 200 };
     }
 
-    return 'degraded';
+    if (res.status === 402) {
+      return { status: 'degraded', detail: 'quota_restricted', httpStatus: 402 };
+    }
+    if (res.status === 401 || res.status === 403) {
+      return { status: 'degraded', detail: 'unauthorized', httpStatus: res.status };
+    }
+    if (res.status >= 500) {
+      return { status: 'degraded', detail: 'unavailable', httpStatus: res.status };
+    }
+
+    return { status: 'degraded', detail: 'unexpected_response', httpStatus: res.status };
   } catch {
-    return 'unavailable';
+    return { status: 'unavailable', detail: 'unavailable' };
   }
+}
+
+export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+  const probe = await probePersistenceDiagnostics(req);
+  return probe.status;
 }
 
 export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
@@ -246,7 +276,8 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
   }
 
   // 2. Readiness Check: process responsiveness + verified persistence dependency
-  const persistenceStatus = await probePersistenceReadiness(request);
+  const persistenceProbe = await probePersistenceDiagnostics(request);
+  const persistenceStatus = persistenceProbe.status;
   // Readiness fails closed: MUST be 'verified' to return healthy 200.
   const isHealthy = persistenceStatus === 'verified';
 
@@ -257,7 +288,7 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
     timestamp: new Date().toISOString(),
   };
 
-  // Detailed diagnostics for authorized monitoring / tests
+  // Detailed sanitized diagnostics for authorized monitoring / tests (never exposes secrets/URLs)
   if (isAuthorizedMonitoring(request)) {
     const subsystems: SubsystemStatus = {
       domainRegistry: 'not_checked',
@@ -269,6 +300,10 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
 
     baseResponse.environment = resolveEnvironment(request);
     baseResponse.subsystems = subsystems;
+    baseResponse.diagnostics = {
+      persistence: persistenceProbe.detail,
+      ...(persistenceProbe.httpStatus !== undefined ? { persistenceHttpStatus: persistenceProbe.httpStatus } : {}),
+    };
     baseResponse.uptimeSeconds = Math.floor(process.uptime());
     baseResponse.version = '1.0.0-beta';
   }

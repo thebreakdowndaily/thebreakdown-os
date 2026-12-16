@@ -70,16 +70,19 @@ function createJsonLd(vm: {
 }
 
 export async function generateStaticParams() {
-  const services = bootstrapServices({ publicOnly: true });
-  const all = (await services.entities.getEntities({ pageSize: 100 })).data;
-  const eligiblePaths = [];
-  for (const e of all) {
-    const vm = await buildEntityTerminalViewModel(services, e.slug);
-    if (vm) {
-      eligiblePaths.push({ slug: e.slug });
+  const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
+  return safeBuildStaticParams('/entity/[slug]', async () => {
+    const services = bootstrapServices({ publicOnly: true });
+    const all = (await services.entities.getEntities({ pageSize: 100 })).data;
+    const eligiblePaths = [];
+    for (const e of all) {
+      const vm = await buildEntityTerminalViewModel(services, e.slug);
+      if (vm) {
+        eligiblePaths.push({ slug: e.slug });
+      }
     }
-  }
-  return eligiblePaths;
+    return eligiblePaths;
+  });
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {
