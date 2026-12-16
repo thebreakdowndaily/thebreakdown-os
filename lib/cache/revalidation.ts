@@ -127,24 +127,44 @@ export async function invalidatePublicStoryCaches(
 
 export async function invalidateTaxonomyCache(
   tag: 'topics' | 'fixes',
-  slug?: string,
+  slug?: string | string[],
 ): Promise<void> {
   try {
     const { revalidatePath, revalidateTag } = await import('next/cache');
     revalidateTag(tag);
     revalidatePath('/');
+    const slugs = [...new Set((Array.isArray(slug) ? slug : slug ? [slug] : []).filter(Boolean))];
     if (tag === 'topics') {
       revalidatePath('/topics');
-      if (slug) revalidatePath(`/topic/${slug}`);
+      for (const value of slugs) revalidatePath(`/topic/${value}`);
     } else if (tag === 'fixes') {
       revalidatePath('/fix');
-      if (slug) revalidatePath(`/fix/${slug}`);
+      for (const value of slugs) revalidatePath(`/fix/${value}`);
     }
   } catch (err) {
     if (!isCacheRuntimeUnavailable(err)) {
       console.error(`[CacheRevalidation] Taxonomy cache invalidation failed (${tag}):`, err);
       throw err;
     }
+  }
+}
+
+/**
+ * Cache invalidation is a post-commit side effect for mutations. Preserve the
+ * successful write response while keeping failures observable for monitoring.
+ */
+export async function invalidateTaxonomyCacheBestEffort(
+  tag: 'topics' | 'fixes',
+  slugs: string | string[] | undefined,
+  operation: string,
+): Promise<void> {
+  try {
+    await invalidateTaxonomyCache(tag, slugs);
+  } catch (error) {
+    console.error(`[CacheRevalidation] ${tag} cache invalidation failed after ${operation}:`, {
+      slugs,
+      error: error instanceof Error ? error.message : String(error),
+    });
   }
 }
 
