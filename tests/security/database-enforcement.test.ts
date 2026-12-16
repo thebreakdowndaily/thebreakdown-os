@@ -1767,6 +1767,25 @@ async function runDirectDatabaseTests() {
     }
     assert(rlsBlockedNonEditorProfile, 'Issue #181 DB RLS: non-editor cannot self-create active reviewer profile');
 
+    // Managing editor may create a reviewer profile under authenticated RLS.
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const managerProfileInsert = await client.query(
+      `INSERT INTO newsroom.gsr_reviewer_profiles
+         (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
+       VALUES ($1, 'Manager-approved expert', 'external_expert', 'active', $2, now())
+       RETURNING id`,
+      [gsrImposterId, gsrEditorId]
+    );
+    assert(
+      Boolean(managerProfileInsert.rows[0]?.id),
+      'Issue #181 DB RLS: managing editor can insert reviewer profile',
+    );
+    await client.query('ROLLBACK');
+
     // Managing editor creates active profile & assignment
     const profInsert = await client.query(
       `INSERT INTO newsroom.gsr_reviewer_profiles (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)

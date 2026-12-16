@@ -203,11 +203,12 @@ CREATE POLICY gsr_profiles_select_self_or_editor ON newsroom.gsr_reviewer_profil
   );
 
 DROP POLICY IF EXISTS gsr_profiles_manage_editors ON newsroom.gsr_reviewer_profiles;
+DROP POLICY IF EXISTS gsr_profiles_insert_managing_editors ON newsroom.gsr_reviewer_profiles;
 CREATE POLICY gsr_profiles_insert_managing_editors ON newsroom.gsr_reviewer_profiles
   FOR INSERT TO authenticated
   WITH CHECK (public.current_app_role() IN ('managing_editor', 'owner'));
 
-DROP POLICY IF EXISTS gsr_profiles_insert_managing_editors ON newsroom.gsr_reviewer_profiles;
+DROP POLICY IF EXISTS gsr_profiles_update_managing_editors ON newsroom.gsr_reviewer_profiles;
 CREATE POLICY gsr_profiles_update_managing_editors ON newsroom.gsr_reviewer_profiles
   FOR UPDATE TO authenticated
   USING (public.current_app_role() IN ('managing_editor', 'owner'))

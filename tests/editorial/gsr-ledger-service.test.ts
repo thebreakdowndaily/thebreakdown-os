@@ -10,6 +10,7 @@ import {
   GsrLedgerError,
   GsrLedgerService,
   InMemoryGsrLedgerRepository,
+  SupabaseGsrLedgerRepository,
 } from '@/services/editorial/gsr-ledger.service';
 import {
   handleGsrAssignmentsPost,
@@ -119,6 +120,77 @@ async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: 
 }
 
 describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () => {
+  it('requires the authenticated reviewer client for append-only event inserts', async () => {
+    const adminClient = { schema: vi.fn() } as any;
+    const adminOnlyRepo = new SupabaseGsrLedgerRepository(adminClient);
+    await expect(
+      adminOnlyRepo.insertEvent({
+        id: 'event-1',
+        assignmentId: 'assignment-1',
+        storyId: 'story-1',
+        phaseId: 1,
+        reviewerUserId: 'reviewer-1',
+        reviewerProfileId: 'profile-1',
+        profileType: 'external_expert',
+        contentFingerprint: 'fingerprint-1',
+        reviewedVersion: 1,
+        decision: 'pass',
+        eventKind: 'submitted',
+        criteriaResponses: [],
+        conflictOfInterestDeclared: false,
+        createdAt: new Date().toISOString(),
+      }),
+    ).rejects.toThrow(/Authenticated reviewer Supabase session is required/);
+    expect(adminClient.schema).not.toHaveBeenCalled();
+
+    const reviewerRow = {
+      id: 'event-2',
+      assignment_id: 'assignment-1',
+      story_id: 'story-1',
+      phase_id: 1,
+      reviewer_user_id: 'reviewer-1',
+      reviewer_profile_id: 'profile-1',
+      profile_type: 'external_expert',
+      content_fingerprint: 'fingerprint-1',
+      reviewed_version: 1,
+      decision: 'pass',
+      event_kind: 'submitted',
+      criteria_responses: [],
+      notes: null,
+      conflict_of_interest_declared: false,
+      superseded_event_id: null,
+      created_at: new Date().toISOString(),
+    };
+    const chain: any = {};
+    chain.schema = vi.fn(() => chain);
+    chain.from = vi.fn(() => chain);
+    chain.insert = vi.fn(() => chain);
+    chain.select = vi.fn(() => chain);
+    chain.single = vi.fn(async () => ({ data: reviewerRow, error: null }));
+    const reviewerClient = chain as any;
+    const repo = new SupabaseGsrLedgerRepository(adminClient, reviewerClient);
+    const saved = await repo.insertEvent({
+      id: 'event-2',
+      assignmentId: 'assignment-1',
+      storyId: 'story-1',
+      phaseId: 1,
+      reviewerUserId: 'reviewer-1',
+      reviewerProfileId: 'profile-1',
+      profileType: 'external_expert',
+      contentFingerprint: 'fingerprint-1',
+      reviewedVersion: 1,
+      decision: 'pass',
+      eventKind: 'submitted',
+      criteriaResponses: [],
+      conflictOfInterestDeclared: false,
+      createdAt: new Date().toISOString(),
+    });
+    expect(saved.id).toBe('event-2');
+    expect(reviewerClient.schema).toHaveBeenCalledWith('newsroom');
+    expect(reviewerClient.from).toHaveBeenCalledWith('gsr_review_events');
+    expect(adminClient.schema).not.toHaveBeenCalled();
+  });
+
   it('blocks profile self-approval and non-managing-editor profile registration', async () => {
     const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
     const editor = makePrincipal('u-ed-1', 'editor');

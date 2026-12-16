@@ -125,8 +125,10 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
  */
 export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
   private readonly client: SupabaseClient;
+  private readonly reviewerClient?: SupabaseClient;
 
-  constructor(client?: SupabaseClient) {
+  constructor(client?: SupabaseClient, reviewerClient?: SupabaseClient) {
+    this.reviewerClient = reviewerClient;
     if (client) {
       this.client = client;
       return;
@@ -328,17 +330,31 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
   async insertEvent(
     event: AppendOnlyReviewEvent & { idempotencyKey?: string }
   ): Promise<AppendOnlyReviewEvent> {
+    // The database trigger requires auth.uid() and re-derives reviewer identity
+    // from the caller's active assignment. A service-role JWT has no reviewer
+    // identity, so never fall back to the administrative client for this write.
+    const reviewerClient = this.reviewerClient;
+    if (!reviewerClient) {
+      throw new GsrLedgerError(
+        'Authenticated reviewer Supabase session is required to submit a GSR review event.',
+        401,
+      );
+    }
+
     if (event.idempotencyKey) {
-      const { data: existing } = await this.client
+      const { data: existing, error: lookupError } = await reviewerClient
         .schema('newsroom')
         .from('gsr_review_events')
         .select('*')
         .eq('idempotency_key', event.idempotencyKey)
         .maybeSingle();
+      if (lookupError) {
+        throw new GsrLedgerError(`Failed to check GSR review idempotency key: ${lookupError.message}`, 503);
+      }
       if (existing) return this.mapEvent(existing);
     }
 
-    const { data, error } = await this.client
+    const { data, error } = await reviewerClient
       .schema('newsroom')
       .from('gsr_review_events')
       .insert({
@@ -644,6 +660,6 @@ export class GsrLedgerService {
   }
 }
 
-export function createProductionGsrLedgerService(): GsrLedgerService {
-  return new GsrLedgerService(new SupabaseGsrLedgerRepository());
+export function createProductionGsrLedgerService(options: { reviewerClient?: SupabaseClient } = {}): GsrLedgerService {
+  return new GsrLedgerService(new SupabaseGsrLedgerRepository(undefined, options.reviewerClient));
 }

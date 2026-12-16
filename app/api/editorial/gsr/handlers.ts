@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { z } from 'zod';
 import { getCurrentPrincipal, type Principal } from '@/features/auth/principal';
+import { getSupabaseAuth } from '@/features/auth/auth-server';
+import type { SupabaseClient } from '@supabase/supabase-js';
 import { bootstrapServices } from '@/services/bootstrap';
 import type { StoryService } from '@/services/interfaces/story';
 import {
@@ -13,6 +15,7 @@ import type { ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
 export interface GsrRouteDeps {
   getPrincipal?: () => Promise<Principal | null>;
   getLedger?: () => GsrLedgerService;
+  getReviewerClient?: () => Promise<SupabaseClient>;
   getStoryRepo?: () => Promise<StoryService>;
 }
 
@@ -77,9 +80,17 @@ function handleGsrError(err: unknown): NextResponse {
   return NextResponse.json({ error: msg }, { status: 500 });
 }
 
-async function resolveDeps(deps: GsrRouteDeps) {
+async function resolveDeps(deps: GsrRouteDeps, options: { requireReviewerClient?: boolean } = {}) {
   const principal = await (deps.getPrincipal ? deps.getPrincipal() : getCurrentPrincipal());
-  const ledger = deps.getLedger ? deps.getLedger() : createProductionGsrLedgerService();
+  let ledger: GsrLedgerService;
+  if (deps.getLedger) {
+    ledger = deps.getLedger();
+  } else {
+    const reviewerClient = options.requireReviewerClient
+      ? await (deps.getReviewerClient ? deps.getReviewerClient() : getSupabaseAuth())
+      : undefined;
+    ledger = createProductionGsrLedgerService({ reviewerClient });
+  }
   return { principal, ledger };
 }
 
@@ -187,7 +198,7 @@ export async function handleGsrAssignmentsPost(req: NextRequest, deps: GsrRouteD
 
 export async function handleGsrEventsPost(req: NextRequest, deps: GsrRouteDeps = {}): Promise<NextResponse> {
   try {
-    const { principal, ledger } = await resolveDeps(deps);
+    const { principal, ledger } = await resolveDeps(deps, { requireReviewerClient: true });
     const body = await req.json();
     const parsed = SubmitEventSchema.safeParse(body);
     if (!parsed.success) {
