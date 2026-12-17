@@ -467,4 +467,30 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     }
   });
 
+
+  it('12. Caches public story detail reads with the shared stories tag and leaves search reads uncached', async () => {
+    const repo = new SupabaseStoryRepository();
+
+    const detailFirst = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
+    const detailSecond = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
+    expect(detailSecond).toEqual(detailFirst);
+    expect(mockState.selectCalls).toHaveLength(1);
+    expect(mockState.selectCalls[0].columns).toBe('*');
+
+    const detailCache = mockState.unstableCacheCalls.find((call) =>
+      call.keyParts[0] === 'supabase-public-story-detail',
+    );
+    expect(detailCache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+    expect(detailCache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+
+    await repo.getPublicStorySummaries({ search: 'semiconductor', page: 1, pageSize: 10 });
+    await repo.getPublicStorySummaries({ search: 'semiconductor', page: 1, pageSize: 10 });
+    expect(mockState.selectCalls).toHaveLength(3);
+    expect(
+      mockState.unstableCacheCalls.filter((call) =>
+        call.keyParts[0] === 'supabase-public-story-summaries',
+      ),
+    ).toHaveLength(0);
+  });
+
 });
