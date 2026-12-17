@@ -21,16 +21,97 @@ import type { PublicationGateResult } from '@/types/editorial-calendar';
 import { eventBus } from '@/lib/events/event-bus';
 import { getEvidenceVaultService, type EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 import {
+  CircuitBreakerOpenError,
+  classifySupabaseError,
+} from '@/lib/resilience/db-circuit-breaker';
+import {
   createProductionGsrLedgerService,
+  GsrLedgerError,
   type GsrLedgerService,
 } from '@/services/editorial/gsr-ledger.service';
+import type { GoldStandardAuditRecord } from './gold-standard-review';
 import { issuePublicationToken, consumePublicationToken } from './publication-token';
 
 export { issuePublicationToken, consumePublicationToken };
 
+const SYNTHETIC_SCHEDULER_AUDITOR_IDS = new Set([
+  'system-scheduler',
+  'scheduler@breakdown.local',
+  'editorial scheduler',
+]);
+
+function hasSyntheticSchedulerAudit(audit?: GoldStandardAuditRecord): boolean {
+  if (!audit?.phases) return false;
+  return Object.values(audit.phases).some((phase) => {
+    const auditorId = phase?.auditorId?.trim().toLowerCase();
+    const auditorName = phase?.auditorName?.trim().toLowerCase();
+    return Boolean(
+      (auditorId && SYNTHETIC_SCHEDULER_AUDITOR_IDS.has(auditorId)) ||
+      (auditorName && SYNTHETIC_SCHEDULER_AUDITOR_IDS.has(auditorName))
+    );
+  });
+}
+
+function isMissingGsrSchemaError(err: unknown): boolean {
+  const raw = err as { code?: unknown; message?: unknown; cause?: unknown } | null;
+  const code = typeof raw?.code === 'string' ? raw.code : undefined;
+  const causeCode =
+    raw?.cause && typeof (raw.cause as { code?: unknown }).code === 'string'
+      ? (raw.cause as { code: string }).code
+      : undefined;
+  const message = (err instanceof Error ? err.message : String(err || '')).toLowerCase();
+
+  return (
+    code === '42P01' ||
+    code === 'PGRST205' ||
+    code === '42703' ||
+    causeCode === '42P01' ||
+    causeCode === 'PGRST205' ||
+    (message.includes('gsr_') && (message.includes('does not exist') || message.includes('schema cache'))) ||
+    (message.includes('relation') && message.includes('does not exist'))
+  );
+}
+
+/**
+ * Determines whether publication must verify an authenticated human quorum in the
+ * GSR database ledger. Fail-closed across Supabase, preview, staging, and production
+ * runtimes even if ENFORCE_AUTHENTICATED_GSR_LEDGER is unset or attempts 'false'.
+ */
+export function resolveAuthenticatedGsrPolicy(
+  options: Pick<PublicationOptions, 'gsrLedger' | 'requireAuthenticatedGsrLedger'> = {},
+): {
+  enforced: boolean;
+  reason: string;
+  policyOverrideBlocked: boolean;
+} {
+  const isSupabaseProvider = process.env.DATA_PROVIDER === 'supabase';
+  const isPlatformRuntime =
+    process.env.VERCEL_ENV === 'production' ||
+    process.env.VERCEL_ENV === 'preview' ||
+    process.env.APP_ENV === 'production' ||
+    process.env.APP_ENV === 'staging' ||
+    (process.env.NODE_ENV === 'production' && !process.env.VITEST);
+  const explicitFlag = process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER;
+
+  if (options.gsrLedger || options.requireAuthenticatedGsrLedger) {
+    return { enforced: true, reason: 'caller_required', policyOverrideBlocked: false };
+  }
+  if (explicitFlag === 'true') {
+    return { enforced: true, reason: 'env_flag_enabled', policyOverrideBlocked: false };
+  }
+  if (isSupabaseProvider || isPlatformRuntime) {
+    return {
+      enforced: true,
+      reason: isPlatformRuntime ? 'mandatory_platform_policy' : 'mandatory_supabase_policy',
+      policyOverrideBlocked: explicitFlag === 'false',
+    };
+  }
+  return { enforced: false, reason: 'in_memory_test_runtime', policyOverrideBlocked: false };
+}
+
 export interface CanonicalPublicationDecision {
   allowed: boolean;
-  httpStatus: 200 | 401 | 403 | 409 | 422 | 500;
+  httpStatus: 200 | 401 | 403 | 409 | 422 | 500 | 503;
   error?: string;
   gateResult?: PublicationGateResult;
   updatedStory?: Story;
@@ -93,12 +174,25 @@ export async function evaluatePublicationContractAsync(
 
   // 4. Publication Gate Check (All 12 editorial gates + Gate 13 Evidence Vault)
   let effectiveTargetStory: Story = targetStory;
-  const enforceLedger =
-    Boolean(options.gsrLedger) ||
-    Boolean(options.requireAuthenticatedGsrLedger) ||
-    process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER === 'true';
+  if (hasSyntheticSchedulerAudit(targetStory.goldStandardAudit)) {
+    return {
+      allowed: false,
+      httpStatus: 422,
+      error: 'Synthetic scheduler principal cannot satisfy human Gold Standard Review approval.',
+    };
+  }
 
-  if (enforceLedger) {
+  const gsrPolicy = resolveAuthenticatedGsrPolicy(options);
+  if (gsrPolicy.policyOverrideBlocked) {
+    return {
+      allowed: false,
+      httpStatus: 503,
+      error:
+        'RELEASE_BLOCKER_GSR_POLICY_VIOLATION: Authenticated GSR reviewer ledger cannot be disabled in Supabase, staging, or production runtimes.',
+    };
+  }
+
+  if (gsrPolicy.enforced) {
     let gsrLedger = options.gsrLedger;
     if (!gsrLedger) {
       try {
@@ -106,13 +200,49 @@ export async function evaluatePublicationContractAsync(
       } catch (err: any) {
         return {
           allowed: false,
-          httpStatus: 500,
-          error: `Authenticated GSR ledger unavailable: ${err?.message || 'configuration error'}`,
+          httpStatus: 503,
+          error: `RELEASE_BLOCKER_GSR_CONFIG_MISSING: Authenticated GSR ledger unavailable: ${err?.message || 'configuration error'}`,
         };
       }
     }
 
-    const ledgerVerification = await gsrLedger.verifyStoryForPublication(targetStory);
+    let ledgerVerification: Awaited<ReturnType<GsrLedgerService['verifyStoryForPublication']>>;
+    try {
+      ledgerVerification = await gsrLedger.verifyStoryForPublication(targetStory);
+    } catch (err) {
+      const classification = classifySupabaseError(err);
+      if (err instanceof CircuitBreakerOpenError || classification.quotaRestricted) {
+        throw err;
+      }
+      const message = err instanceof Error ? err.message : String(err || 'unknown');
+      if (isMissingGsrSchemaError(err)) {
+        return {
+          allowed: false,
+          httpStatus: 503,
+          error: `RELEASE_BLOCKER_GSR_SCHEMA_MISSING: Required authenticated GSR ledger tables (migrations 20261216161710 / 20261216161804) are unavailable: ${message}`,
+        };
+      }
+      if (err instanceof GsrLedgerError && err.httpStatus >= 400 && err.httpStatus < 500) {
+        if (err.httpStatus === 402) {
+          throw err;
+        }
+        const mappedStatus: CanonicalPublicationDecision['httpStatus'] =
+          err.httpStatus === 401 || err.httpStatus === 403 || err.httpStatus === 409 || err.httpStatus === 422
+            ? err.httpStatus
+            : 422;
+        return {
+          allowed: false,
+          httpStatus: mappedStatus,
+          error: `Authenticated Gold Standard Review verification rejected: ${message}`,
+        };
+      }
+      return {
+        allowed: false,
+        httpStatus: 503,
+        error: `RELEASE_BLOCKER_GSR_LEDGER_UNAVAILABLE: Authenticated GSR ledger verification failed: ${message}`,
+      };
+    }
+
     if (!ledgerVerification.verified || !ledgerVerification.projectedAuditRecord) {
       return {
         allowed: false,

@@ -11,11 +11,13 @@
 
 import { revalidatePath } from 'next/cache';
 import {
+  EDITORIAL_SCHEDULE_COLUMNS,
   createScheduleEntry,
   updateScheduleEntry,
   getWeeklyPlan,
   validateAndPublishDueStories,
 } from '@/services/editorial/schedule';
+import { STORY_DETAIL_COLUMNS } from '@/services/repositories/supabase/story';
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import {
   evaluatePublicationContractAsync,
@@ -111,7 +113,7 @@ export async function validateStoryAction(
     const db = getServiceClient();
     const { data: storyRow, error: storyError } = await db
       .from('stories')
-      .select('*')
+      .select(STORY_DETAIL_COLUMNS)
       .eq('id', storyId)
       .single();
 
@@ -262,7 +264,7 @@ export async function getAllScheduledEntriesAction(): Promise<{
     const db = getServiceClient();
     const { data, error } = await db
       .from('editorial_schedule')
-      .select('*')
+      .select(EDITORIAL_SCHEDULE_COLUMNS)
       .order('slot_date', { ascending: false })
       .order('slot_position', { ascending: true })
       .limit(50);

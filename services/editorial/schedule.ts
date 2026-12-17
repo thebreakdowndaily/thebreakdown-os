@@ -21,10 +21,18 @@ import {
   DbCircuitBreaker,
   supabaseDbCircuitBreaker,
   withBoundedBackoff,
+  withSupabaseBreaker,
 } from '@/lib/resilience/db-circuit-breaker';
 
 export const EDITORIAL_SCHEDULE_COLUMNS =
   'id, story_id, slot_date, slot_position, priority, category, rationale, notes, status, validated_at, published_at, blocked_at, block_reason, fallback_schedule_id, created_at, updated_at';
+
+/**
+ * Vercel /api/editorial/publish-due has maxDuration=30s and Cloudflare cron
+ * dispatch has a 10s request timeout. A 5-minute claim expiry provides a 10x
+ * safety margin so live workers are never preempted while stalled crashes recover.
+ */
+export const DEFAULT_STALE_CLAIM_AGE_MINUTES = 5;
 
 export interface ValidateAndPublishOptions {
   breaker?: DbCircuitBreaker;
@@ -34,6 +42,7 @@ export interface ValidateAndPublishOptions {
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
   signal?: AbortSignal;
+  staleClaimMaxAgeMinutes?: number;
 }
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import type {
@@ -138,9 +147,13 @@ export async function getEntryByStoryId(
 
 export async function recoverStaleScheduleClaims(
   now: Date = new Date(),
-  maxAgeMinutes = 15,
+  maxAgeMinutes = DEFAULT_STALE_CLAIM_AGE_MINUTES,
   options: ValidateAndPublishOptions = {},
 ): Promise<number> {
+  if (options.signal?.aborted) {
+    return 0;
+  }
+
   const db = getServiceClient();
   const cutoffIso = new Date(now.getTime() - Math.max(1, maxAgeMinutes) * 60_000).toISOString();
   const breaker = options.breaker ?? supabaseDbCircuitBreaker;
@@ -151,7 +164,7 @@ export async function recoverStaleScheduleClaims(
         .from('editorial_schedule')
         .update({ status: 'ready', updated_at: now.toISOString() } as never)
         .eq('status', 'in_progress')
-        .lt('updated_at', cutoffIso)
+        .lte('updated_at', cutoffIso)
         .select('id');
       if (error) throw error;
       return Array.isArray(data) ? data.length : 0;
@@ -172,6 +185,10 @@ export async function validateAndPublishDueStories(
   now: Date = new Date(),
   options: ValidateAndPublishOptions = {},
 ): Promise<PublicationGateResult[]> {
+  if (options.signal?.aborted) {
+    return [];
+  }
+
   const db = getServiceClient();
   const results: PublicationGateResult[] = [];
   const breaker = options.breaker ?? supabaseDbCircuitBreaker;
@@ -184,6 +201,12 @@ export async function validateAndPublishDueStories(
     random: options.random,
     signal: options.signal,
   };
+
+  await recoverStaleScheduleClaims(
+    now,
+    options.staleClaimMaxAgeMinutes ?? DEFAULT_STALE_CLAIM_AGE_MINUTES,
+    options,
+  );
 
   const today = formatDate(now);
 
@@ -239,11 +262,23 @@ export async function validateAndPublishDueStories(
       });
 
       // Release any acquired claim for a later retry without publishing.
-      const { error: resetError } = await db
-        .from('editorial_schedule')
-        .update({ status: 'ready', updated_at: now.toISOString() } as never)
-        .eq('id', scheduleId)
-        .eq('status', 'in_progress');
+      const { error: resetError } = await withSupabaseBreaker(
+        async () => {
+          const response = await db
+            .from('editorial_schedule')
+            .update({ status: 'ready', updated_at: now.toISOString() } as never)
+            .eq('id', scheduleId)
+            .eq('status', 'in_progress');
+          if (response.error) {
+            const resetClassification = classifySupabaseError(response.error);
+            if (resetClassification.quotaRestricted) {
+              throw response.error;
+            }
+          }
+          return response;
+        },
+        { breaker },
+      );
       if (resetError) {
         console.error('[Editorial Gate] Failed to release schedule claim after processing error', {
           storyId,
@@ -369,17 +404,22 @@ async function validateAndPublishEntry(
       checkedAt: now.toISOString(),
       triggeredBy: 'cron',
     };
-    await logGateResult(result);
-    await db
-      .from('editorial_schedule')
-      .update({
-        status: 'blocked',
-        block_reason: 'Story not found in database',
-        blocked_at: now.toISOString(),
-        updated_at: now.toISOString(),
-      } as never)
-      .eq('id', scheduleId)
-      .eq('status', 'in_progress');
+    await logGateResult(result, options);
+    await runBreakerMutation(
+      () =>
+        db
+          .from('editorial_schedule')
+          .update({
+            status: 'blocked',
+            block_reason: 'Story not found in database',
+            blocked_at: now.toISOString(),
+            updated_at: now.toISOString(),
+          } as never)
+          .eq('id', scheduleId)
+          .eq('status', 'in_progress'),
+      breaker,
+      options.signal,
+    );
     return result;
   }
 
@@ -397,13 +437,18 @@ async function validateAndPublishEntry(
       checkedAt: now.toISOString(),
       triggeredBy: 'cron',
     };
-    await logGateResult(result);
+    await logGateResult(result, options);
     // Update schedule to 'published' if not already
-    await db
-      .from('editorial_schedule')
-      .update({ status: 'published', published_at: now.toISOString(), updated_at: now.toISOString() } as never)
-      .eq('id', scheduleId)
-      .neq('status', 'published');
+    await runBreakerMutation(
+      () =>
+        db
+          .from('editorial_schedule')
+          .update({ status: 'published', published_at: now.toISOString(), updated_at: now.toISOString() } as never)
+          .eq('id', scheduleId)
+          .neq('status', 'published'),
+      breaker,
+      options.signal,
+    );
     return result;
   }
 
@@ -435,13 +480,21 @@ async function validateAndPublishEntry(
     storyId,
     scheduleId,
     passed: decision.allowed,
-    checks: [],
+    checks: decision.allowed
+      ? []
+      : [
+          {
+            name: decision.httpStatus === 503 ? 'gsr_ledger_unavailable' : 'canonical_publication_rejected',
+            passed: false,
+            reason: decision.error || 'Canonical publication contract rejected publication',
+          },
+        ],
     checkedAt: now.toISOString(),
     triggeredBy: 'cron',
   };
 
   // ── Log the gate check
-  await logGateResult(result);
+  await logGateResult(result, options);
 
   if (decision.allowed && decision.publicationToken) {
     // ── PUBLISH via Story Repository with validated Publication Token
@@ -463,60 +516,90 @@ async function validateAndPublishEntry(
       executePostPublicationEffects(decision.updatedStory!, schedulerPrincipal, result);
 
       // Update schedule entry
-      await db
-        .from('editorial_schedule')
-        .update({
-          status: 'published',
-          published_at: publishedAt,
-          updated_at: publishedAt,
-        } as never)
-        .eq('id', scheduleId);
+      await runBreakerMutation(
+        () =>
+          db
+            .from('editorial_schedule')
+            .update({
+              status: 'published',
+              published_at: publishedAt,
+              updated_at: publishedAt,
+            } as never)
+            .eq('id', scheduleId),
+        breaker,
+        options.signal,
+      );
     } catch (publishErr: any) {
+      const errClassification = classifySupabaseError(publishErr);
+      if (
+        errClassification.quotaRestricted ||
+        publishErr instanceof CircuitBreakerOpenError ||
+        options.signal?.aborted ||
+        (publishErr instanceof Error && publishErr.name === 'AbortError')
+      ) {
+        throw publishErr;
+      }
+
       result.passed = false;
       result.checks.push({
         name: 'repository_publish_failed',
         passed: false,
         reason: publishErr?.message || 'Repository rejected publication',
       });
-      await logGateResult(result);
+      await logGateResult(result, options);
 
-      await db
-        .from('editorial_schedule')
-        .update({
-          status: 'blocked',
-          block_reason: publishErr?.message || 'Repository rejected publication',
-          blocked_at: now.toISOString(),
-          updated_at: now.toISOString(),
-        } as never)
-        .eq('id', scheduleId);
+      await runBreakerMutation(
+        () =>
+          db
+            .from('editorial_schedule')
+            .update({
+              status: 'blocked',
+              block_reason: publishErr?.message || 'Repository rejected publication',
+              blocked_at: now.toISOString(),
+              updated_at: now.toISOString(),
+            } as never)
+            .eq('id', scheduleId),
+        breaker,
+        options.signal,
+      );
       return result;
     }
   } else {
     // ── BLOCK the schedule entry
     const failedChecks = result.checks.filter(c => !c.passed);
-    const blockReason = failedChecks.map(c => c.reason).join('; ');
+    const blockReason = failedChecks.map(c => c.reason).join('; ') || decision.error || 'Publication gate failed';
 
-    await db
-      .from('editorial_schedule')
-      .update({
-        status: 'blocked',
-        block_reason: blockReason,
-        blocked_at: now.toISOString(),
-        updated_at: now.toISOString(),
-      } as never)
-      .eq('id', scheduleId);
+    await runBreakerMutation(
+      () =>
+        db
+          .from('editorial_schedule')
+          .update({
+            status: 'blocked',
+            block_reason: blockReason,
+            blocked_at: now.toISOString(),
+            updated_at: now.toISOString(),
+          } as never)
+          .eq('id', scheduleId),
+      breaker,
+      options.signal,
+    );
 
     // Also block the story (revert to review)
-    await db
-      .from('stories')
-      .update({
-        status: 'review',
-        block_reason: blockReason,
-        blocked_at: now.toISOString(),
-        updated_at: now.toISOString(),
-      } as never)
-      .eq('id', storyId)
-      .neq('status', 'published');  // never un-publish
+    await runBreakerMutation(
+      () =>
+        db
+          .from('stories')
+          .update({
+            status: 'review',
+            block_reason: blockReason,
+            blocked_at: now.toISOString(),
+            updated_at: now.toISOString(),
+          } as never)
+          .eq('id', storyId)
+          .neq('status', 'published'),  // never un-publish
+      breaker,
+      options.signal,
+    );
   }
 
   return result;
@@ -624,28 +707,100 @@ function rowToStory(row: Record<string, unknown>) {
   } as import('@/types/canonical').Story;
 }
 
-async function logGateResult(result: PublicationGateResult): Promise<void> {
-  const db = getServiceClient();
-  const { error } = await db.from('publication_gate_log').insert({
-    story_id: result.storyId,
-    schedule_id: result.scheduleId || null,
-    gate_result: result.passed ? 'pass' : 'fail',
-    checks: result.checks,
-    checked_at: result.checkedAt,
-    published_at: result.publishedAt || null,
-    triggered_by: result.triggeredBy,
-  });
+function preserveSupabaseError(prefix: string, err: unknown): Error {
+  if (err instanceof CircuitBreakerOpenError) {
+    return err;
+  }
 
-  // A passing gate without a durable audit row is not a publishable decision.
-  // Fail closed rather than silently proceeding when the audit insert fails.
-  if (error) {
+  const raw = err as {
+    message?: unknown;
+    status?: unknown;
+    statusCode?: unknown;
+    code?: unknown;
+    details?: unknown;
+    hint?: unknown;
+  } | null;
+
+  const baseMessage =
+    err instanceof Error
+      ? err.message
+      : typeof raw?.message === 'string'
+        ? raw.message
+        : String(err);
+
+  const wrapped = new Error(`${prefix}: ${baseMessage}`, { cause: err });
+  if (raw && typeof raw === 'object') {
+    if (typeof raw.status === 'number') (wrapped as any).status = raw.status;
+    if (typeof raw.statusCode === 'number') (wrapped as any).statusCode = raw.statusCode;
+    if (typeof raw.code === 'string') (wrapped as any).code = raw.code;
+    if (typeof raw.details === 'string') (wrapped as any).details = raw.details;
+    if (typeof raw.hint === 'string') (wrapped as any).hint = raw.hint;
+  }
+  return wrapped;
+}
+
+async function runBreakerMutation(
+  mutation: () => PromiseLike<{ error?: unknown } | null | undefined>,
+  breaker: DbCircuitBreaker,
+  signal?: AbortSignal,
+): Promise<void> {
+  await withSupabaseBreaker(
+    async () => {
+      const response = await mutation();
+      if (response && response.error) {
+        throw response.error;
+      }
+      return response;
+    },
+    { breaker, signal },
+  );
+}
+
+async function logGateResult(
+  result: PublicationGateResult,
+  options: ValidateAndPublishOptions = {},
+): Promise<void> {
+  const db = getServiceClient();
+  const breaker = options.breaker ?? supabaseDbCircuitBreaker;
+
+  try {
+    await withSupabaseBreaker(
+      async () => {
+        const { error } = await db.from('publication_gate_log').insert({
+          story_id: result.storyId,
+          schedule_id: result.scheduleId || null,
+          gate_result: result.passed ? 'pass' : 'fail',
+          checks: result.checks,
+          checked_at: result.checkedAt,
+          published_at: result.publishedAt || null,
+          triggered_by: result.triggeredBy,
+        });
+        if (error) {
+          throw error;
+        }
+      },
+      { breaker, signal: options.signal },
+    );
+  } catch (err) {
+    // A passing gate without a durable audit row is not a publishable decision.
+    // Fail closed while preserving HTTP status/code/cause so 402 halts the batch.
+    const classification = classifySupabaseError(err);
+    const wrapped = preserveSupabaseError(
+      `Publication gate audit logging failed for story ${result.storyId}`,
+      err,
+    );
+    const rawErr = err as { status?: unknown; code?: unknown } | null;
     console.error('[Editorial Gate] Failed to persist publication gate result', {
       storyId: result.storyId,
       scheduleId: result.scheduleId || null,
       passed: result.passed,
-      message: error.message,
+      status: typeof rawErr?.status === 'number' ? rawErr.status : undefined,
+      code: typeof rawErr?.code === 'string' ? rawErr.code : undefined,
+      reason: classification.reason,
+      quotaRestricted: classification.quotaRestricted,
+      message: wrapped.message,
     });
-    throw new Error(`Publication gate audit logging failed for story ${result.storyId}: ${error.message}`);
+    throw wrapped;
   }
 }
 

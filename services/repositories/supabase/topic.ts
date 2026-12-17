@@ -104,9 +104,11 @@ export class SupabaseTopicRepository implements TopicService {
   }
 
   async count() {
-    const { count, error } = await db().from('topics').select('*', { count: 'exact', head: true });
-    if (error) throw error;
-    return count || 0;
+    return withSupabaseBreaker(async () => {
+      const { count, error } = await db().from('topics').select('id', { count: 'exact', head: true });
+      if (error) throw error;
+      return count || 0;
+    });
   }
 }
 

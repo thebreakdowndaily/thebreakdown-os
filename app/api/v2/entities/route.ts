@@ -4,6 +4,7 @@ import { ENTITY_SUMMARY_COLUMNS } from '@/services/repositories/supabase/entity'
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
 
 export async function GET(request: NextRequest) {
   try {
@@ -13,15 +14,19 @@ export async function GET(request: NextRequest) {
     const search = searchParams.get('search') || '';
     const type = searchParams.get('type') || '';
 
-    let query = db().from('entities').select(ENTITY_SUMMARY_COLUMNS, { count: 'exact' });
-    if (search) query = query.or(`name.ilike.%${search}%,description.ilike.%${search}%`);
-    if (type) query = query.eq('type', type);
+    const { data, count } = await withSupabaseBreaker(async () => {
+      let query = db().from('entities').select(ENTITY_SUMMARY_COLUMNS, { count: 'exact' });
+      if (search) query = query.or(`name.ilike.%${search}%,description.ilike.%${search}%`);
+      if (type) query = query.eq('type', type);
 
-    const { data, count, error } = await query
-      .order('name')
-      .range((page - 1) * pageSize, page * pageSize - 1);
+      const res = await query
+        .order('name')
+        .range((page - 1) * pageSize, page * pageSize - 1);
 
-    if (error) throw error;
+      if (res.error) throw res.error;
+      return res;
+    });
+
     const response = list(data || [], count || 0, page, pageSize);
     return applyPublicApiCacheHeaders(request, response, { allowPublic: !search });
   } catch (e) { return serverError(e); }

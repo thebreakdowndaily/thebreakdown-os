@@ -1,10 +1,11 @@
-import { describe, it, expect, vi } from 'vitest';
+import { afterEach, describe, it, expect, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import type { Principal } from '@/features/auth/principal';
 import type { Story } from '@/types/canonical';
 import type { StoryService } from '@/services/interfaces/story';
 import { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publication';
+import { supabaseDbCircuitBreaker } from '@/lib/resilience/db-circuit-breaker';
 import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 import {
   GsrLedgerError,
@@ -380,5 +381,195 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       { ...depsBase, getPrincipal: async () => expert }
     );
     expect(okRes.status).toBe(201);
+  });
+
+  describe('Production Governance Fail-Closed Policy', () => {
+    const savedEnv = {
+      DATA_PROVIDER: process.env.DATA_PROVIDER,
+      ENFORCE_AUTHENTICATED_GSR_LEDGER: process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER,
+      VERCEL_ENV: process.env.VERCEL_ENV,
+      APP_ENV: process.env.APP_ENV,
+      SUPABASE_URL: process.env.SUPABASE_URL,
+      NEXT_PUBLIC_SUPABASE_URL: process.env.NEXT_PUBLIC_SUPABASE_URL,
+      SUPABASE_SERVICE_ROLE_KEY: process.env.SUPABASE_SERVICE_ROLE_KEY,
+    };
+
+    afterEach(() => {
+      supabaseDbCircuitBreaker.reset();
+      for (const [key, val] of Object.entries(savedEnv)) {
+        if (val === undefined) {
+          delete process.env[key];
+        } else {
+          process.env[key] = val;
+        }
+      }
+    });
+
+    it('fails closed with explicit release blocker when DATA_PROVIDER=supabase has missing ledger config', async () => {
+      process.env.DATA_PROVIDER = 'supabase';
+      delete process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER;
+      delete process.env.SUPABASE_URL;
+      delete process.env.NEXT_PUBLIC_SUPABASE_URL;
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+
+      const story = makeStory();
+      story.goldStandardAudit = createValidGoldStandardAudit(story);
+      story.contentFingerprint = story.goldStandardAudit.contentFingerprint;
+
+      const schedulerPrincipal: Principal = {
+        userId: 'system-scheduler',
+        email: 'scheduler@breakdown.local',
+        name: 'Editorial Scheduler',
+        role: 'owner',
+        isSuperAdmin: true,
+        status: 'active',
+        organizationId: null,
+      };
+
+      const decision = await evaluatePublicationContractAsync(story, story, schedulerPrincipal, {
+        triggeredBy: 'cron',
+        vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+      });
+
+      expect(decision.allowed).toBe(false);
+      expect(decision.httpStatus).toBe(503);
+      expect(decision.error).toContain('RELEASE_BLOCKER_GSR_CONFIG_MISSING');
+    });
+
+    it('rejects ENFORCE_AUTHENTICATED_GSR_LEDGER=false in production/preview/supabase runtime', async () => {
+      process.env.VERCEL_ENV = 'production';
+      process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER = 'false';
+
+      const story = makeStory();
+      story.goldStandardAudit = createValidGoldStandardAudit(story);
+      story.contentFingerprint = story.goldStandardAudit.contentFingerprint;
+
+      const publisher = makePrincipal('u-pub-policy', 'owner');
+      const decision = await evaluatePublicationContractAsync(story, story, publisher, {
+        vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+      });
+
+      expect(decision.allowed).toBe(false);
+      expect(decision.httpStatus).toBe(503);
+      expect(decision.error).toContain('RELEASE_BLOCKER_GSR_POLICY_VIOLATION');
+    });
+
+    it('fails closed when GSR ledger tables are missing (migration 20261216161804 unapplied)', async () => {
+      process.env.DATA_PROVIDER = 'supabase';
+      delete process.env.ENFORCE_AUTHENTICATED_GSR_LEDGER;
+
+      const missingSchemaClient = {
+        schema: () => ({
+          from: () => ({
+            select: () => ({
+              eq: () => ({
+                order: async () => ({
+                  data: null,
+                  error: {
+                    code: '42P01',
+                    message: 'relation "newsroom.gsr_reviewer_profiles" does not exist',
+                  },
+                }),
+              }),
+              order: async () => ({
+                data: null,
+                error: {
+                  code: '42P01',
+                  message: 'relation "newsroom.gsr_reviewer_profiles" does not exist',
+                },
+              }),
+            }),
+          }),
+        }),
+      } as any;
+
+      const ledger = new GsrLedgerService(new SupabaseGsrLedgerRepository(missingSchemaClient));
+      const story = makeStory();
+      const publisher = makePrincipal('u-pub-schema', 'managing_editor');
+
+      const decision = await evaluatePublicationContractAsync(story, story, publisher, {
+        vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+        gsrLedger: ledger,
+      });
+
+      expect(decision.allowed).toBe(false);
+      expect(decision.httpStatus).toBe(503);
+      expect(decision.error).toContain('RELEASE_BLOCKER_GSR_SCHEMA_MISSING');
+    });
+
+    it('never treats synthetic schedulerPrincipal owner role as human GSR approval or permits incomplete quorum', async () => {
+      const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+      const story = makeStory();
+      story.goldStandardAudit = createValidGoldStandardAudit(story);
+      story.contentFingerprint = story.goldStandardAudit.contentFingerprint;
+
+      const schedulerPrincipal: Principal = {
+        userId: 'system-scheduler',
+        email: 'scheduler@breakdown.local',
+        name: 'Editorial Scheduler',
+        role: 'owner',
+        isSuperAdmin: true,
+        status: 'active',
+        organizationId: null,
+      };
+
+      // Under Supabase runtime with empty ledger -> rejected 422 despite schedulerPrincipal.role='owner'
+      process.env.DATA_PROVIDER = 'supabase';
+      const decision = await evaluatePublicationContractAsync(story, story, schedulerPrincipal, {
+        triggeredBy: 'cron',
+        vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+        gsrLedger: ledger,
+      });
+
+      expect(decision.allowed).toBe(false);
+      expect(decision.httpStatus).toBe(422);
+      expect(decision.error).toContain('Authenticated Gold Standard Review quorum failed');
+
+      // Even in memory test mode, synthetic scheduler auditor IDs in GSR phases are rejected
+      delete process.env.DATA_PROVIDER;
+      story.goldStandardAudit.phases.phase7DefensibilityAudit.auditorId = 'system-scheduler';
+      const syntheticAuditDecision = await evaluatePublicationContractAsync(
+        story,
+        story,
+        schedulerPrincipal,
+        {
+          triggeredBy: 'cron',
+          vault: new EvidenceVaultService({ allowUnpersistedInTest: true } as any),
+        },
+      );
+      expect(syntheticAuditDecision.allowed).toBe(false);
+      expect(syntheticAuditDecision.httpStatus).toBe(422);
+      expect(syntheticAuditDecision.error).toContain('Synthetic scheduler principal');
+    });
+
+    it('propagates HTTP 402 from SupabaseGsrLedgerRepository with preserved status and opens circuit breaker', async () => {
+      let queryCalls = 0;
+      const quotaClient = {
+        schema: () => ({
+          from: () => ({
+            select: () => ({
+              order: async () => {
+                queryCalls += 1;
+                return {
+                  data: null,
+                  error: Object.assign(new Error('exceed_egress_quota'), {
+                    status: 402,
+                    code: 'exceed_egress_quota',
+                  }),
+                };
+              },
+            }),
+          }),
+        }),
+      } as any;
+
+      const repo = new SupabaseGsrLedgerRepository(quotaClient);
+      await expect(repo.listProfiles()).rejects.toMatchObject({
+        status: 402,
+        code: 'exceed_egress_quota',
+      });
+      expect(queryCalls).toBe(1);
+      expect(supabaseDbCircuitBreaker.getState().state).toBe('open');
+    });
   });
 });

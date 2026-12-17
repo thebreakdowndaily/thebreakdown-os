@@ -14,6 +14,12 @@
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
 import { resolveServerSupabaseConfig } from '@/supabase/client';
+import {
+  CircuitBreakerOpenError,
+  classifySupabaseError,
+  supabaseDbCircuitBreaker,
+  withSupabaseBreaker,
+} from '@/lib/resilience/db-circuit-breaker';
 import type { Principal } from '@/features/auth/principal';
 import type { Story } from '@/types/canonical';
 import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
@@ -47,13 +53,52 @@ export interface GsrLedgerRepository {
 }
 
 export class GsrLedgerError extends Error {
+  public readonly status?: number;
+  public readonly statusCode?: number;
+  public readonly code?: string;
+
   constructor(
     message: string,
-    public readonly httpStatus: 400 | 401 | 403 | 404 | 409 | 422 | 503
+    public readonly httpStatus: 400 | 401 | 402 | 403 | 404 | 409 | 422 | 503,
+    options?: { cause?: unknown; code?: string; status?: number }
   ) {
-    super(message);
+    super(message, options?.cause !== undefined ? { cause: options.cause } : undefined);
     this.name = 'GsrLedgerError';
+    this.code = options?.code;
+    this.status = options?.status ?? httpStatus;
+    this.statusCode = this.status;
   }
+}
+
+export const GSR_PROFILE_COLUMNS =
+  'id, user_id, display_name, profile_type, discipline_or_perspective, verification_state, approved_by_user_id, approved_at, revoked_by_user_id, revoked_at, revocation_reason, created_at, updated_at';
+
+export const GSR_ASSIGNMENT_COLUMNS =
+  'id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status, assigned_at, expires_at';
+
+export const GSR_EVENT_COLUMNS =
+  'id, assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, notes, conflict_of_interest_declared, superseded_event_id, created_at';
+
+function throwGsrSupabaseError(prefix: string, err: unknown): never {
+  if (err instanceof CircuitBreakerOpenError) {
+    throw err;
+  }
+  const classification = classifySupabaseError(err);
+  const raw = err as { message?: unknown; code?: unknown; status?: unknown } | null;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof raw?.message === 'string'
+        ? raw.message
+        : String(err || 'unknown');
+  const code = typeof raw?.code === 'string' ? raw.code : undefined;
+  const status = typeof raw?.status === 'number' ? raw.status : undefined;
+  const httpStatus = classification.quotaRestricted ? 402 : 503;
+  throw new GsrLedgerError(`${prefix}: ${message}`, httpStatus, {
+    cause: err,
+    code,
+    status: status ?? httpStatus,
+  });
 }
 
 /**
@@ -214,36 +259,56 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
   }
 
   async listProfiles(): Promise<ReviewerProfile[]> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_reviewer_profiles')
-      .select('*')
-      .order('created_at', { ascending: true });
-    if (error) throw new GsrLedgerError(`Failed to list GSR reviewer profiles: ${error.message}`, 503);
-    return (data || []).map(r => this.mapProfile(r));
+    try {
+      const rows = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_reviewer_profiles')
+            .select(GSR_PROFILE_COLUMNS)
+            .order('created_at', { ascending: true });
+          if (error) throw error;
+          return data || [];
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return rows.map(r => this.mapProfile(r));
+    } catch (err) {
+      throwGsrSupabaseError('Failed to list GSR reviewer profiles', err);
+    }
   }
 
   async getProfileById(id: string): Promise<ReviewerProfile | null> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_reviewer_profiles')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle();
-    if (error) throw new GsrLedgerError(`Failed to load GSR reviewer profile: ${error.message}`, 503);
-    return data ? this.mapProfile(data) : null;
+    try {
+      const row = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_reviewer_profiles')
+            .select(GSR_PROFILE_COLUMNS)
+            .eq('id', id)
+            .maybeSingle();
+          if (error) throw error;
+          return data ?? null;
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return row ? this.mapProfile(row) : null;
+    } catch (err) {
+      throwGsrSupabaseError('Failed to load GSR reviewer profile', err);
+    }
   }
 
   async upsertProfile(profile: ReviewerProfile): Promise<ReviewerProfile> {
     const table = this.client.schema('newsroom').from('gsr_reviewer_profiles');
     const { data: existing, error: lookupError } = await table
-      .select('*')
+      .select(GSR_PROFILE_COLUMNS)
       .eq('user_id', profile.userId)
       .eq('profile_type', profile.profileType)
       .maybeSingle();
 
     if (lookupError) {
-      throw new GsrLedgerError(`Failed to look up GSR reviewer profile: ${lookupError.message}`, 503);
+      throwGsrSupabaseError('Failed to look up GSR reviewer profile', lookupError);
     }
 
     const mutableFields = {
@@ -259,7 +324,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
     };
 
     const result = existing
-      ? await table.update(mutableFields).eq('id', existing.id).select('*').single()
+      ? await table.update(mutableFields).eq('id', existing.id).select(GSR_PROFILE_COLUMNS).single()
       : await table.insert({
           id: profile.id,
           user_id: profile.userId,
@@ -274,34 +339,54 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           revocation_reason: profile.revocationReason ?? null,
           created_at: profile.createdAt,
           updated_at: profile.updatedAt,
-        }).select('*').single();
+        }).select(GSR_PROFILE_COLUMNS).single();
 
     if (result.error || !result.data) {
-      throw new GsrLedgerError(`Failed to persist GSR reviewer profile: ${result.error?.message || 'unknown'}`, 503);
+      throwGsrSupabaseError('Failed to persist GSR reviewer profile', result.error || new Error('unknown'));
     }
     return this.mapProfile(result.data);
   }
 
   async listAssignmentsForStory(storyId: string): Promise<StoryReviewAssignment[]> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_review_assignments')
-      .select('*')
-      .eq('story_id', storyId)
-      .order('assigned_at', { ascending: true });
-    if (error) throw new GsrLedgerError(`Failed to load GSR assignments: ${error.message}`, 503);
-    return (data || []).map(r => this.mapAssignment(r));
+    try {
+      const rows = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_review_assignments')
+            .select(GSR_ASSIGNMENT_COLUMNS)
+            .eq('story_id', storyId)
+            .order('assigned_at', { ascending: true });
+          if (error) throw error;
+          return data || [];
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return rows.map(r => this.mapAssignment(r));
+    } catch (err) {
+      throwGsrSupabaseError('Failed to load GSR assignments', err);
+    }
   }
 
   async getAssignmentById(id: string): Promise<StoryReviewAssignment | null> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_review_assignments')
-      .select('*')
-      .eq('id', id)
-      .maybeSingle();
-    if (error) throw new GsrLedgerError(`Failed to load GSR assignment: ${error.message}`, 503);
-    return data ? this.mapAssignment(data) : null;
+    try {
+      const row = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_review_assignments')
+            .select(GSR_ASSIGNMENT_COLUMNS)
+            .eq('id', id)
+            .maybeSingle();
+          if (error) throw error;
+          return data ?? null;
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return row ? this.mapAssignment(row) : null;
+    } catch (err) {
+      throwGsrSupabaseError('Failed to load GSR assignment', err);
+    }
   }
 
   async createAssignment(assignment: StoryReviewAssignment): Promise<StoryReviewAssignment> {
@@ -321,10 +406,10 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
         assigned_at: assignment.assignedAt,
         expires_at: assignment.expiresAt ?? null,
       })
-      .select('*')
+      .select(GSR_ASSIGNMENT_COLUMNS)
       .single();
     if (error || !data) {
-      throw new GsrLedgerError(`Failed to create GSR assignment: ${error?.message || 'unknown'}`, 503);
+      throwGsrSupabaseError('Failed to create GSR assignment', error || new Error('unknown'));
     }
     return this.mapAssignment(data);
   }
@@ -335,7 +420,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       .from('gsr_review_assignments')
       .update({ status })
       .eq('id', id);
-    if (error) throw new GsrLedgerError(`Failed to update GSR assignment status: ${error.message}`, 503);
+    if (error) throwGsrSupabaseError('Failed to update GSR assignment status', error);
   }
 
   async revokeAssignmentsForProfile(profileId: string): Promise<void> {
@@ -345,18 +430,28 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       .update({ status: 'revoked' })
       .eq('reviewer_profile_id', profileId)
       .eq('status', 'assigned');
-    if (error) throw new GsrLedgerError(`Failed to revoke profile assignments: ${error.message}`, 503);
+    if (error) throwGsrSupabaseError('Failed to revoke profile assignments', error);
   }
 
   async listEventsForStory(storyId: string): Promise<AppendOnlyReviewEvent[]> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .from('gsr_review_events')
-      .select('*')
-      .eq('story_id', storyId)
-      .order('created_at', { ascending: true });
-    if (error) throw new GsrLedgerError(`Failed to load GSR events: ${error.message}`, 503);
-    return (data || []).map(r => this.mapEvent(r));
+    try {
+      const rows = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_review_events')
+            .select(GSR_EVENT_COLUMNS)
+            .eq('story_id', storyId)
+            .order('created_at', { ascending: true });
+          if (error) throw error;
+          return data || [];
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return rows.map(r => this.mapEvent(r));
+    } catch (err) {
+      throwGsrSupabaseError('Failed to load GSR events', err);
+    }
   }
 
   async insertEvent(
@@ -377,11 +472,11 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       const { data: existing, error: lookupError } = await reviewerClient
         .schema('newsroom')
         .from('gsr_review_events')
-        .select('*')
+        .select(GSR_EVENT_COLUMNS)
         .eq('idempotency_key', event.idempotencyKey)
         .maybeSingle();
       if (lookupError) {
-        throw new GsrLedgerError(`Failed to check GSR review idempotency key: ${lookupError.message}`, 503);
+        throwGsrSupabaseError('Failed to check GSR review idempotency key', lookupError);
       }
       if (existing) return this.mapEvent(existing);
     }
@@ -408,10 +503,10 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
         idempotency_key: event.idempotencyKey ?? null,
         created_at: event.createdAt,
       })
-      .select('*')
+      .select(GSR_EVENT_COLUMNS)
       .single();
     if (error || !data) {
-      throw new GsrLedgerError(`Failed to record GSR review event: ${error?.message || 'unknown'}`, 503);
+      throwGsrSupabaseError('Failed to record GSR review event', error || new Error('unknown'));
     }
     return this.mapEvent(data);
   }

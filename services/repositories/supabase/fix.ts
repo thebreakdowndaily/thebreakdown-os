@@ -91,9 +91,11 @@ export class SupabaseFixRepository implements FixService {
   }
 
   async count() {
-    const { count, error } = await sb().select('*', { count: 'exact', head: true });
-    if (error) throw error;
-    return count || 0;
+    return withSupabaseBreaker(async () => {
+      const { count, error } = await sb().select('id', { count: 'exact', head: true });
+      if (error) throw error;
+      return count || 0;
+    });
   }
 }
 

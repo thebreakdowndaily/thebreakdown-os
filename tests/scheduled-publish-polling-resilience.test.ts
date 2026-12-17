@@ -6,6 +6,7 @@ import {
   supabaseDbCircuitBreaker,
 } from '@/lib/resilience/db-circuit-breaker';
 import {
+  DEFAULT_STALE_CLAIM_AGE_MINUTES,
   EDITORIAL_SCHEDULE_COLUMNS,
   recoverStaleScheduleClaims,
   validateAndPublishDueStories,
@@ -112,6 +113,13 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
     const mockClient = {
       from: (table: string) => {
         const chain: any = {
+          update: () => ({
+            eq: () => ({
+              lte: () => ({
+                select: async () => ({ data: [], error: null }),
+              }),
+            }),
+          }),
           select: (cols: string) => {
             selectColumns.push(`${table}:${cols}`);
             return chain;
@@ -171,10 +179,14 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
     const mockClient = {
       from: (table: string) => {
         let isUpdate = false;
+        let isRecovery = false;
         const chain: any = {
           select: () => chain,
           in: () => chain,
-          lte: () => chain,
+          lte: (col: string) => {
+            if (isUpdate && col === 'updated_at') isRecovery = true;
+            return chain;
+          },
           eq: () => chain,
           order: () => ({
             order: async () => {
@@ -184,10 +196,17 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
           }),
           update: () => {
             isUpdate = true;
-            ops.push(`${table}:update`);
             return chain;
           },
+          then: (resolve: (val: unknown) => void) => {
+            if (isRecovery) {
+              return resolve({ data: [], error: null });
+            }
+            ops.push(`${table}:update`);
+            return resolve({ data: null, error: make402Error() });
+          },
           single: async () => {
+            ops.push(`${table}:update`);
             if (isUpdate) {
               return { data: null, error: make402Error() };
             }
@@ -217,6 +236,13 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
 
     setServiceClient({
       from: () => ({
+        update: () => ({
+          eq: () => ({
+            lte: () => ({
+              select: async () => ({ data: [], error: null }),
+            }),
+          }),
+        }),
         select: () => ({
           in: () => ({
             lte: () => ({
@@ -270,6 +296,13 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
 
     setServiceClient({
       from: () => ({
+        update: () => ({
+          eq: () => ({
+            lte: () => ({
+              select: async () => ({ data: [], error: null }),
+            }),
+          }),
+        }),
         select: () => ({
           in: () => ({
             lte: () => ({
@@ -328,6 +361,12 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
           update: (payload: Record<string, unknown>) => {
             updatePayload = payload;
             return chain;
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'ready' && filters.status === 'in_progress') {
+              return resolve({ data: [], error: null });
+            }
+            return resolve({ data: null, error: null });
           },
           insert: async () => {
             if (table === 'publication_gate_log') gateInsertCount += 1;
@@ -414,9 +453,10 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
         const chain: any = {
           select: () => chain,
           in: () => chain,
-          lte: () => chain,
-          lt: (col: string, val: unknown) => {
-            filters[`lt:${col}`] = val;
+          lte: (col: string, val: unknown) => {
+            if (updatePayload?.status === 'ready') {
+              filters[`lte:${col}`] = val;
+            }
             return chain;
           },
           eq: (col: string, val: unknown) => {
@@ -449,8 +489,8 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
           },
           then: (resolve: (val: unknown) => void) => {
             if (table === 'editorial_schedule' && updatePayload?.status === 'ready') {
-              if (filters['lt:updated_at']) {
-                staleResetCount = 1;
+              if (filters['lte:updated_at']) {
+                staleResetCount += 1;
                 resolve({ data: [{ id: 'sched-stale-1' }], error: null });
                 return;
               }
@@ -476,7 +516,229 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
 
     const recovered = await recoverStaleScheduleClaims(new Date('2026-12-17T10:20:00Z'), 15);
     expect(recovered).toBe(1);
-    expect(staleResetCount).toBe(1);
+    expect(staleResetCount).toBe(2);
+  });
+
+  it('preserves HTTP 402 error metadata through logGateResult() and halts batch without reset writes or subsequent entries', async () => {
+    const ops: string[] = [];
+    const breaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+    const dueEntries = [
+      { id: 'sched-log-1', story_id: 'story-log-1', status: 'ready', slot_date: '2026-12-17', slot_position: 1, priority: 10, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+      { id: 'sched-log-2', story_id: 'story-log-2', status: 'ready', slot_date: '2026-12-17', slot_position: 2, priority: 9, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+    ];
+
+    setServiceClient({
+      from: (table: string) => {
+        const filters: Record<string, unknown> = {};
+        let updatePayload: Record<string, unknown> | null = null;
+        const chain: any = {
+          select: () => chain,
+          in: () => chain,
+          lte: () => chain,
+          eq: (col: string, val: unknown) => {
+            filters[col] = val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => ({
+            order: async () => {
+              ops.push(`${table}:fetch_due`);
+              return { data: dueEntries, error: null };
+            },
+          }),
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          insert: async () => {
+            ops.push(`${table}:insert`);
+            return { data: null, error: make402Error() };
+          },
+          single: async () => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              ops.push(`claim:${filters.id}`);
+              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+            }
+            if (table === 'stories') {
+              ops.push(`fetch_story:${filters.id}`);
+              return {
+                data: { id: filters.id, slug: 'log-test', title: 'Published', status: 'published', created_at: '2026-12-17', updated_at: '2026-12-17' },
+                error: null,
+              };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'ready' && filters.status === 'in_progress') {
+              if (filters.id) {
+                ops.push(`compensating_reset:${filters.id}`);
+              } else {
+                ops.push('recovery_preflight');
+              }
+              return resolve({ data: [], error: null });
+            }
+            return resolve({ data: null, error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    let caughtError: any;
+    try {
+      await validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'), { breaker });
+    } catch (err) {
+      caughtError = err;
+    }
+
+    expect(caughtError).toBeInstanceOf(Error);
+    expect(caughtError.status).toBe(402);
+    expect(caughtError.code).toBe('exceed_egress_quota');
+    expect((caughtError.cause as { status?: number })?.status).toBe(402);
+    expect(breaker.getState().state).toBe('open');
+    expect(ops).toEqual([
+      'recovery_preflight',
+      'editorial_schedule:fetch_due',
+      'claim:sched-log-1',
+      'fetch_story:story-log-1',
+      'publication_gate_log:insert',
+    ]);
+  });
+
+  it('wires stale in_progress claim recovery into validateAndPublishDueStories without preempting live claims or retrying on 402', async () => {
+    const now = new Date('2026-12-17T10:10:00Z');
+    expect(DEFAULT_STALE_CLAIM_AGE_MINUTES).toBe(5);
+
+    const scheduleRows = [
+      {
+        id: 'sched-crashed',
+        story_id: 'story-crashed',
+        status: 'in_progress',
+        slot_date: '2026-12-17',
+        slot_position: 1,
+        priority: 10,
+        category: 'economy',
+        created_at: '2026-12-17T10:00:00Z',
+        updated_at: '2026-12-17T10:04:00Z', // 6 minutes old -> stale (> 5m)
+      },
+      {
+        id: 'sched-live',
+        story_id: 'story-live',
+        status: 'in_progress',
+        slot_date: '2026-12-17',
+        slot_position: 2,
+        priority: 9,
+        category: 'economy',
+        created_at: '2026-12-17T10:08:00Z',
+        updated_at: '2026-12-17T10:08:00Z', // 2 minutes old -> live (< 5m)
+      },
+    ];
+    const claimedIds: string[] = [];
+
+    const mockStatefulDb = {
+      from: (table: string) => {
+        let predicate = (_row: any) => true;
+        let updatePayload: Record<string, unknown> | null = null;
+        let expectSingle = false;
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: unknown) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && row[col] === val;
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && vals.includes(row[col]);
+            return chain;
+          },
+          lte: (col: string, val: string) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && String(row[col] || '') <= val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => chain,
+          insert: async () => ({ error: null }),
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          single: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              const matched = scheduleRows.find(predicate);
+              if (!matched) return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+              claimedIds.push(matched.id);
+              Object.assign(matched, updatePayload);
+              return { data: { id: matched.id, status: matched.status }, error: null };
+            }
+            if (table === 'stories') {
+              const storyRow = {
+                id: 'story-crashed',
+                slug: 'crashed-story',
+                title: 'Recovered From Crash',
+                status: 'published',
+                created_at: '2026-12-17',
+                updated_at: '2026-12-17',
+              };
+              return { data: storyRow, error: null };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (expectSingle || table !== 'editorial_schedule') {
+              return resolve({ data: null, error: null });
+            }
+            const matching = scheduleRows.filter(predicate);
+            if (updatePayload) {
+              for (const row of matching) {
+                Object.assign(row, updatePayload);
+              }
+            }
+            return resolve({ data: matching.map(r => ({ ...r })), error: null });
+          },
+        };
+        return chain;
+      },
+    };
+
+    setServiceClient(mockStatefulDb as any);
+    const results = await validateAndPublishDueStories(now);
+
+    expect(claimedIds).toEqual(['sched-crashed']);
+    expect(scheduleRows.find(r => r.id === 'sched-live')?.status).toBe('in_progress');
+    expect(scheduleRows.find(r => r.id === 'sched-crashed')?.status).toBe('published');
+    expect(results).toHaveLength(1);
+    expect(results[0].scheduleId).toBe('sched-crashed');
+
+    // Recovery itself halts cleanly on 402 without retrying or fetching dueEntries
+    const breaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+    const sleep = vi.fn(async () => {});
+    let dueQueried = false;
+    setServiceClient({
+      from: () => ({
+        update: () => ({
+          eq: () => ({
+            lte: () => ({
+              select: async () => ({ data: null, error: make402Error() }),
+            }),
+          }),
+        }),
+        select: () => {
+          dueQueried = true;
+          return { in: () => ({ lte: () => ({ order: () => ({ order: async () => ({ data: [], error: null }) }) }) }) };
+        },
+      }),
+    } as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      validateAndPublishDueStories(now, { breaker, maxAttempts: 3, sleep }),
+    ).rejects.toMatchObject({ status: 402 });
+    expect(dueQueried).toBe(false);
+    expect(sleep).not.toHaveBeenCalled();
   });
 
   it('stops repository list/taxonomy Supabase queries immediately after HTTP 402 opens the shared circuit breaker', async () => {
