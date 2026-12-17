@@ -115,6 +115,10 @@ function evaluateWirefilter(expr: string, req: MockCfRequest): boolean {
 
   function parsePrimary(): boolean {
     skipWs();
+    if (expr.startsWith('not ', pos)) {
+      pos += 4;
+      return !parsePrimary();
+    }
     if (expr[pos] === '(') {
       pos++;
       const inner = parseOr();
@@ -181,13 +185,15 @@ function evaluateWirefilter(expr: string, req: MockCfRequest): boolean {
 }
 
 function classifyWithRules(rules: CacheRule[], req: MockCfRequest): 'BYPASS' | 'CACHE_ELIGIBLE' | 'DEFAULT_ORIGIN' {
+  // Cloudflare Cache Rules are stackable: the last matching rule wins for conflicting settings.
+  let result: 'BYPASS' | 'CACHE_ELIGIBLE' | 'DEFAULT_ORIGIN' = 'DEFAULT_ORIGIN';
   for (const rule of rules) {
     if (!rule.enabled) continue;
     if (evaluateWirefilter(rule.expression, req)) {
-      return rule.action_parameters.cache === false ? 'BYPASS' : 'CACHE_ELIGIBLE';
+      result = rule.action_parameters.cache === false ? 'BYPASS' : 'CACHE_ELIGIBLE';
     }
   }
-  return 'DEFAULT_ORIGIN';
+  return result;
 }
 
 function walkAppRoutes(rootDir: string): string[] {
@@ -268,7 +274,7 @@ describe('Cloudflare Free-Plan Cache Rules Draft', () => {
     }
   });
 
-  it('bypasses non-GET/HEAD, Authorization, x-api-key, auth cookies, and search/preview/draft query params even on public paths', () => {
+  it('bypasses non-GET/HEAD, Authorization, x-api-key, apikey, all cookies, and sensitive query params under last-match-wins semantics', () => {
     expect(classifyWithRules(draft.ruleset.rules, { method: 'POST', path: '/api/stories' })).toBe('BYPASS');
     expect(
       classifyWithRules(draft.ruleset.rules, {
@@ -288,6 +294,11 @@ describe('Cloudflare Free-Plan Cache Rules Draft', () => {
         headers: { Cookie: 'sb-project-auth-token=abc; theme=dark' },
       }),
     ).toBe('BYPASS');
+    expect(classifyWithRules(draft.ruleset.rules, { path: '/api/stories', headers: { apikey: 'publishable-key' } })).toBe('BYPASS');
+    expect(classifyWithRules(draft.ruleset.rules, { path: '/api/stories', headers: { Cookie: 'theme=dark' } })).toBe('BYPASS');
+    expect(evaluateWirefilter(allowRule.expression, { path: '/api/stories', headers: { apikey: 'key' } })).toBe(false);
+    expect(evaluateWirefilter(allowRule.expression, { path: '/api/stories', headers: { Cookie: 'theme=dark' } })).toBe(false);
+    expect(evaluateWirefilter(allowRule.expression, { path: '/api/stories', headers: { Authorization: 'Bearer token' } })).toBe(false);
     expect(classifyWithRules(draft.ruleset.rules, { path: '/api/stories', query: 'search=budget' })).toBe('BYPASS');
     expect(classifyWithRules(draft.ruleset.rules, { path: '/story/sample-slug', query: 'preview=true' })).toBe('BYPASS');
   });
