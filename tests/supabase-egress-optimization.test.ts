@@ -256,6 +256,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
       'app/topic/[slug]/page.tsx',
       'app/topics/page.tsx',
       'app/entities/page.tsx',
+      'app/timeline/page.tsx',
     ];
     for (const rel of pages) {
       const content = fs.readFileSync(path.join(root, rel), 'utf8');
