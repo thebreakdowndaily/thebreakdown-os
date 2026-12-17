@@ -16,6 +16,7 @@ import {
   withPublicCache,
 } from '@/lib/cache/revalidation';
 import { REMEDIATED_SEMICONDUCTOR_STORY } from '@/lib/editorial/drafts/remediated-stories';
+import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 
 const mockState = vi.hoisted(() => ({
   selectCalls: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] }>,
@@ -51,6 +52,16 @@ vi.mock('next/cache', () => ({
   },
 }));
 
+vi.mock('@/supabase/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/supabase/client')>();
+  return {
+    ...actual,
+    getServiceClient: () => ({
+      from: (table: string) => buildMockQuery(table),
+    }),
+  };
+});
+
 function buildMockQuery(table: string) {
   const entry: { table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] } = {
     table,
@@ -63,6 +74,10 @@ function buildMockQuery(table: string) {
     select: (cols: string) => {
       entry.columns = cols;
       mockState.selectCalls.push(entry);
+      return chain;
+    },
+    upsert: (row: any) => {
+      mockState.rows[0] = row;
       return chain;
     },
     eq: (col: string, val: unknown) => {
@@ -494,6 +509,25 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
         call.keyParts[0] === 'supabase-public-story-summaries',
       ),
     ).toHaveLength(0);
+  });
+
+  it('13. Invalidates public story caches after publishStory with the internally managed server client', async () => {
+    const publishableStory = {
+      ...REMEDIATED_SEMICONDUCTOR_STORY,
+      claims: REMEDIATED_SEMICONDUCTOR_STORY.claims.map((claim) => ({
+        ...claim,
+        isLegacy: true,
+      })),
+    };
+    publishableStory.goldStandardAudit = createValidGoldStandardAudit(publishableStory);
+
+    const repo = new SupabaseStoryRepository();
+    vi.spyOn(repo, 'getStory').mockResolvedValue(publishableStory);
+
+    await repo.publishStory(publishableStory.id);
+
+    expect(mockState.revalidateTag).toHaveBeenCalledWith(PUBLIC_CACHE_TAGS.STORIES);
+    expect(mockState.revalidatePath).toHaveBeenCalledWith(`/story/${publishableStory.slug}`);
   });
 
 });
