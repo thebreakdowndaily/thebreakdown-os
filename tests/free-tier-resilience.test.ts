@@ -370,6 +370,11 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       expect(breaker.getState()).toEqual(halfOpenSnapshot);
       expect(breaker.canExecute()).toBe(false);
 
+      // A late success from epoch 0 must not release the current recovery probe either.
+      breaker.recordSuccess(staleRequest.epoch);
+      expect(breaker.getState()).toEqual(halfOpenSnapshot);
+      expect(breaker.canExecute()).toBe(false);
+
       // Successful recovery closes the circuit and advances the epoch again.
       breaker.recordSuccess(recoveryProbe.epoch);
       expect(breaker.getState().state).toBe('closed');
