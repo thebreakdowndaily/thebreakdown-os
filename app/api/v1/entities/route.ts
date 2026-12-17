@@ -18,19 +18,29 @@ export async function GET(request: NextRequest) {
       filtered = entities.filter((e: Entity) => e.name.toLowerCase().includes(search) || e.description.toLowerCase().includes(search));
     }
     const res: APIResponse<Entity[]> = { data: filtered, meta: { total: filtered.length, page: 1, pageSize: filtered.length } };
-    return NextResponse.json(res);
+    const response = NextResponse.json(res);
+    if (!search) {
+      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+    }
+    return response;
   }
 
   const pageStr = searchParams.get('page');
   const pageSizeStr = searchParams.get('pageSize');
+  const parsedPage = pageStr ? parseInt(pageStr, 10) : 1;
+  const parsedPageSize = pageSizeStr ? parseInt(pageSizeStr, 10) : 50;
   const params: APIListParams = {
-    page: pageStr ? parseInt(pageStr, 10) : undefined,
-    pageSize: pageSizeStr ? parseInt(pageSizeStr, 10) : undefined,
+    page: Math.max(1, Number.isFinite(parsedPage) ? parsedPage : 1),
+    pageSize: Math.min(Math.max(1, Number.isFinite(parsedPageSize) ? parsedPageSize : 50), 100),
     search: searchParams.get('search') || undefined,
   };
 
   const result = await repo.getEntities(params);
-  return NextResponse.json(result);
+  const response = NextResponse.json(result);
+  if (!params.search) {
+    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+  }
+  return response;
 }
 
 export async function POST(request: NextRequest) {

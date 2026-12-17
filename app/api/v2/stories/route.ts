@@ -30,7 +30,11 @@ export async function GET(request: NextRequest) {
       .range((page - 1) * pageSize, page * pageSize - 1);
 
     if (error) throw error;
-    return list(data || [], count || 0, page, pageSize);
+    const response = list(data || [], count || 0, page, pageSize);
+    if (!search) {
+      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+    }
+    return response;
   } catch (e) { return serverError(e); }
 }
 

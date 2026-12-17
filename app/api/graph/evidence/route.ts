@@ -7,7 +7,7 @@ export async function GET(request: Request) {
   const claimId = searchParams.get('claimId');
 
   const services = bootstrapServices();
-  const { data: stories } = await services.stories.getStories({ pageSize: 1000 });
+  const { data: stories } = await services.stories.getStories({ pageSize: 100 });
 
   const graph = buildEvidenceGraph(stories);
 

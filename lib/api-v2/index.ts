@@ -2,6 +2,7 @@
 
 import { NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/supabase/client';
+import { classifySupabaseError } from '@/lib/resilience/db-circuit-breaker';
 
 export type { NextRequest } from 'next/server';
 
@@ -37,6 +38,23 @@ export function badRequest(message: string) {
 
 export function serverError(error: unknown) {
   const msg = error instanceof Error ? error.message : String(error);
-  console.error('[API v2]', msg);
-  return NextResponse.json({ error: 'Internal server error', details: msg }, { status: 500 });
+  const classification = classifySupabaseError(error);
+  console.error('[API v2]', classification.reason, msg);
+
+  if (classification.quotaRestricted || classification.transient) {
+    return NextResponse.json(
+      {
+        error: classification.quotaRestricted
+          ? 'Database quota temporarily restricted'
+          : 'Upstream data service temporarily unavailable',
+        code: classification.reason,
+      },
+      {
+        status: 503,
+        headers: { 'Retry-After': '60' },
+      },
+    );
+  }
+
+  return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
 }

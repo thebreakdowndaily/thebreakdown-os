@@ -204,6 +204,7 @@ module.exports = {
       'tests/newsroom/agent-handoffs.test.ts',
       'tests/supabase-egress-optimization.test.ts',
       'tests/build-static-params.test.ts',
+      'tests/free-tier-resilience.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

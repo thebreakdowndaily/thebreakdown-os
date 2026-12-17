@@ -109,6 +109,12 @@ export async function middleware(request: NextRequest) {
       pathname === '/api/v1/entities' || pathname.startsWith('/api/v1/entities/')
     );
 
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/health') {
+      const healthResp = NextResponse.next();
+      Object.entries(SECURITY_HEADERS).forEach(([k, v]) => healthResp.headers.set(k, v));
+      return healthResp;
+    }
+
     if (isPublicRead || PUBLIC_API_PATHS.some((p) => pathname === p || pathname.startsWith(p + '/'))) {
       const publicRate = await rateLimiter.checkLimit({
         key: `public:${clientIp}`,

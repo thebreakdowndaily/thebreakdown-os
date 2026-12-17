@@ -22,7 +22,9 @@ export async function GET(
       .maybeSingle();
     if (error) throw error;
     if (!data) return notFound('Story');
-    return ok(data);
+    const response = ok(data);
+    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+    return response;
   } catch (e) { return serverError(e); }
 }
 

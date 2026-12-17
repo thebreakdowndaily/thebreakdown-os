@@ -148,6 +148,19 @@ export class MemoryStoryService implements StoryService {
     return { data: res.data.map(toStorySummary), meta: res.meta };
   }
 
+  async getPublicStoryTimelines(
+    params?: APIListParams,
+  ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> {
+    const res = await this.getPublicStories(params);
+    return {
+      data: res.data.map((s) => ({
+        ...toStorySummary(s),
+        timeline: s.timeline || [],
+      })),
+      meta: res.meta,
+    };
+  }
+
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
     const now = new Date();
     let list = Array.from(this.stories.values()).filter(s => this.isPublic(s, now));

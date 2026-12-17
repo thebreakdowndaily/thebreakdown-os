@@ -1,5 +1,6 @@
 import { NextResponse } from 'next/server';
 import { logSecurityEvent } from '@/features/security/audit-logger';
+import { DbCircuitBreaker } from '@/lib/resilience/db-circuit-breaker';
 import { MemoryRateLimitStore } from './stores/memory-store';
 import { PostgresRateLimitStore } from './stores/postgres-store';
 import { RedisRateLimitStore } from './stores/redis-store';
@@ -29,8 +30,20 @@ export interface CheckLimitOptions {
 export class DistributedRateLimiter {
   private primaryStore: RateLimitStore;
   private fallbackStore: RateLimitStore;
+  private circuitBreaker: DbCircuitBreaker;
 
-  constructor(customStore?: RateLimitStore, fallbackStore?: RateLimitStore) {
+  constructor(
+    customStore?: RateLimitStore,
+    fallbackStore?: RateLimitStore,
+    circuitBreaker?: DbCircuitBreaker,
+  ) {
+    this.circuitBreaker =
+      circuitBreaker ??
+      new DbCircuitBreaker({
+        quotaCooldownMs: 60_000,
+        transientCooldownMs: 15_000,
+        transientFailureThreshold: 2,
+      });
     if (customStore) {
       this.primaryStore = customStore;
       this.fallbackStore = fallbackStore || customStore;
@@ -54,8 +67,13 @@ export class DistributedRateLimiter {
     return this.primaryStore.name;
   }
 
+  getCircuitBreaker(): DbCircuitBreaker {
+    return this.circuitBreaker;
+  }
+
   setStore(store: RateLimitStore): void {
     this.primaryStore = store;
+    this.circuitBreaker.reset();
   }
 
   async checkLimit(options: CheckLimitOptions): Promise<RateLimitResult> {
@@ -92,6 +110,54 @@ export class DistributedRateLimiter {
 
     const bucketKey = `${options.tier}:${options.key}`;
 
+    const executeFallbackOrFail = async (): Promise<RateLimitResult> => {
+      if (this.fallbackStore !== this.primaryStore) {
+        try {
+          const fallbackResult = await this.fallbackStore.increment(
+            bucketKey,
+            policy.windowSeconds,
+            policy.maxRequests
+          );
+          logSecurityEvent({
+            type: 'rate_limit.store_fallback',
+            endpoint: options.endpoint,
+            metadata: { fallbackStore: this.fallbackStore.name },
+          });
+          return fallbackResult;
+        } catch {
+          // Fall through to failClosed / graceful degradation handling
+        }
+      }
+
+      if (policy.failClosed) {
+        logSecurityEvent({
+          type: 'rate_limit.store_error',
+          endpoint: options.endpoint,
+          reason: 'Rate limit stores unavailable; failed closed by policy',
+        });
+        return {
+          allowed: false,
+          limit: policy.maxRequests,
+          current: policy.maxRequests + 1,
+          remaining: 0,
+          resetSeconds: policy.windowSeconds,
+          retryAfterSeconds: policy.windowSeconds,
+        };
+      }
+
+      return {
+        allowed: true,
+        limit: policy.maxRequests,
+        current: 1,
+        remaining: policy.maxRequests - 1,
+        resetSeconds: policy.windowSeconds,
+      };
+    };
+
+    if (!this.circuitBreaker.canExecute()) {
+      return executeFallbackOrFail();
+    }
+
     try {
       // 1. Attempt primary distributed store
       const result = await this.primaryStore.increment(
@@ -99,6 +165,7 @@ export class DistributedRateLimiter {
         policy.windowSeconds,
         policy.maxRequests
       );
+      this.circuitBreaker.recordSuccess();
 
       if (!result.allowed) {
         logSecurityEvent({
@@ -117,55 +184,19 @@ export class DistributedRateLimiter {
 
       return result;
     } catch (primaryErr: unknown) {
+      const trip = this.circuitBreaker.recordFailure(primaryErr);
       logSecurityEvent({
         type: 'rate_limit.store_error',
         endpoint: options.endpoint,
         metadata: {
           store: this.primaryStore.name,
+          circuitOpened: trip.opened,
+          classification: trip.reason,
           error: primaryErr instanceof Error ? primaryErr.message : String(primaryErr),
         },
       });
 
-      // 2. Attempt secondary fallback store
-      try {
-        const fallbackResult = await this.fallbackStore.increment(
-          bucketKey,
-          policy.windowSeconds,
-          policy.maxRequests
-        );
-        logSecurityEvent({
-          type: 'rate_limit.store_fallback',
-          endpoint: options.endpoint,
-          metadata: { fallbackStore: this.fallbackStore.name },
-        });
-        return fallbackResult;
-      } catch {
-        // 3. Both stores failed: Execute explicit failure behavior
-        if (policy.failClosed) {
-          logSecurityEvent({
-            type: 'rate_limit.store_error',
-            endpoint: options.endpoint,
-            reason: 'Rate limit stores unavailable; failed closed by policy',
-          });
-          return {
-            allowed: false,
-            limit: policy.maxRequests,
-            current: policy.maxRequests + 1,
-            remaining: 0,
-            resetSeconds: policy.windowSeconds,
-            retryAfterSeconds: policy.windowSeconds,
-          };
-        }
-
-        // Graceful degradation for low-risk endpoints
-        return {
-          allowed: true,
-          limit: policy.maxRequests,
-          current: 1,
-          remaining: policy.maxRequests - 1,
-          resetSeconds: policy.windowSeconds,
-        };
-      }
+      return executeFallbackOrFail();
     }
   }
 

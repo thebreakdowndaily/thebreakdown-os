@@ -3,6 +3,7 @@ import { db } from '@/lib/api-v2';
 import type { StoryService } from '@/services/interfaces/story';
 import {
   STORY_SUMMARY_COLUMNS,
+  STORY_TIMELINE_COLUMNS,
   normalizePagination,
   rowToStorySummary,
 } from '@/services/repositories/supabase/story';
@@ -188,6 +189,29 @@ export class CanonicalStoryService implements StoryService {
     const { data, count, error } = await query.order('published_at', { ascending: false });
     if (error) throw error;
     return { data: (data || []).map(rowToStorySummary), meta: { total: count || 0, page, pageSize } };
+  }
+
+  async getPublicStoryTimelines(
+    params?: APIListParams,
+  ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> {
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select(STORY_TIMELINE_COLUMNS, { count: 'exact' });
+    const now = new Date().toISOString();
+    query = query
+      .eq('status', 'published')
+      .eq('is_test_artifact', false)
+      .lte('published_at', now);
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map((row) => ({
+        ...rowToStorySummary(row as any),
+        timeline: ((row as { timeline?: Story['timeline'] }).timeline || []) as Story['timeline'],
+      })),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
   async getPublicStoryBySlug(slug: string): Promise<Story | undefined> {

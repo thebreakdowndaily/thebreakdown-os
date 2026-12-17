@@ -7,14 +7,20 @@ const repo = new SupabaseTopicRepository();
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
+  const parsedPage = searchParams.get('page') ? parseInt(searchParams.get('page')!, 10) : 1;
+  const parsedPageSize = searchParams.get('pageSize') ? parseInt(searchParams.get('pageSize')!, 10) : 50;
   const params: APIListParams = {
-    page: searchParams.get('page') ? parseInt(searchParams.get('page')!, 10) : undefined,
-    pageSize: searchParams.get('pageSize') ? parseInt(searchParams.get('pageSize')!, 10) : undefined,
+    page: Math.max(1, Number.isFinite(parsedPage) ? parsedPage : 1),
+    pageSize: Math.min(Math.max(1, Number.isFinite(parsedPageSize) ? parsedPageSize : 50), 100),
     search: searchParams.get('search') || undefined,
   };
 
   const result = await repo.getTopics(params);
-  return NextResponse.json(result);
+  const response = NextResponse.json(result);
+  if (!params.search) {
+    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
+  }
+  return response;
 }
 
 export async function POST(request: NextRequest) {

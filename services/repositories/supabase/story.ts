@@ -20,6 +20,8 @@ const MAX_PAGE_SIZE = 100;
 export const STORY_SUMMARY_COLUMNS =
   'id, slug, title, headline, summary, category, status, hero_image, hero_image_alt, hero_image_is_decorative, author, evidence_score, reading_time, published_at, created_at, updated_at, updated_by, tags, is_test_artifact, related_topic_ids';
 
+export const STORY_TIMELINE_COLUMNS = `${STORY_SUMMARY_COLUMNS}, timeline`;
+
 export function normalizePagination(params?: APIListParams): { page: number; pageSize: number } {
   const page = Math.max(1, params?.page ?? 1);
   const requested = params?.pageSize ?? DEFAULT_PAGE_SIZE;
@@ -199,6 +201,29 @@ export class SupabaseStoryRepository implements StoryService {
     if (error) throw error;
     return {
       data: (data || []).map(rowToStorySummary),
+      meta: { total: count || 0, page, pageSize },
+    };
+  }
+
+  async getPublicStoryTimelines(
+    params?: APIListParams,
+  ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> {
+    const { page, pageSize } = normalizePagination(params);
+    let query = db().from('stories').select(STORY_TIMELINE_COLUMNS, { count: 'exact' });
+    const now = new Date().toISOString();
+    query = query
+      .eq('status', 'published')
+      .eq('is_test_artifact', false)
+      .lte('published_at', now);
+    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+    query = query.range((page - 1) * pageSize, page * pageSize - 1);
+    const { data, count, error } = await query.order('published_at', { ascending: false });
+    if (error) throw error;
+    return {
+      data: (data || []).map((row) => ({
+        ...rowToStorySummary(row as StorySummaryRow),
+        timeline: ((row as { timeline?: Story['timeline'] }).timeline || []) as Story['timeline'],
+      })),
       meta: { total: count || 0, page, pageSize },
     };
   }

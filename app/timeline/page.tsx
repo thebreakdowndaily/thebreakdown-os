@@ -21,13 +21,28 @@ export const revalidate = 3600;
 export default async function TimelinePage() {
   const services = bootstrapServices({ publicOnly: true });
 
-  const allStories = (await services.stories.getPublicStories({ pageSize: 100 })).data;
+  const allStories = services.stories.getPublicStoryTimelines
+    ? (await services.stories.getPublicStoryTimelines({ pageSize: 100 })).data
+    : (await services.stories.getPublicStories({ pageSize: 100 })).data;
   
   // Use pipeline instead of view models for proper server-side execution
   const pipeline = new KnowledgeStoryPipeline()
     .add(new EntityBuilder());
     
-  const knowledgeStories = await Promise.all(allStories.map((s: any) => pipeline.execute(s)));
+  const knowledgeStories = await Promise.all(
+    allStories.map((s: any) =>
+      pipeline.execute({
+        blocks: [],
+        claims: [],
+        sources: [],
+        faq: [],
+        charts: [],
+        relatedStoryIds: [],
+        relatedEntityIds: [],
+        ...s,
+      }),
+    ),
+  );
   const allTimelines = (await services.timelines.getTimelines({ pageSize: 50 })).data;
   const allTopics = (await services.topics.getTopics({ pageSize: 100 })).data;
 

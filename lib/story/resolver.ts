@@ -321,7 +321,7 @@ export async function resolveLegacyStory(slug: string): Promise<StoryResolution>
   };
 }
 
-export async function resolveStory(slug: string): Promise<StoryResolution> {
+export const resolveStory = cache(async function resolveStory(slug: string): Promise<StoryResolution> {
   const path = selectReadPath(slug);
   
   if (path === 'canonical') {
@@ -329,7 +329,7 @@ export async function resolveStory(slug: string): Promise<StoryResolution> {
   }
   
   return resolveLegacyStory(slug);
-}
+});
 
 export async function getAllStoryAndChapterSlugs(): Promise<{ slug: string }[]> {
   const { safeBuildStaticParams } = await import('@/lib/isr/static-params');

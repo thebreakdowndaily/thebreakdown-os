@@ -8,8 +8,8 @@ export async function GET(req: NextRequest) {
   const q = (url.searchParams.get('q') || '').toLowerCase();
   const mode = (url.searchParams.get('mode') || 'all') as DiscoveryMode;
   const typeFilter = (url.searchParams.get('type') || '') as ExplorerResultType | '';
-  const page = parseInt(url.searchParams.get('page') || '1', 10);
-  const pageSize = parseInt(url.searchParams.get('pageSize') || '10', 10);
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+  const pageSize = Math.min(Math.max(1, parseInt(url.searchParams.get('pageSize') || '10', 10) || 10), 100);
 
   if (!q) {
     return NextResponse.json({
@@ -21,10 +21,10 @@ export async function GET(req: NextRequest) {
   const services = await bootstrapServices();
 
   const [storiesRes, topicsRes, entitiesRes, timelinesRes] = await Promise.all([
-    services.stories.getStories({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.topics.getTopics({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.entities.getEntities({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.timelines.getTimelines({ pageSize: 1000 }).catch(() => ({ data: [] }))
+    services.stories.getStories({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.topics.getTopics({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.entities.getEntities({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.timelines.getTimelines({ pageSize: 100 }).catch(() => ({ data: [] }))
   ]);
 
   const stories = storiesRes.data || [];

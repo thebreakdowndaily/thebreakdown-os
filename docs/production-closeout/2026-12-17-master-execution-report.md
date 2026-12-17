@@ -1,120 +1,97 @@
 # THE BREAKDOWN OS — MASTER EXECUTION REPORT (2026-12-17)
 
-**Date:** `2026-12-17` (`2026-12-17T06:22Z`)  
+**Date:** `2026-12-17`  
 **Repository:** `thebreakdowndaily/thebreakdown-os`  
 **Worktree:** `C:\newsjack-content\tbos-production-closeout`  
-**Closeout Branch:** `fix/production-closeout-20261216`
+**Closeout Branch:** `fix/production-closeout-20261216`  
+**Supabase Tier Policy:** **FREE PLAN ONLY** (`pwfzmsccchpaqwwimoih`: `mskyhaunnlwtwvsqcmav` Prod, `lvfovvidtowadmnggzzf` Staging)
 
 ---
 
 ## A. Executive Verdict
 
-**Verdict: `BLOCKED`**
+**Repository Code & Free-Tier Optimization:** **`VERIFIED / READY FOR REVIEW (PR #194)`**  
+**Live Deployment & Infrastructure State:** **`BLOCKED — WAITING FOR QUOTA RESET & OWNER ACTIONS`**
 
-Engineering remediation, build failure protection, fail-closed outbox lease fencing, forward-only database reconciliation migrations, isolated dual-path PostgreSQL testing, accessibility testing, and Vercel Preview builds are verified and green. Live promotion and production readiness remain **BLOCKED** by four external/authorization dependencies that cannot be bypassed safely:
-1. Active Supabase Organization `pwfzmsccchpaqwwimoih` `402 exceed_egress_quota` restriction (blocks REST/Auth on both Production and Staging; `https://thebreakdown.in/api/health` returns `503`).
-2. Staging & Production database promotion execution authorization for migrations `20261216161710` and `20261216161804` (plus post-DDL live Staging authenticated GSR/outbox verification once `402` clears).
-3. Missing independent human `APPROVED` review on PR #194 (`REVIEW_REQUIRED` under `main` branch protection) + explicit merge/release authorization.
-4. External Render service (`74.220.49.18`) polling Staging `stories.publish_at` every 60s and Supabase Auth Leaked Password Protection disabled on both projects.
+All repository-side production closeout and free-tier egress/resilience remediations are implemented, built (`1,104` static paths), and regression-tested cleanly. No Supabase billing upgrades, paid add-ons, or unauthorized remote DDL were executed. Live release remains blocked strictly by external/authorization dependencies:
+1. Active Supabase Organization `pwfzmsccchpaqwwimoih` (`free` tier) `402 exceed_egress_quota` cycle lock (waiting for billing cycle reset; Render poller `74.220.49.18` shutdown recommended concurrently).
+2. Explicit authorization to run pending forward migrations `20261216161710` and `20261216161804` on Staging & Production (followed by live Staging authenticated GSR/outbox verification once `402` clears).
+3. Independent human `APPROVED` review on PR #194 (`REVIEW_REQUIRED` under `main` branch protection) + explicit merge/release authorization so Vercel replaces pre-PR-#193 commit `9a2e36ac` on `https://thebreakdown.in`.
+4. Decommissioning of the external Render poller (`74.220.49.18`) querying Staging `stories.publish_at` every 60s. (Note: Supabase Auth HIBP Leaked Password Protection is Pro-only and unavailable on Free plan; app-layer weak/breached password checks were added to `/api/v1/auth/register`.)
 
 ---
 
-## B. Verified Live State (`2026-12-17`)
+## B. Verified Baseline State (`2026-12-17`)
 
 - **`origin/main` SHA:** `f8c5f218f8a75dda0872523ba0e04968e95d02b9`
-- **PR #194 (`https://github.com/thebreakdowndaily/thebreakdown-os/pull/194`):** `OPEN`, `MERGEABLE`, branch `fix/production-closeout-20261216` (prior documentation commit verified `21ce7542de65d8533b3fe5a403c051721ccda62e`; verified code & test commit `4628eba7dca924ab5485bbc851072f0cc6603777`; adding `2026-12-17` Phase 0–6 & Master reports in this closeout batch).
-- **Independent Approval Status:** `REVIEW_REQUIRED` — 0 `APPROVED` reviews; 1 `COMMENTED` review from `thebreakdowndaily`; all 3 review threads (`PRRT_kwDOTLRuA87FHqgv`, `PRRT_kwDOTLRuA87FHqg9`, `PRRT_kwDOTLRuA87FHqhF`) verified `isResolved: true`.
-- **CI Status (on `21ce7542`):** Active checks passed (`1. Validate & Test (CI)`, `Continuous Integration & Release Gates`, `Gitleaks — scan changed commits and periodically audit history`, `OSV — block newly introduced dependency vulnerabilities / osv-scan`, `verify`, `Vercel`, `Vercel Preview Comments`). Event/schedule-gated jobs skipped (`2. Verify Staging Deployment Health`, `3. Verify Production Edge Health & Canary Gate`, `OSV — scheduled/current dependency inventory`).
-- **Vercel Preview Status:**
-  - Latest code Preview (`4628eba7`): `dpl_5Y67eSGLx6Mp3Bs3459wpa5hxs7E` — **`● Ready`** at `https://thebreakdown-2gs3e4tro-bholebababhakti108-makers-projects.vercel.app`.
-  - Docs commit Preview (`21ce7542`): `Canceled` by `vercel-ignore-build.js` (`SUCCESS` check status).
-- **Vercel Production Status:**
-  - Live alias `https://thebreakdown.in` points to `dpl_HXHpc4wrALPU4vuoF76jccGhV8AH` (`● Ready`, created `Sun Dec 13 2026`, running **pre-PR-#193** commit `9a2e36ac3e600f575126ab781226911be91e3bed`).
-  - Latest `main` Production attempt `dpl_5D1N6KrMzVrCUgt3zkK54mZiNrhx` is `● Error`.
-- **Supabase Organization Plan:** `pwfzmsccchpaqwwimoih` on **`free`** (`tier_free`).
-- **Supabase Projects:**
-  - Production `mskyhaunnlwtwvsqcmav` (`ap-south-1`, PG `17.11.0.002`): `ACTIVE_HEALTHY` (`23 MB` DB, `480,725` bytes storage).
-  - Staging `lvfovvidtowadmnggzzf` (`ap-northeast-2`, PG `17.6.1.127`): `ACTIVE_HEALTHY` (`27 MB` DB, `67,579,043` bytes storage).
-- **Current Quota Restriction:** **Active HTTP `402 exceed_egress_quota`** — `1,901` `/rest/v1/stories` `402` calls in trailing 24h on Prod (latest `2026-12-17T06:15:59.494Z`), plus `80` `topics`, `58` `rpc/increment_rate_limit`, `52` `/rest/v1/`, `46` `fixes`, `5` `entities` (`0` HTTP `429`, `0` HTTP `5xx`).
-- **Latest API Health (`2026-12-17T06:15:11Z`):**
-  - `GET https://thebreakdown.in/` -> HTTP `200`
-  - `GET https://thebreakdown.in/story/mgnrega-reform` -> HTTP `200`
-  - `GET https://thebreakdown.in/sitemap.xml` -> HTTP `200`
-  - `GET https://thebreakdown.in/robots.txt` -> HTTP `200`
-  - `GET https://thebreakdown.in/newsroom` -> HTTP `307 -> /login?redirect=%2Fnewsroom`
-  - `GET https://thebreakdown.in/api/health?type=liveness` -> HTTP `200` (`status: "live"`, `commitSha: "9a2e36ac3e600f575126ab781226911be91e3bed"`)
-  - `GET https://thebreakdown.in/api/health` -> HTTP `503` (`status: "unhealthy"`)
-- **Database Migration State:**
-  - Prod (`mskyhaunnlwtwvsqcmav`): 36 ledger entries (`001`–`035`, `btree_gist`), 0 `story_production_*` tables/RPCs, 0 `gsr_*` tables/triggers.
-  - Staging (`lvfovvidtowadmnggzzf`): 36 ledger entries (including `036`, colliding `037_story_production_runs_auth_hardening`, `038_autopilot_outbox_fencing`, + 26 timestamped entries), `story_production_*` + fenced 5/6-arg `fn_autopilot_*` present, 0 `gsr_*` tables/triggers.
+- **PR #194 (`https://github.com/thebreakdowndaily/thebreakdown-os/pull/194`):** `OPEN`, branch `fix/production-closeout-20261216`.
+- **Live `https://thebreakdown.in` Baseline (captured `2026-12-17T06:15Z`):**
+  - Serves legacy **pre-PR-#193** commit `9a2e36ac3e600f575126ab781226911be91e3bed` (`dpl_HXHpc4wrALPU4vuoF76jccGhV8AH`), generating `1,901` unprojected `/rest/v1/stories?select=*` `402` hits/24h plus `80` `topics`, `58` `rpc/increment_rate_limit`, `52` `/rest/v1/`, and `46` `fixes`.
+  - `GET /` `200`, `GET /story/mgnrega-reform` `200`, `GET /api/health?type=liveness` `200`, `GET /api/health` `503 unhealthy` (fail-closed readiness).
+- **Supabase Free-Plan Quotas & Footprints:**
+  - DB Size: Prod `23 MB`, Staging `27 MB` (vs. `500 MB` Free limit).
+  - Storage: Prod `0.46 MB`, Staging `64.45 MB` (vs. `1 GB` Free limit).
+  - Egress: `5 GB` uncached + `5 GB` cached / month org-wide (`pwfzmsccchpaqwwimoih`).
+- **Pending Forward Migrations (SHA-256 Unchanged):**
+  - `supabase/migrations/20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` (`cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e`)
+  - `supabase/migrations/20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` (`9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956`)
 
 ---
 
-## C. Work Completed & Fresh `2026-12-17` Verification Results
+## C. Free-Tier Optimization & Resilience Enhancements Added (`2026-12-17`)
 
-### Commits & PR on Branch `fix/production-closeout-20261216` (PR #194)
-- `15ee100ad82904a81bda092874223692845beb7b`: Build crash fix (`country/[slug]`, `organization/[slug]`, `lib/isr/static-params.ts`), sanitized health diagnostics (`lib/health/checker.ts`), outbox `leaseToken` parity, forward migrations `20261216161710` & `20261216161804`, `scripts/verify-migrations.ts`, DB inventories & manifests.
-- `2f03f476dd88180b46a6ce68ef3c67407a8ded41`: Closeout report PR #194 & Preview URL record.
-- `4628eba7dca924ab5485bbc851072f0cc6603777`: Strict transient error classifier (`classifyBuildStaticParamsError`) & fail-closed outbox fencing (`canMutateClaimedOutboxEntry`, `SupabaseTopicAutopilotStore` non-empty token guard, caller stale-rejection propagation) + regression suites.
-- `21ce7542de65d8533b3fe5a403c051721ccda62e`: Updated `2026-12-16-closeout-report.md` with review remediation verification.
+1. **Free-Tier Circuit Breaker & Full-Jitter Backoff (`lib/resilience/db-circuit-breaker.ts`, `lib/isr/static-params.ts`):**
+   - Consolidated error classification (`classifySupabaseError`) so HTTP `402` (`exceed_egress_quota`) opens the breaker immediately for `60s` with **zero retries**, transient `5xx`/network errors retry with bounded Full Jitter, and permanent auth/SQL/programming errors always fail closed.
+2. **Rate Limiter & `/api/health` Bypass (`features/rate-limiting/limiter.ts`, `postgres-store.ts`, `middleware.ts`):**
+   - Exempted `GET`/`HEAD /api/health` from `rpc/increment_rate_limit`.
+   - Attached `DbCircuitBreaker` to `DistributedRateLimiter` so `402`/DB errors fail over immediately to `MemoryRateLimitStore` for `60s` on `public_api` while strictly preserving `failClosed: true` on `auth`, `ai`, `mutation`, and sensitive tiers.
+3. **Narrow Projections & SSR Deduplication (`services/repositories/supabase/{story,entity,timeline}.ts`, `lib/story/resolver.ts`, `app/story/[slug]/page.tsx`, `app/timeline/page.tsx`, `app/cms/*`):**
+   - Added `STORY_TIMELINE_COLUMNS` (excludes `blocks`, `claims`, `sources`, `faq`, `charts`, `gold_standard_audit`) for `/timeline` and switched `/cms` & `/cms/stories` to `getStorySummaries()`.
+   - Added `ENTITY_SUMMARY_COLUMNS` (excludes `timeline`, `faq`, `statistics`) + `withPublicCache` and cache invalidation tags (`ENTITIES`, `TIMELINES`) on `entity` & `timeline` repositories.
+   - Wrapped `resolveStory` with React `cache(...)` and removed duplicate `getBySlug || getById` lookups in `app/story/[slug]/page.tsx`.
+4. **CDN Cache Absorption, Pagination Bounds & Graceful Degradation (`lib/cache/revalidation.ts`, `lib/api-v2/index.ts`, public v1/v2 routes, `explorer`, `graph/evidence`):**
+   - Added `Cache-Control: public, s-maxage=3600, stale-while-revalidate=86400` on public non-search read APIs (`300s` on `/api/v2/search`).
+   - Added bounded (200-entry) in-process Last-Known-Good fallback inside `withPublicCache` for transient `402`/`5xx` outages ONLY (cleared synchronously by `invalidatePublicStoryCaches` / `invalidateTaxonomyCache`; never caches private/auth/draft routes or masks permanent DB errors).
+   - Mapped transient/402 errors in `lib/api-v2/index.ts` `serverError()` cleanly to HTTP `503` + `Retry-After: 60` without leaking internal details; bounded `explorer` & `graph/evidence` queries from `1000` -> `100`.
+5. **Cloudflare Scheduler 402 Breaker & Free-Tier Password Policy (`services/editorial/schedule-cf.ts`, `lib/security/password-policy.ts`, `app/api/v1/auth/register/route.ts`):**
+   - Scheduler halts immediately on `402` (`canonical_quota_restricted`) without retrying while preserving `DRY_RUN=true`.
+   - Zero-cost weak/breached password checks enforce local registration hygiene on the Free tier.
 
-### Phase Deliverables Created (`2026-12-17`)
-- `docs/production-closeout/2026-12-17-state-snapshot.md` (Phase 0)
-- `docs/production-closeout/supabase-quota-recovery-2026-12-17.md` (Phase 1)
-- `docs/production-closeout/external-poller-owner-action.md` (Phase 2)
-- `docs/production-closeout/database-reconciliation-2026-12-17.md` (Phase 3)
-- `docs/production-closeout/staging-validation-2026-12-17.md` (Phase 4)
-- `docs/production-closeout/security-performance-review-2026-12-17.md` (Phase 5)
-- `docs/production-closeout/pr-194-final-review-2026-12-17.md` (Phase 6)
-- `docs/production-closeout/2026-12-17-master-execution-report.md` (Final Report)
+---
 
-### Pending Migrations Verified (SHA-256 Confirmed Unchanged)
-- `supabase/migrations/20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` (`cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e`)
-- `supabase/migrations/20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` (`9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956`)
+## D. Latest Full Verification Matrix (`2026-12-17`)
 
-### Fresh Verification Executed on `2026-12-17`
-
-| Check / Suite | Command | Exit Code | Observed Result |
+| Check / Suite | Command | Exit | Observed Result |
 |---|---|---|---|
 | TypeScript | `npm run check:type` | `0` | `0` errors |
-| ESLint | `npm run check:lint` | `0` | `0` errors (pre-existing warnings only) |
+| ESLint | `npm run check:lint` | `0` | `0` errors (`514` pre-existing warnings) |
 | Migration Safety & Isolated PG | `npm run test:migration` | `0` | `39/39` migration files, `117/117` PG enforcement assertions passed |
-| Dual-Path Reconciliation | `npx tsx tests/security/migration-reconciliation.test.ts` | `0` | `6/6` assertions passed (Prod-like & Staging-like paths) |
-| Security Suite | `npm run test:security` | `0` | `verify-migrations` (`39/39`), `auth-regression` (`30/30`), `auth-redirect` (`9/9`), `rls` (`75/75`), `api-security` (`45/45`; remote DB step skipped locally), `intel-auth` (`1222/1222`), `sec-003-rpc-authorization` (`78/78`) |
-| Targeted Vitest Regression | `npx vitest run tests/build-static-params.test.ts tests/topic-autopilot.test.ts tests/editorial/gsr-ledger-service.test.ts tests/health-contract.test.ts tests/supabase-egress-optimization.test.ts tests/scheduled-publish-dispatch.test.ts` | `0` | `6/6` files, `71/71` tests passed |
-| Core Test Chain | `npm run test` | `0` | All 35 chained script suites passed |
-| Full Vitest Suite | `npm run test:vitest` | `1` | `156` files passed (`1599` tests), `4` baseline files failed (`11` tests), `1` skipped (`5` tests) — zero new failures (`editorial-remediation-quality.test.ts`, `story-image-context-gate.test.ts`, `image-contract-regression.test.ts`, live-Supabase `phase2b1-reconciliation.test.ts`) |
-| Production Build | `npm run build` | `0` | Next.js production build succeeded |
-| Playwright WCAG AA | `npx playwright test tests/e2e/accessibility.spec.ts --project=chromium --project="Mobile Chrome" --workers=1` | `0` | `10/10` passed (Chromium & Mobile Chrome) |
+| Dual-Path Reconciliation | `npx tsx tests/security/migration-reconciliation.test.ts` | `0` | `6/6` passed |
+| Security Suite | `npm run test:security` | `0` | `verify-migrations` `39/39`, `auth-regression` `30/30`, `auth-redirect` `9/9`, `rls` `75/75`, `api-security` `45/45`, `intel-auth` `1222/1222`, `sec-003` `78/78` |
+| Targeted Free-Tier & Closeout Vitest | `npx vitest run tests/free-tier-resilience.test.ts` + targeted closeout specs | `0` | `11/11` free-tier resilience + `39/39` targeted (`build-static-params`, `scheduled-publish-dispatch`, `supabase-egress-optimization`, `public-v2-story-api`) |
+| Core Script Chain | `npm run test` | `0` | All `35` chained script suites passed |
+| Full Vitest Suite | `npm run test:vitest` | `1` | `157` files passed (`1610` tests), `4` baseline files failed (`11` tests: `image-contract-regression`, `story-image-context-gate`, `editorial-remediation-quality`, live-DB `phase2b1-reconciliation`), `1` skipped (`5` tests) — **0 new failures** |
+| Production Build | `npm run build` | `0` | `1,104` static paths built cleanly |
+| Playwright WCAG AA | `npx playwright test tests/e2e/accessibility.spec.ts --project=chromium --project="Mobile Chrome" --workers=1` | `0` | `10/10` passed (Desktop Chromium & Mobile Chrome) |
 
 ---
 
-## D. External Blockers
+## E. Phase Deliverables on `fix/production-closeout-20261216`
 
-| Blocker | Why It Exists | Owner | Exact Action Required | Evidence Required to Clear | Prevents |
-|---|---|---|---|---|---|
-| **1. Supabase `402 exceed_egress_quota`** | Org `pwfzmsccchpaqwwimoih` (`free`) exhausted cycle egress quota from pre-PR-#193 `select('*')` traffic | Supabase Billing Owner | Inspect Org Usage & Billing; either upgrade org to Pro (with spend cap) or wait for cycle reset | Supabase REST `/rest/v1/` with `apikey` returns HTTP `200`, `edge_logs` shows `0` `402`s | Staging & Production |
-| **2. Migration Promotion & Live GSR Verification** | Remote DDL forbidden without explicit owner authorization; live auth blocked by `402` | DB / Repo Owner | Confirm Staging PITR checkpoint, authorize `20261216161710` then `20261216161804` on Staging, run live auth GSR/outbox suite, then authorize Production DDL | Both projects show `20261216161710` & `20261216161804` applied, Staging auth suite passes, Prod advisor & data parity verified | Staging & Production |
-| **3. PR #194 Independent Approval & Merge Authorization** | Branch protection (`main`) enforces `REVIEW_REQUIRED` (`1` approving review) + explicit release gate | Independent Reviewer / Release Manager | Perform independent review on PR #194 (`headRefOid`), submit `APPROVED`, and authorize merge after DB promotion | `reviewDecision: APPROVED`, CI green, merge commit on `main` triggers Ready Vercel Production deploy | Production |
-| **4. Render `publish_at` Poller (`74.220.49.18`) & Auth Leaked Password Protection** | External Node process on Render queries missing `publish_at` column every 60s; HIBP auth protection disabled on both Supabase projects | Render Owner / Supabase Auth Admin | Retire/repoint Render Staging poller (`/api/editorial/publish-due/preflight`); enable Auth Leaked Password Protection in Supabase Auth settings on `mskyhaunnlwtwvsqcmav` & `lvfovvidtowadmnggzzf` | `edge_logs` shows zero `publish_at` queries from `74.220.49.18`; `get_advisors(security)` shows `auth_leaked_password_protection` resolved | Staging Hygiene / Security Hardening |
-
----
-
-## E. Remaining Execution Order (Strict Sequence)
-
-1. **Resolve Supabase `402` Quota Restriction** on org `pwfzmsccchpaqwwimoih` and enable **Auth Leaked Password Protection** on both `mskyhaunnlwtwvsqcmav` and `lvfovvidtowadmnggzzf` (plus retire the Render `74.220.49.18` `publish_at` poller).
-2. **Authorize & Execute Staging Forward Migrations** (`20261216161710` then `20261216161804`) on `lvfovvidtowadmnggzzf` after backup/PITR confirmation, then execute live authenticated Staging GSR & outbox tests (`DRY_RUN=true`).
-3. **Authorize & Execute Production Forward Migrations** (`20261216161710` then `20261216161804`) on `mskyhaunnlwtwvsqcmav` after Staging verification passes and Production PITR/backup is confirmed.
-4. **Obtain Independent PR #194 Approval & Merge Authorization**, merge PR #194 into `main`, verify Vercel Production deployment is `READY` with exact commit parity (`commitSha` matches merged `main` SHA).
-5. **Run 30-Minute Production Acceptance Monitoring** confirming `https://thebreakdown.in/api/health` HTTP `200`, homepage/story/sitemap/RSS/newsroom smoke tests pass, zero HTTP `402` or `5xx` responses in Supabase/Vercel logs, zero dead-lettered outbox regressions, and `DRY_RUN=true`.
+- `docs/production-closeout/2026-12-17-free-tier-forensic-audit.md` (Phase 0)
+- `docs/production-closeout/free-tier-caching-architecture.md` (Phase 2)
+- `docs/production-closeout/external-worker-remediation.md` (Phase 3)
+- `docs/production-closeout/free-tier-resilience.md` (Phase 4)
+- `docs/production-closeout/supabase-free-tier-resource-budget.md` (Phase 6)
+- `docs/production-closeout/free-tier-optimization-test-report.md` (Phase 7)
+- `docs/production-closeout/free-tier-production-readiness.md` (Phase 8)
+- `docs/production-closeout/2026-12-17-master-execution-report.md` (Final Report)
 
 ---
 
-## F. Final Safety Assessment
+## F. Safety Guarantees Verified
 
-- **`DRY_RUN=true` Confirmed:** Verified intact across `workers/scheduled-publish/wrangler.toml`, `workers/scheduled-publish/index.ts`, `services/editorial/schedule-cf.ts`, `.github/workflows/reconcile-cloudflare.yml` (preflight), and `services/notifications/transports/webhook.ts`.
-- **No Unauthorized DDL Executed:** Zero remote migrations or manual SQL ledger edits were performed on Staging or Production.
-- **No Billing Changes Made:** Organization `pwfzmsccchpaqwwimoih` remains on `free`.
-- **No Production Content Published by Tests:** Zero stories published or unquarantined.
-- **No Security Protection Weakened:** RLS, `fn_publish_story_fenced`, health readiness fail-closed checks, and GitHub branch protection remain intact.
-- **No Credentials Exposed:** Environment variable values, service-role keys, JWTs, and bypass tokens were omitted/redacted across all reports and scripts.
+- **`DRY_RUN=true` Confirmed:** Verified intact in `services/editorial/schedule-cf.ts` and `tests/scheduled-publish-dispatch.test.ts` (`16/16`).
+- **Supabase Plan Remains `free`:** Zero billing upgrades, paid add-ons, or new paid SaaS introduced.
+- **No Unauthorized DDL or Data Mutation:** Zero remote migrations executed on Staging or Production.
+- **Fail-Closed Gates Preserved:** Auth rate-limiting, RLS, `fn_publish_story_fenced`, `/api/health` readiness, and PR branch protection remain intact.
