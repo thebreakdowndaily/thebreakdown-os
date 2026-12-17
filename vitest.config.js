@@ -205,6 +205,8 @@ module.exports = {
       'tests/supabase-egress-optimization.test.ts',
       'tests/build-static-params.test.ts',
       'tests/free-tier-resilience.test.ts',
+      'tests/supabase-server-credentials.test.ts',
+      'tests/cloudflare-cache-rules-draft.test.ts',
       'tests/security/api-rbac-and-feed-resilience.test.ts',
     ],
 

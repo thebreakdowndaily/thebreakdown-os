@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveServerSupabaseConfig } from '@/supabase/client';
 import type { Claim, Source, Story, StoryBlock, StoryType } from '@/types/canonical';
 import type { PublicationGateResult } from '@/types/editorial-calendar';
 import type { Principal } from '@/features/auth/principal';
@@ -863,14 +864,20 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       this.client = client;
       return;
     }
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!url || !key) {
+    let resolved: ReturnType<typeof resolveServerSupabaseConfig>;
+    try {
+      resolved = resolveServerSupabaseConfig();
+    } catch (err) {
+      throw new AutopilotPersistenceError(
+        err instanceof Error ? err.message : 'Supabase autopilot store configuration error.',
+      );
+    }
+    if (resolved.isMockFallback) {
       throw new AutopilotPersistenceError(
         'Supabase autopilot store requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
       );
     }
-    this.client = createClient(url, key, { auth: { persistSession: false } });
+    this.client = createClient(resolved.url, resolved.serviceRoleKey, { auth: { persistSession: false } });
   }
 
   async getById(id: string): Promise<StoryProductionRun | undefined> {

@@ -13,6 +13,7 @@
 
 import crypto from 'node:crypto';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveServerSupabaseConfig } from '@/supabase/client';
 import type { Principal } from '@/features/auth/principal';
 import type { Story } from '@/types/canonical';
 import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
@@ -139,15 +140,22 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       this.client = client;
       return;
     }
-    const url = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!url || !key) {
+    let resolved: ReturnType<typeof resolveServerSupabaseConfig>;
+    try {
+      resolved = resolveServerSupabaseConfig();
+    } catch (err) {
+      throw new GsrLedgerError(
+        err instanceof Error ? err.message : 'Supabase GSR ledger configuration error.',
+        503
+      );
+    }
+    if (resolved.isMockFallback) {
       throw new GsrLedgerError(
         'Supabase GSR ledger unavailable: SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY are required.',
         503
       );
     }
-    this.client = createClient(url, key, { auth: { persistSession: false } });
+    this.client = createClient(resolved.url, resolved.serviceRoleKey, { auth: { persistSession: false } });
   }
 
   private mapProfile(row: any): ReviewerProfile {

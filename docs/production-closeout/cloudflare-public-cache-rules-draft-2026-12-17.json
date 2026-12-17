@@ -1,0 +1,64 @@
+{
+  "metadata": {
+    "status": "DRAFT_NOT_APPLIED",
+    "generatedAt": "2026-12-17",
+    "zoneName": "thebreakdown.in",
+    "plan": "Free",
+    "phase": "http_request_cache_settings",
+    "notes": "Requires explicit owner authorization before applying via Cloudflare Dashboard or Rulesets API (CLOUDFLARE_API_TOKEN). Uses 3 of 10 Free-plan Cache Rules and respect_origin TTLs only so origin 401/403/5xx/private responses are never force-cached."
+  },
+  "ruleset": {
+    "name": "The Breakdown OS — Public Read Edge Cache & Strict Bypass",
+    "description": "Free-plan defense-in-depth cache rules: bypass all authenticated, editorial, search, health, and mutating traffic first; allowlist anonymous public editorial reads while respecting origin Cache-Control and Vary.",
+    "kind": "zone",
+    "phase": "http_request_cache_settings",
+    "rules": [
+      {
+        "ref": "tbos_bypass_methods_headers_cookies_params_and_apis",
+        "description": "Priority 1a: Bypass cache for non-GET/HEAD, credentials, cookies, search/draft query params, and private/auth/health/editorial APIs",
+        "enabled": true,
+        "action": "set_cache_settings",
+        "action_parameters": {
+          "cache": false
+        },
+        "expression": "(http.request.method ne \"GET\" and http.request.method ne \"HEAD\") or any(http.request.headers.names[*] eq \"authorization\") or any(http.request.headers.names[*] eq \"x-api-key\") or any(http.request.headers[\"cookie\"][*] contains \"sb-\") or any(http.request.headers[\"cookie\"][*] contains \"next-auth\") or any(http.request.headers[\"cookie\"][*] contains \"tb_\") or any(http.request.headers[\"cookie\"][*] contains \"session\") or any(http.request.headers[\"cookie\"][*] contains \"auth\") or any(http.request.headers[\"cookie\"][*] contains \"token\") or http.request.uri.query contains \"search=\" or http.request.uri.query contains \"q=\" or http.request.uri.query contains \"preview=\" or http.request.uri.query contains \"draft=\" or (http.request.uri.path eq \"/api/health\" or starts_with(http.request.uri.path, \"/api/health/\")) or (http.request.uri.path eq \"/api/auth\" or starts_with(http.request.uri.path, \"/api/auth/\")) or (http.request.uri.path eq \"/api/editorial\" or starts_with(http.request.uri.path, \"/api/editorial/\")) or (http.request.uri.path eq \"/api/ai\" or starts_with(http.request.uri.path, \"/api/ai/\")) or (http.request.uri.path eq \"/api/analytics\" or starts_with(http.request.uri.path, \"/api/analytics/\")) or (http.request.uri.path eq \"/api/checkout\" or starts_with(http.request.uri.path, \"/api/checkout/\")) or (http.request.uri.path eq \"/api/corrections\" or starts_with(http.request.uri.path, \"/api/corrections/\")) or (http.request.uri.path eq \"/api/data\" or starts_with(http.request.uri.path, \"/api/data/\")) or (http.request.uri.path eq \"/api/graph\" or starts_with(http.request.uri.path, \"/api/graph/\")) or (http.request.uri.path eq \"/api/institution\" or starts_with(http.request.uri.path, \"/api/institution/\")) or (http.request.uri.path eq \"/api/intelligence\" or starts_with(http.request.uri.path, \"/api/intelligence/\")) or (http.request.uri.path eq \"/api/newsletter\" or starts_with(http.request.uri.path, \"/api/newsletter/\")) or (http.request.uri.path eq \"/api/search\" or starts_with(http.request.uri.path, \"/api/search/\")) or (http.request.uri.path eq \"/api/statistics\" or starts_with(http.request.uri.path, \"/api/statistics/\")) or (http.request.uri.path eq \"/api/story\" or starts_with(http.request.uri.path, \"/api/story/\")) or (http.request.uri.path eq \"/api/up403\" or starts_with(http.request.uri.path, \"/api/up403/\")) or (http.request.uri.path eq \"/api/v1/auth\" or starts_with(http.request.uri.path, \"/api/v1/auth/\")) or (http.request.uri.path eq \"/api/v1/analytics\" or starts_with(http.request.uri.path, \"/api/v1/analytics/\")) or (http.request.uri.path eq \"/api/v1/datasets\" or starts_with(http.request.uri.path, \"/api/v1/datasets/\")) or (http.request.uri.path eq \"/api/v1/editorial\" or starts_with(http.request.uri.path, \"/api/v1/editorial/\")) or (http.request.uri.path eq \"/api/v1/media\" or starts_with(http.request.uri.path, \"/api/v1/media/\")) or (http.request.uri.path eq \"/api/v1/search\" or starts_with(http.request.uri.path, \"/api/v1/search/\")) or starts_with(http.request.uri.path, \"/api/v2/\")"
+      },
+      {
+        "ref": "tbos_bypass_private_editorial_and_user_pages",
+        "description": "Priority 1b: Bypass cache for authenticated editorial/newsroom/admin/user pages, previews, search, membership, and unindexed reader/RSS routes",
+        "enabled": true,
+        "action": "set_cache_settings",
+        "action_parameters": {
+          "cache": false
+        },
+        "expression": "(http.request.uri.path eq \"/newsroom\" or starts_with(http.request.uri.path, \"/newsroom/\")) or (http.request.uri.path eq \"/cms\" or starts_with(http.request.uri.path, \"/cms/\")) or (http.request.uri.path eq \"/intel\" or starts_with(http.request.uri.path, \"/intel/\")) or (http.request.uri.path eq \"/admin\" or starts_with(http.request.uri.path, \"/admin/\")) or (http.request.uri.path eq \"/editor\" or starts_with(http.request.uri.path, \"/editor/\")) or (http.request.uri.path eq \"/editorial\" or starts_with(http.request.uri.path, \"/editorial/\")) or (http.request.uri.path eq \"/research\" or starts_with(http.request.uri.path, \"/research/\")) or (http.request.uri.path eq \"/workspace\" or starts_with(http.request.uri.path, \"/workspace/\")) or (http.request.uri.path eq \"/dashboard\" or starts_with(http.request.uri.path, \"/dashboard/\")) or (http.request.uri.path eq \"/graph\" or starts_with(http.request.uri.path, \"/graph/\")) or (http.request.uri.path eq \"/explorer\" or starts_with(http.request.uri.path, \"/explorer/\")) or (http.request.uri.path eq \"/operations\" or starts_with(http.request.uri.path, \"/operations/\")) or (http.request.uri.path eq \"/performance\" or starts_with(http.request.uri.path, \"/performance/\")) or (http.request.uri.path eq \"/settings\" or starts_with(http.request.uri.path, \"/settings/\")) or (http.request.uri.path eq \"/radar\" or starts_with(http.request.uri.path, \"/radar/\")) or (http.request.uri.path eq \"/preview\" or starts_with(http.request.uri.path, \"/preview/\")) or (http.request.uri.path eq \"/login\" or starts_with(http.request.uri.path, \"/login/\")) or (http.request.uri.path eq \"/reset-password\" or starts_with(http.request.uri.path, \"/reset-password/\")) or (http.request.uri.path eq \"/auth\" or starts_with(http.request.uri.path, \"/auth/\")) or (http.request.uri.path eq \"/membership\" or starts_with(http.request.uri.path, \"/membership/\")) or (http.request.uri.path eq \"/subscribe\" or starts_with(http.request.uri.path, \"/subscribe/\")) or (http.request.uri.path eq \"/newsletter\" or starts_with(http.request.uri.path, \"/newsletter/\")) or (http.request.uri.path eq \"/reader\" or starts_with(http.request.uri.path, \"/reader/\")) or (http.request.uri.path eq \"/rss\" or starts_with(http.request.uri.path, \"/rss/\")) or (http.request.uri.path eq \"/search\" or starts_with(http.request.uri.path, \"/search/\")) or (http.request.uri.path eq \"/up403/search\" or starts_with(http.request.uri.path, \"/up403/search/\"))"
+      },
+      {
+        "ref": "tbos_allowlist_public_editorial_reads",
+        "description": "Priority 2: Eligible for edge cache on anonymous GET/HEAD public editorial/catalog reads while strictly respecting origin Cache-Control and query string variance",
+        "enabled": true,
+        "action": "set_cache_settings",
+        "action_parameters": {
+          "cache": true,
+          "edge_ttl": {
+            "mode": "respect_origin"
+          },
+          "browser_ttl": {
+            "mode": "respect_origin"
+          },
+          "cache_key": {
+            "custom_key": {
+              "query_string": {
+                "include": "*"
+              }
+            }
+          },
+          "serve_stale": {
+            "disable_stale_while_updating": false
+          }
+        },
+        "expression": "(http.host eq \"thebreakdown.in\" or http.host eq \"www.thebreakdown.in\") and (http.request.method eq \"GET\" or http.request.method eq \"HEAD\") and (http.request.uri.path eq \"/\" or http.request.uri.path eq \"/stories\" or starts_with(http.request.uri.path, \"/story/\") or http.request.uri.path eq \"/topics\" or starts_with(http.request.uri.path, \"/topic/\") or http.request.uri.path eq \"/entities\" or starts_with(http.request.uri.path, \"/entity/\") or (http.request.uri.path eq \"/fix\" or starts_with(http.request.uri.path, \"/fix/\")) or (http.request.uri.path eq \"/series\" or starts_with(http.request.uri.path, \"/series/\")) or http.request.uri.path eq \"/investigations\" or starts_with(http.request.uri.path, \"/investigation/\") or http.request.uri.path eq \"/timeline\" or (http.request.uri.path eq \"/trackers\" or starts_with(http.request.uri.path, \"/trackers/\")) or http.request.uri.path eq \"/countries\" or starts_with(http.request.uri.path, \"/country/\") or http.request.uri.path eq \"/organizations\" or starts_with(http.request.uri.path, \"/organization/\") or http.request.uri.path eq \"/methodology\" or (http.request.uri.path eq \"/about\" or starts_with(http.request.uri.path, \"/about/\")) or http.request.uri.path eq \"/trust\" or http.request.uri.path eq \"/accessibility\" or http.request.uri.path eq \"/editorial-constitution\" or (http.request.uri.path eq \"/founding-edition\" or starts_with(http.request.uri.path, \"/founding-edition/\")) or http.request.uri.path eq \"/transparency/corrections\" or http.request.uri.path eq \"/data\" or http.request.uri.path eq \"/datasets\" or starts_with(http.request.uri.path, \"/dataset/\") or starts_with(http.request.uri.path, \"/datasets/\") or http.request.uri.path eq \"/feed.xml\" or http.request.uri.path eq \"/news-sitemap.xml\" or http.request.uri.path eq \"/llms.txt\" or http.request.uri.path eq \"/api/docs\" or http.request.uri.path eq \"/api/feed\" or (http.request.uri.path eq \"/api/stories\" or starts_with(http.request.uri.path, \"/api/stories/\")) or (http.request.uri.path eq \"/api/topics\" or starts_with(http.request.uri.path, \"/api/topics/\")) or (http.request.uri.path eq \"/api/entities\" or starts_with(http.request.uri.path, \"/api/entities/\")) or (http.request.uri.path eq \"/api/fixes\" or starts_with(http.request.uri.path, \"/api/fixes/\")) or (http.request.uri.path eq \"/api/timelines\" or starts_with(http.request.uri.path, \"/api/timelines/\")) or (http.request.uri.path eq \"/api/countries\" or starts_with(http.request.uri.path, \"/api/countries/\")) or (http.request.uri.path eq \"/api/organizations\" or starts_with(http.request.uri.path, \"/api/organizations/\")) or (http.request.uri.path eq \"/api/v1/stories\" or starts_with(http.request.uri.path, \"/api/v1/stories/\")) or (http.request.uri.path eq \"/api/v1/topics\" or starts_with(http.request.uri.path, \"/api/v1/topics/\")) or (http.request.uri.path eq \"/api/v1/entities\" or starts_with(http.request.uri.path, \"/api/v1/entities/\")) or (http.request.uri.path eq \"/api/v1/fixes\" or starts_with(http.request.uri.path, \"/api/v1/fixes/\")) or (http.request.uri.path eq \"/api/v1/timelines\" or starts_with(http.request.uri.path, \"/api/v1/timelines/\")))"
+      }
+    ]
+  }
+}

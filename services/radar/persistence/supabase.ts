@@ -11,6 +11,7 @@
  */
 
 import { createClient } from '@supabase/supabase-js';
+import { resolveServerSupabaseConfig } from '@/supabase/client';
 import type {
   ContentFingerprint,
   RadarSourceHealth,
@@ -27,13 +28,15 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
   private client: any = null;
 
   constructor() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '';
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-
-    if (url && key && url !== 'https://dummy.supabase.co') {
-      this.client = createClient(url, key, {
-        auth: { persistSession: false },
-      });
+    try {
+      const resolved = resolveServerSupabaseConfig();
+      if (!resolved.isMockFallback) {
+        this.client = createClient(resolved.url, resolved.serviceRoleKey, {
+          auth: { persistSession: false },
+        });
+      }
+    } catch {
+      // Preserves lazy fail-closed ensureClient() behavior when unconfigured or mismatched.
     }
   }
 

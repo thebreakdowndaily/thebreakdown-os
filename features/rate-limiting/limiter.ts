@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { logSecurityEvent } from '@/features/security/audit-logger';
 import { DbCircuitBreaker } from '@/lib/resilience/db-circuit-breaker';
+import { hasServerSupabaseConfig } from '@/supabase/client';
 import { MemoryRateLimitStore } from './stores/memory-store';
 import { PostgresRateLimitStore } from './stores/postgres-store';
 import { RedisRateLimitStore } from './stores/redis-store';
@@ -50,7 +51,7 @@ export class DistributedRateLimiter {
     } else if (process.env.UPSTASH_REDIS_REST_URL && process.env.UPSTASH_REDIS_REST_TOKEN) {
       this.primaryStore = new RedisRateLimitStore();
       this.fallbackStore = new PostgresRateLimitStore();
-    } else if (process.env.SUPABASE_SERVICE_ROLE_KEY && process.env.NEXT_PUBLIC_SUPABASE_URL) {
+    } else if (hasServerSupabaseConfig()) {
       this.primaryStore = new PostgresRateLimitStore();
       this.fallbackStore = new MemoryRateLimitStore();
     } else if (process.env.NODE_ENV === 'production' && !process.env.NEXT_PHASE) {

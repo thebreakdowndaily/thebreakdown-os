@@ -1,5 +1,5 @@
 import crypto from 'crypto';
-import { getServiceClient } from '@/supabase/client';
+import { getServiceClient, hasServerSupabaseConfig } from '@/supabase/client';
 import { logSecurityEvent } from '@/features/security/audit-logger';
 import type { Principal } from '../principal';
 import type { AppPermission } from '../permissions';
@@ -27,15 +27,7 @@ function hashKey(rawKey: string): string {
 }
 
 function isConfiguredSupabase(): boolean {
-  const url = process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-  const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-  return Boolean(
-    url &&
-    key &&
-    !url.includes('placeholder.supabase.co') &&
-    !url.includes('YOUR-PROJECT') &&
-    key !== 'placeholder_service_role_key'
-  );
+  return hasServerSupabaseConfig();
 }
 
 export function maskKey(prefix: string, rawKeyTail?: string): string {

@@ -21,6 +21,7 @@ import type {
   DeliveredIncidentRecord,
   DurableDeliveryStore,
 } from './types';
+import { hasServerSupabaseConfig } from '@/supabase/client';
 import { WebhookTransport } from './transports/webhook';
 import {
   getIncidentKey,
@@ -51,10 +52,7 @@ export class AlertDispatcher {
     if (options?.durableStore) {
       this.durableStore = options.durableStore;
     } else if (process.env.DATA_PROVIDER === 'supabase') {
-      const supabaseUrl = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-      const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
-
-      if (!supabaseUrl || !serviceRoleKey || supabaseUrl === 'https://dummy.supabase.co') {
+      if (!hasServerSupabaseConfig()) {
         throw new Error(
           '[AlertDispatcher] DATA_PROVIDER=supabase requires SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY for SupabaseDurableDeliveryStore. In-memory fallback is strictly prohibited in Supabase runtime.'
         );
