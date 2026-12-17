@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { db, list, created, serverError } from '@/lib/api-v2';
 import { ENTITY_SUMMARY_COLUMNS } from '@/services/repositories/supabase/entity';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
+import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: NextRequest) {
@@ -28,6 +29,8 @@ export async function GET(request: NextRequest) {
 
 export async function POST(request: NextRequest) {
   try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
     const body = await request.json();
     const { data, error } = await db().from('entities').insert(body as import('@/supabase/schema').Database['public']['Tables']['entities']['Insert']).select().single();
     if (error) throw error;

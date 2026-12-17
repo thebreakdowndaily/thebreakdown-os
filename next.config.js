@@ -31,7 +31,7 @@ const nextConfig = {
       "style-src 'self' 'unsafe-inline'",
       "img-src 'self' data: https://thebreakdown.in https://placehold.co https://upload.wikimedia.org https://*.wikimedia.org https://*.supabase.co https://images.unsplash.com",
       "font-src 'self' data:",
-      "connect-src 'self' https://thebreakdown.in https://www.googletagmanager.com https://www.google-analytics.com https://static.cloudflareinsights.com https://*.ingest.sentry.io https://*.supabase.co https://*.supabase.in",
+      "connect-src 'self' https://thebreakdown.in https://www.googletagmanager.com https://www.google-analytics.com https://analytics.google.com https://*.analytics.google.com https://static.cloudflareinsights.com https://*.ingest.sentry.io https://*.supabase.co https://*.supabase.in",
       "worker-src 'self' blob:",
       "frame-ancestors 'none'",
       "base-uri 'self'",

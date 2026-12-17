@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseTimelineRepository } from '@/services/repositories/supabase/timeline';
 import type { Timeline, APIResponse, APIListParams } from '@/types/canonical';
 import { syncTimeline } from '@/lib/data-sync';
+import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 import { serverError } from '@/lib/api-v2';
 
@@ -27,24 +28,30 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const body = (await request.json()) as Partial<Timeline>;
+  try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
+    const body = (await request.json()) as Partial<Timeline>;
 
-  const now = new Date().toISOString();
-  const timeline: Timeline = {
-    id: body.id || crypto.randomUUID(),
-    title: body.title || '',
-    description: body.description || '',
-    category: body.category || '',
-    storyIds: body.storyIds || [],
-    entityIds: body.entityIds || [],
-    topicIds: body.topicIds || [],
-    events: body.events || [],
-    createdAt: now,
-    updatedAt: now,
-  };
+    const now = new Date().toISOString();
+    const timeline: Timeline = {
+      id: body.id || crypto.randomUUID(),
+      title: body.title || '',
+      description: body.description || '',
+      category: body.category || '',
+      storyIds: body.storyIds || [],
+      entityIds: body.entityIds || [],
+      topicIds: body.topicIds || [],
+      events: body.events || [],
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const saved = await repo.saveTimeline(timeline);
-  syncTimeline(saved);
-  const res: APIResponse<Timeline> = { data: saved };
-  return NextResponse.json(res, { status: 201 });
+    const saved = await repo.saveTimeline(timeline);
+    syncTimeline(saved);
+    const res: APIResponse<Timeline> = { data: saved };
+    return NextResponse.json(res, { status: 201 });
+  } catch (e) {
+    return serverError(e);
+  }
 }

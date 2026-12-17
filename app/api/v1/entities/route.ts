@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseEntityRepository } from '@/services/repositories/supabase/entity';
 import type { Entity, EntityKind, APIResponse, APIListParams } from '@/types/canonical';
 import { syncEntity } from '@/lib/data-sync';
+import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 import { serverError } from '@/lib/api-v2';
 
@@ -44,31 +45,37 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const body = (await request.json()) as Partial<Entity>;
+  try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
+    const body = (await request.json()) as Partial<Entity>;
 
-  const now = new Date().toISOString();
-  const entity: Entity = {
-    id: body.id || crypto.randomUUID(),
-    type: body.type || 'organization',
-    name: body.name || '',
-    slug: body.slug || '',
-    description: body.description || '',
-    aliases: body.aliases || [],
-    image: body.image,
-    storyCount: body.storyCount || 0,
-    evidenceScore: body.evidenceScore || 0,
-    relatedEntityIds: body.relatedEntityIds || [],
-    relatedStoryIds: body.relatedStoryIds || [],
-    relatedTopicIds: body.relatedTopicIds || [],
-    statistics: body.statistics || [],
-    timeline: body.timeline || [],
-    faq: body.faq || [],
-    createdAt: now,
-    updatedAt: now,
-  };
+    const now = new Date().toISOString();
+    const entity: Entity = {
+      id: body.id || crypto.randomUUID(),
+      type: body.type || 'organization',
+      name: body.name || '',
+      slug: body.slug || '',
+      description: body.description || '',
+      aliases: body.aliases || [],
+      image: body.image,
+      storyCount: body.storyCount || 0,
+      evidenceScore: body.evidenceScore || 0,
+      relatedEntityIds: body.relatedEntityIds || [],
+      relatedStoryIds: body.relatedStoryIds || [],
+      relatedTopicIds: body.relatedTopicIds || [],
+      statistics: body.statistics || [],
+      timeline: body.timeline || [],
+      faq: body.faq || [],
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const saved = await repo.save(entity);
-  syncEntity(saved);
-  const res: APIResponse<Entity> = { data: saved };
-  return NextResponse.json(res, { status: 201 });
+    const saved = await repo.save(entity);
+    syncEntity(saved);
+    const res: APIResponse<Entity> = { data: saved };
+    return NextResponse.json(res, { status: 201 });
+  } catch (e) {
+    return serverError(e);
+  }
 }

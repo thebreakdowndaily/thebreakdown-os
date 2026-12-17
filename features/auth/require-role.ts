@@ -31,24 +31,37 @@ export async function requireApiPermission(
   permission: AppPermission,
   request?: NextRequest
 ): Promise<{ principal: Principal } | { response: NextResponse }> {
-  let principal = await getCurrentPrincipal();
+  let principal: Principal | null = null;
+  const apiKeyHeader = request?.headers.get('x-api-key');
 
-  if (!principal && request) {
-    const apiKeyHeader = request.headers.get('x-api-key');
-    if (apiKeyHeader) {
-      const res = await verifyApiKey(apiKeyHeader);
-      if (res.valid && res.key) {
-        principal = {
-          userId: res.key.owner_id || res.key.id,
-          email: `api_key:${res.key.name}`,
-          name: res.key.name,
-          role: res.key.role as IntelRole,
-          isSuperAdmin: res.key.role === 'owner',
-          status: res.key.revoked_at ? 'suspended' : 'active',
-          organizationId: null,
-        };
-      }
+  if (apiKeyHeader) {
+    const res = await verifyApiKey(apiKeyHeader);
+    if (!res.valid || !res.key) {
+      return {
+        response: NextResponse.json(
+          { error: 'Unauthorized', message: res.error || 'Invalid API key' },
+          { status: 401 }
+        ),
+      };
     }
+
+    const explicitPermissions =
+      Array.isArray(res.key.permissions) && res.key.permissions.length > 0
+        ? res.key.permissions
+        : undefined;
+    const keyRole = res.key.role as IntelRole;
+    principal = {
+      userId: res.key.owner_id || res.key.id,
+      email: `api_key:${res.key.name}`,
+      name: res.key.name,
+      role: keyRole,
+      isSuperAdmin: keyRole === 'owner' && !explicitPermissions,
+      status: res.key.revoked_at ? 'suspended' : 'active',
+      organizationId: null,
+      permissions: explicitPermissions,
+    };
+  } else {
+    principal = await getCurrentPrincipal();
   }
 
   if (!principal) {

@@ -205,6 +205,7 @@ module.exports = {
       'tests/supabase-egress-optimization.test.ts',
       'tests/build-static-params.test.ts',
       'tests/free-tier-resilience.test.ts',
+      'tests/security/api-rbac-and-feed-resilience.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],
