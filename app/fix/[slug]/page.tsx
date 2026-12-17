@@ -6,6 +6,9 @@ import FixRenderer from '@/components/fix/FixRenderer';
 import { FixMetadataService } from '@/services/fixes/fix-metadata.service';
 import type { Fix } from '@/types/canonical';
 
+export const dynamicParams = true;
+export const revalidate = 3600;
+
 export async function generateStaticParams() {
   const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
   return safeBuildStaticParams('/fix/[slug]', async () => {

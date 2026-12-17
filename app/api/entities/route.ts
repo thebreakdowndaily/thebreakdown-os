@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/lib/bootstrap';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -23,19 +24,21 @@ export async function GET(request: NextRequest) {
   const typeFilter = searchParams.get('type');
   if (typeFilter) {
     const data = await services.entities.getEntitiesByType(typeFilter as any);
-    return NextResponse.json(
-      {
-        data,
-        meta: { total: data.length, page: 1, pageSize: data.length, totalPages: 1 },
-      },
-      { headers: { 'Cache-Control': 'public, s-maxage=3600, stale-while-revalidate=86400' } },
-    );
+    const filtered = params.search
+      ? data.filter(
+          (e) =>
+            e.name.toLowerCase().includes(params.search!.toLowerCase()) ||
+            e.description.toLowerCase().includes(params.search!.toLowerCase()),
+        )
+      : data;
+    const typeResponse = NextResponse.json({
+      data: filtered,
+      meta: { total: filtered.length, page: 1, pageSize: filtered.length, totalPages: 1 },
+    });
+    return applyPublicApiCacheHeaders(request, typeResponse, { allowPublic: !params.search });
   }
 
   const result = await services.entities.getEntities(params);
   const response = NextResponse.json(result);
-  if (!params.search) {
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  }
-  return response;
+  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
 }

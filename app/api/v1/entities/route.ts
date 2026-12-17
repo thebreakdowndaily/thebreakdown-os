@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseEntityRepository } from '@/services/repositories/supabase/entity';
 import type { Entity, EntityKind, APIResponse, APIListParams } from '@/types/canonical';
 import { syncEntity } from '@/lib/data-sync';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 const repo = new SupabaseEntityRepository();
 
@@ -19,10 +20,7 @@ export async function GET(request: NextRequest) {
     }
     const res: APIResponse<Entity[]> = { data: filtered, meta: { total: filtered.length, page: 1, pageSize: filtered.length } };
     const response = NextResponse.json(res);
-    if (!search) {
-      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-    }
-    return response;
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !search });
   }
 
   const pageStr = searchParams.get('page');
@@ -37,10 +35,7 @@ export async function GET(request: NextRequest) {
 
   const result = await repo.getEntities(params);
   const response = NextResponse.json(result);
-  if (!params.search) {
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  }
-  return response;
+  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
 }
 
 export async function POST(request: NextRequest) {

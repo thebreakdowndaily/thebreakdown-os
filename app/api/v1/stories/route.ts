@@ -5,6 +5,7 @@ import { syncStory } from '@/lib/data-sync';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 const repo = RepositoryFactory.getStoryRepository();
 
@@ -22,10 +23,7 @@ export async function GET(request: NextRequest) {
     ? await repo.getPublicStorySummaries(params)
     : await repo.getPublicStories(params);
   const response = NextResponse.json(result);
-  if (!params.search) {
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  }
-  return response;
+  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
 }
 
 export async function POST(request: NextRequest) {

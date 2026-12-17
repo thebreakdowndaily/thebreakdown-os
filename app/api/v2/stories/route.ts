@@ -4,6 +4,7 @@ import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
 import { STORY_SUMMARY_COLUMNS } from '@/services/repositories/supabase/story';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 import type { Story } from '@/types/canonical';
 
 export async function GET(request: NextRequest) {
@@ -31,10 +32,7 @@ export async function GET(request: NextRequest) {
 
     if (error) throw error;
     const response = list(data || [], count || 0, page, pageSize);
-    if (!search) {
-      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-    }
-    return response;
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !search });
   } catch (e) { return serverError(e); }
 }
 

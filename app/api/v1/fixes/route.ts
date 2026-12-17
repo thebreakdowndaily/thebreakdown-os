@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseFixRepository } from '@/services/repositories/supabase/fix';
 import type { Fix, APIResponse, APIListParams } from '@/types/canonical';
 import { syncFix } from '@/lib/data-sync';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 const repo = new SupabaseFixRepository();
 
@@ -17,10 +18,7 @@ export async function GET(request: NextRequest) {
 
   const result = await repo.getFixes(params);
   const response = NextResponse.json(result);
-  if (!params.search) {
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  }
-  return response;
+  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
 }
 
 export async function POST(request: NextRequest) {

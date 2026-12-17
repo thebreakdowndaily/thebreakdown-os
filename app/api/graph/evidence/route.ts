@@ -1,6 +1,7 @@
 import { NextResponse } from 'next/server';
 import { bootstrapServices } from '@/lib/bootstrap';
 import { buildEvidenceGraph, getClaimLineage } from '@/lib/graph/evidence-graph';
+import { PRIVATE_NO_STORE_HEADER } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: Request) {
   const { searchParams } = new URL(request.url);
@@ -13,8 +14,12 @@ export async function GET(request: Request) {
 
   if (claimId) {
     const lineage = getClaimLineage(graph, claimId);
-    return NextResponse.json(lineage);
+    return NextResponse.json(lineage, {
+      headers: { 'Cache-Control': PRIVATE_NO_STORE_HEADER, Vary: 'Cookie, Authorization, x-api-key' },
+    });
   }
 
-  return NextResponse.json(graph);
+  return NextResponse.json(graph, {
+    headers: { 'Cache-Control': PRIVATE_NO_STORE_HEADER, Vary: 'Cookie, Authorization, x-api-key' },
+  });
 }

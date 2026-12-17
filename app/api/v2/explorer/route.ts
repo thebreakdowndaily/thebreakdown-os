@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/services/bootstrap';
+import { PRIVATE_NO_STORE_HEADER } from '@/lib/infrastructure/cache-policy';
 import { KnowledgeExplorerResultItem, ExplorerSearchResponse, DiscoveryMode, ExplorerResultType, ClaimResult, SourceResult, EvidenceResult } from '@/types/explorer';
 import type { Story, Claim, Source, StoryBlock } from '@/types/canonical';
 
@@ -198,15 +199,18 @@ export async function GET(req: NextRequest) {
   const start = (page - 1) * pageSize;
   const paginated = allResults.slice(start, start + pageSize);
 
-  return NextResponse.json({
-    data: paginated,
-    meta: {
-      total,
-      page,
-      pageSize,
-      totalPages,
-      mode,
-      typeCounts
-    }
-  } as ExplorerSearchResponse);
+  return NextResponse.json(
+    {
+      data: paginated,
+      meta: {
+        total,
+        page,
+        pageSize,
+        totalPages,
+        mode,
+        typeCounts
+      }
+    } as ExplorerSearchResponse,
+    { headers: { 'Cache-Control': PRIVATE_NO_STORE_HEADER, Vary: 'Cookie, Authorization, x-api-key' } },
+  );
 }

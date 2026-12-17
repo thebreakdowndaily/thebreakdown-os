@@ -1,11 +1,10 @@
-/**
- * Free-tier application-layer password hygiene policy.
- *
- * Supabase Auth's built-in HaveIBeenPwned leaked-password integration requires a
- * Supabase Pro plan. Under our Free-plan constraint, registration enforces basic
- * length, non-triviality, and a zero-cost compromised-password blocklist locally
- * before calling `supabase.auth.signUp`.
- */
+  /**
+   * Free-tier application-layer password strength & blocklist validation.
+   *
+   * Note: This validates length (>= 10), character non-triviality, email non-reuse,
+   * and a static list of weak/commonly chosen default passwords. It does NOT perform
+   * breached-password verification against HaveIBeenPwned (HIBP requires Supabase Pro).
+   */
 
 const COMMON_COMPROMISED_PASSWORDS = new Set([
   '123456',
@@ -63,7 +62,7 @@ export function validateRegistrationPassword(
   if (COMMON_COMPROMISED_PASSWORDS.has(normalized)) {
     return {
       valid: false,
-      reason: 'This password appears in common breach lists. Choose a stronger passphrase.',
+      reason: 'Choose a stronger password that is not a common default.',
     };
   }
 

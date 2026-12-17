@@ -12,6 +12,9 @@ interface Props {
   params: Promise<{ slug: string }>;
 }
 
+export const dynamicParams = true;
+export const revalidate = 3600;
+
 export async function generateStaticParams() {
   const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
   return safeBuildStaticParams('/investigation/[slug]', async () => {

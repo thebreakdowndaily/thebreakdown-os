@@ -1,5 +1,10 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { NextRequest } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import {
+  applyPublicApiCacheHeaders,
+  PRIVATE_NO_STORE_HEADER,
+  requestHasCredentials,
+} from '@/lib/infrastructure/cache-policy';
 import {
   CircuitBreakerOpenError,
   DbCircuitBreaker,
@@ -54,6 +59,7 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       let nowMs = 1_000;
       const breaker = new DbCircuitBreaker({
         quotaCooldownMs: 30_000,
+        cooldownJitterRatio: 0,
         transientFailureThreshold: 3,
         now: () => nowMs,
       });
@@ -280,10 +286,96 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
     });
   });
 
+  describe('Progressive 402 cooldown, single-probe recovery & billing cycle reset', () => {
+    it('escalates 402 cooldown progressively, enforces single-probe half-open, and resets at cycle boundary', () => {
+      let nowMs = 1_000_000;
+      const breaker = new DbCircuitBreaker({
+        quotaCooldownMs: 60_000,
+        maxQuotaCooldownMs: 240_000,
+        cooldownJitterRatio: 0,
+        now: () => nowMs,
+      });
+
+      const err402 = Object.assign(new Error('exceed_egress_quota'), {
+        status: 402,
+        code: 'exceed_egress_quota',
+      });
+
+      // 1st 402 -> 60s cooldown
+      breaker.recordFailure(err402);
+      expect(breaker.getState().quotaFailures).toBe(1);
+      expect(breaker.getState().nextCooldownMs).toBe(60_000);
+      expect(breaker.canExecute()).toBe(false);
+
+      // Half-open strictly permits ONLY 1 concurrent probe per runtime instance
+      nowMs += 60_000;
+      expect(breaker.canExecute()).toBe(true);
+      expect(breaker.getState().state).toBe('half_open');
+      expect(breaker.canExecute()).toBe(false);
+
+      // Probe fails with 402 -> doubles cooldown to 120s
+      breaker.recordFailure(err402);
+      expect(breaker.getState().quotaFailures).toBe(2);
+      expect(breaker.getState().nextCooldownMs).toBe(120_000);
+
+      // 3rd 402 after 120s -> doubles & caps at 240s (maxQuotaCooldownMs)
+      nowMs += 120_000;
+      expect(breaker.canExecute()).toBe(true);
+      breaker.recordFailure(err402);
+      expect(breaker.getState().quotaFailures).toBe(3);
+      expect(breaker.getState().nextCooldownMs).toBe(240_000);
+
+      // Crossing verified billing-cycle reset allows an immediate single probe even before 240s
+      breaker.setQuotaResetAt(nowMs + 10_000);
+      expect(breaker.canExecute()).toBe(false);
+      nowMs += 10_000;
+      expect(breaker.canExecute()).toBe(true);
+      breaker.recordSuccess();
+      expect(breaker.getState().state).toBe('closed');
+      expect(breaker.getState().failures).toBe(0);
+      expect(breaker.getState().quotaFailures).toBe(0);
+    });
+  });
+
+  describe('Shared CDN cache isolation & credential safety', () => {
+    it('sets public CDN headers ONLY for anonymous public GETs and forces private, no-store on credentials', () => {
+      const anonReq = new NextRequest('https://thebreakdown.in/api/stories');
+      expect(requestHasCredentials(anonReq)).toBe(false);
+      const anonRes = applyPublicApiCacheHeaders(anonReq, NextResponse.json({ ok: true }));
+      expect(anonRes.headers.get('Cache-Control')).toBe('public, s-maxage=3600, stale-while-revalidate=86400');
+      expect(anonRes.headers.get('Vary')).toBe('Accept-Encoding');
+
+      const authReq = new NextRequest('https://thebreakdown.in/api/stories', {
+        headers: { authorization: 'Bearer jwt-token' },
+      });
+      const apiKeyReq = new NextRequest('https://thebreakdown.in/api/v2/stories', {
+        headers: { 'x-api-key': 'tb_live_123' },
+      });
+      const cookieReq = new NextRequest('https://thebreakdown.in/api/v1/stories', {
+        headers: { cookie: 'sb-msky-auth-token=secret' },
+      });
+
+      for (const req of [authReq, apiKeyReq, cookieReq]) {
+        expect(requestHasCredentials(req)).toBe(true);
+        const res = applyPublicApiCacheHeaders(req, NextResponse.json({ ok: true }));
+        expect(res.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_HEADER);
+        expect(res.headers.get('Vary')).toBe('Cookie, Authorization, x-api-key');
+      }
+
+      // Search or explicit allowPublic: false also refuses public CDN caching
+      const searchRes = applyPublicApiCacheHeaders(anonReq, NextResponse.json({ ok: true }), {
+        allowPublic: false,
+      });
+      expect(searchRes.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_HEADER);
+    });
+  });
+
   describe('Free-tier registration password policy & Cloudflare scheduler 402 breaker', () => {
-    it('rejects weak/breached passwords locally and accepts strong passphrases', () => {
+    it('rejects weak/common default passwords without falsely claiming HIBP coverage', () => {
       expect(validateRegistrationPassword('short').valid).toBe(false);
-      expect(validateRegistrationPassword('password123').valid).toBe(false);
+      const commonResult = validateRegistrationPassword('password123');
+      expect(commonResult.valid).toBe(false);
+      expect(commonResult.reason).not.toContain('breach list');
       expect(validateRegistrationPassword('aaaaaaaaaaaa').valid).toBe(false);
       expect(validateRegistrationPassword('reporter-pass-1', 'reporter@thebreakdown.in').valid).toBe(false);
       expect(validateRegistrationPassword('Civic#Evidence-2026!').valid).toBe(true);

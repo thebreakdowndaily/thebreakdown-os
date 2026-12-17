@@ -3,10 +3,11 @@ import { db, ok, notFound, serverError } from '@/lib/api-v2';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 import type { Story, StoryStatus } from '@/types/canonical';
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
@@ -23,8 +24,7 @@ export async function GET(
     if (error) throw error;
     if (!data) return notFound('Story');
     const response = ok(data);
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-    return response;
+    return applyPublicApiCacheHeaders(request, response);
   } catch (e) { return serverError(e); }
 }
 

@@ -310,10 +310,14 @@ export function isTransientDbOrNetworkError(err: unknown): boolean {
 
 export interface DbCircuitBreakerOptions {
   quotaCooldownMs?: number;
+  maxQuotaCooldownMs?: number;
   transientCooldownMs?: number;
   maxCooldownMs?: number;
   transientFailureThreshold?: number;
+  cooldownJitterRatio?: number;
+  quotaResetAtMs?: number | null;
   now?: () => number;
+  random?: () => number;
 }
 
 export type CircuitState = 'closed' | 'open' | 'half_open';
@@ -321,48 +325,97 @@ export type CircuitState = 'closed' | 'open' | 'half_open';
 export interface CircuitSnapshot {
   state: CircuitState;
   failures: number;
+  quotaFailures: number;
   reason: string | null;
   remainingCooldownMs: number;
+  nextCooldownMs: number;
+  quotaResetAtMs: number | null;
+}
+
+function parseConfiguredQuotaResetAtMs(): number | null {
+  const raw = process.env.SUPABASE_QUOTA_RESET_AT;
+  if (!raw) return null;
+  const parsed = Date.parse(raw);
+  return Number.isFinite(parsed) ? parsed : null;
 }
 
 /**
  * In-process circuit breaker protecting Supabase Free-tier quotas against
  * retry amplification during HTTP 402 `exceed_egress_quota` or 5xx outages.
+ *
+ * For HTTP 402 (monthly org egress lock):
+ *   - Never retries automatically.
+ *   - Opens immediately with progressively increasing cooldown (`1m -> 2m -> 4m -> ... -> 60m`)
+ *     and +/- jitter to prevent synchronized thundering-herd probes across serverless isolates.
+ *   - Allows exactly one half-open recovery probe per runtime instance after cooldown
+ *     (or immediately when a verified `quotaResetAtMs` cycle boundary passes).
  */
 export class DbCircuitBreaker {
   private readonly quotaCooldownMs: number;
+  private readonly maxQuotaCooldownMs: number;
   private readonly transientCooldownMs: number;
   private readonly maxCooldownMs: number;
   private readonly transientFailureThreshold: number;
+  private readonly cooldownJitterRatio: number;
   private readonly now: () => number;
+  private readonly random: () => number;
 
   private state: CircuitState = 'closed';
   private failures = 0;
+  private quotaFailures = 0;
   private openedAt = 0;
   private activeCooldownMs = 0;
+  private quotaResetAtMs: number | null;
   private lastReason: string | null = null;
   private halfOpenProbeInFlight = false;
 
   constructor(options: DbCircuitBreakerOptions = {}) {
     this.quotaCooldownMs = options.quotaCooldownMs ?? 60_000;
+    this.maxQuotaCooldownMs = Math.max(this.quotaCooldownMs, options.maxQuotaCooldownMs ?? 3_600_000);
     this.transientCooldownMs = options.transientCooldownMs ?? 15_000;
-    this.maxCooldownMs = options.maxCooldownMs ?? 120_000;
+    this.maxCooldownMs = Math.max(this.transientCooldownMs, options.maxCooldownMs ?? 120_000);
     this.transientFailureThreshold = options.transientFailureThreshold ?? 3;
+    this.cooldownJitterRatio = Math.max(0, Math.min(0.5, options.cooldownJitterRatio ?? 0.15));
+    this.quotaResetAtMs =
+      options.quotaResetAtMs !== undefined ? options.quotaResetAtMs : parseConfiguredQuotaResetAtMs();
     this.now = options.now ?? (() => Date.now());
+    this.random = options.random ?? Math.random;
+  }
+
+  setQuotaResetAt(resetAt: Date | number | string | null): void {
+    if (resetAt === null) {
+      this.quotaResetAtMs = null;
+      return;
+    }
+    const ms =
+      typeof resetAt === 'number'
+        ? resetAt
+        : resetAt instanceof Date
+          ? resetAt.getTime()
+          : Date.parse(resetAt);
+    this.quotaResetAtMs = Number.isFinite(ms) ? ms : null;
   }
 
   canExecute(): boolean {
     if (this.state === 'closed') return true;
-    const elapsed = this.now() - this.openedAt;
+    const currentMs = this.now();
+    const elapsed = currentMs - this.openedAt;
     if (this.state === 'open') {
-      if (elapsed >= this.activeCooldownMs) {
+      const billingCycleResetCrossed =
+        this.quotaResetAtMs !== null &&
+        currentMs >= this.quotaResetAtMs &&
+        this.openedAt < this.quotaResetAtMs;
+      if (elapsed >= this.activeCooldownMs || billingCycleResetCrossed) {
+        if (billingCycleResetCrossed) {
+          this.quotaResetAtMs = null;
+        }
         this.state = 'half_open';
         this.halfOpenProbeInFlight = true;
         return true;
       }
       return false;
     }
-    // half_open: allow only a single probe concurrently
+    // half_open: enforce strict single-probe invariant per runtime instance
     if (!this.halfOpenProbeInFlight) {
       this.halfOpenProbeInFlight = true;
       return true;
@@ -373,6 +426,7 @@ export class DbCircuitBreaker {
   recordSuccess(): void {
     this.state = 'closed';
     this.failures = 0;
+    this.quotaFailures = 0;
     this.openedAt = 0;
     this.activeCooldownMs = 0;
     this.lastReason = null;
@@ -395,9 +449,18 @@ export class DbCircuitBreaker {
     this.lastReason = classification.reason;
 
     if (classification.quotaRestricted) {
+      this.quotaFailures += 1;
       this.state = 'open';
       this.openedAt = this.now();
-      this.activeCooldownMs = this.quotaCooldownMs;
+      const rawCooldown = Math.min(
+        this.maxQuotaCooldownMs,
+        this.quotaCooldownMs * 2 ** (this.quotaFailures - 1),
+      );
+      const jitterFactor =
+        this.cooldownJitterRatio === 0
+          ? 1
+          : 1 - this.cooldownJitterRatio + Math.max(0, Math.min(1, this.random())) * (2 * this.cooldownJitterRatio);
+      this.activeCooldownMs = Math.min(this.maxQuotaCooldownMs, Math.round(rawCooldown * jitterFactor));
       return { opened: true, quotaRestricted: true, reason: classification.reason };
     }
 
@@ -418,13 +481,17 @@ export class DbCircuitBreaker {
     return {
       state: this.state,
       failures: this.failures,
+      quotaFailures: this.quotaFailures,
       reason: this.lastReason,
       remainingCooldownMs,
+      nextCooldownMs: this.activeCooldownMs,
+      quotaResetAtMs: this.quotaResetAtMs,
     };
   }
 
   reset(): void {
     this.recordSuccess();
+    this.quotaResetAtMs = parseConfiguredQuotaResetAtMs();
   }
 }
 

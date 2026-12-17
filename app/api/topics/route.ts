@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/lib/bootstrap';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -22,8 +23,5 @@ export async function GET(request: NextRequest) {
   const services = bootstrapServices();
   const result = await services.topics.getTopics(params);
   const response = NextResponse.json(result);
-  if (!params.search) {
-    response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-  }
-  return response;
+  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
 }

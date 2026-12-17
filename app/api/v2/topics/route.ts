@@ -1,6 +1,7 @@
 import type { NextRequest } from 'next/server';
 import { db, list, created, serverError } from '@/lib/api-v2';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: NextRequest) {
   try {
@@ -18,10 +19,7 @@ export async function GET(request: NextRequest) {
 
     if (error) throw error;
     const response = list(data || [], count || 0, page, pageSize);
-    if (!search) {
-      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-    }
-    return response;
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !search });
   } catch (e) { return serverError(e); }
 }
 

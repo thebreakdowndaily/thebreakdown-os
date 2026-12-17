@@ -1,5 +1,6 @@
 import type { NextRequest } from 'next/server';
 import { db, list, serverError } from '@/lib/api-v2';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(request: NextRequest) {
   try {
@@ -30,7 +31,6 @@ export async function GET(request: NextRequest) {
 
     if (error) throw error;
     const response = list(data || [], count || 0, page, pageSize);
-    response.headers.set('Cache-Control', 'public, s-maxage=300, stale-while-revalidate=3600');
-    return response;
+    return applyPublicApiCacheHeaders(request, response, { sMaxAge: 300, staleWhileRevalidate: 3600 });
   } catch (e) { return serverError(e); }
 }
