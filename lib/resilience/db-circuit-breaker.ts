@@ -474,7 +474,10 @@ export class DbCircuitBreaker {
   }
 
   recordFailure(err: unknown, expectedEpoch?: number): { opened: boolean; quotaRestricted: boolean; reason: string } {
-    if (expectedEpoch !== undefined && expectedEpoch !== this.epoch && this.state === 'open') {
+    // Any request started in an older epoch is stale, regardless of the
+    // current state (open, half_open, or closed). It must not release a newer
+    // half-open probe, re-open a recovered circuit, or alter current counters.
+    if (expectedEpoch !== undefined && expectedEpoch !== this.epoch) {
       const classification = classifySupabaseError(err);
       return { opened: false, quotaRestricted: classification.quotaRestricted, reason: classification.reason };
     }
