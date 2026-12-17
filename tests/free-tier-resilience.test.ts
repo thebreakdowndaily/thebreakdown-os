@@ -340,6 +340,47 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       expect(breaker.getState().quotaFailures).toBe(0);
     });
 
+    it('ignores stale failures during half-open recovery and after the circuit closes', () => {
+      let nowMs = 10_000_000;
+      const breaker = new DbCircuitBreaker({
+        quotaCooldownMs: 10_000,
+        maxQuotaCooldownMs: 60_000,
+        cooldownJitterRatio: 0,
+        now: () => nowMs,
+        random: () => 0,
+      });
+      const staleRequest = breaker.beginAttempt();
+      expect(staleRequest).toEqual({ allowed: true, epoch: 0 });
+
+      const quotaError = Object.assign(new Error('exceed_egress_quota'), { status: 402 });
+      breaker.recordFailure(quotaError, staleRequest.epoch);
+      expect(breaker.getState().state).toBe('open');
+      expect(breaker.getState().epoch).toBe(1);
+
+      // Enter a newer half-open epoch after the cooldown expires.
+      nowMs += breaker.getState().nextCooldownMs;
+      const recoveryProbe = breaker.beginAttempt();
+      expect(recoveryProbe).toEqual({ allowed: true, epoch: 2 });
+      expect(breaker.getState().state).toBe('half_open');
+
+      // A failure from epoch 0 must not clear the newer probe's in-flight fence.
+      const halfOpenSnapshot = breaker.getState();
+      const staleTransientError = Object.assign(new Error('upstream unavailable'), { status: 503 });
+      breaker.recordFailure(staleTransientError, staleRequest.epoch);
+      expect(breaker.getState()).toEqual(halfOpenSnapshot);
+      expect(breaker.canExecute()).toBe(false);
+
+      // Successful recovery closes the circuit and advances the epoch again.
+      breaker.recordSuccess(recoveryProbe.epoch);
+      expect(breaker.getState().state).toBe('closed');
+      expect(breaker.getState().epoch).toBe(3);
+
+      // A late 402 from the old epoch must not re-open the already recovered circuit.
+      const closedSnapshot = breaker.getState();
+      breaker.recordFailure(quotaError, staleRequest.epoch);
+      expect(breaker.getState()).toEqual(closedSnapshot);
+    });
+
     it('prevents concurrent stale requests from overwriting a newer open 402 epoch and rejects malformed reset timestamps', async () => {
       let nowMs = 5_000_000;
       const breaker = new DbCircuitBreaker({
