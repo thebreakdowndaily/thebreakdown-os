@@ -201,7 +201,12 @@ export class SupabaseStoryRepository implements StoryService {
       publishedAt: story.publishedAt || new Date().toISOString(),
       updatedAt: new Date().toISOString(),
     };
-    return this.saveStory(updated, { publicationToken: token, client });
+    // Let saveStory resolve its own default client so its normal server-side
+    // post-commit cache invalidation runs. Explicitly injected clients remain isolated.
+    const saveOptions = options?.client || this.clientOverride
+      ? { publicationToken: token, client }
+      : { publicationToken: token };
+    return this.saveStory(updated, saveOptions);
   }
 
   async count() {
