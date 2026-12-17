@@ -38,6 +38,26 @@ function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
 }
 
+/**
+ * Public story cache invalidation is a post-commit side effect. A cache runtime
+ * failure must never make a successful database write appear to have failed.
+ */
+async function invalidateStoryCachesBestEffort(input: {
+  slug?: string;
+  relatedTopicIds?: string[];
+  category?: string | string[];
+}): Promise<void> {
+  try {
+    const { invalidatePublicStoryCaches } = await import('@/lib/cache/revalidation');
+    await invalidatePublicStoryCaches(input);
+  } catch (error) {
+    console.error('[SupabaseStoryRepository] Public story cache invalidation failed after committed write:', {
+      slug: input.slug,
+      error: error instanceof Error ? error.message : 'unknown_error',
+    });
+  }
+}
+
 export class SupabaseStoryRepository implements StoryService {
   private clientOverride?: any;
 
@@ -115,13 +135,39 @@ export class SupabaseStoryRepository implements StoryService {
     const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
     const { data, error } = await client.from('stories').upsert(rowFromStory(story)).select().single();
     if (error) throw error;
-    return rowToStory(data);
+    const saved = rowToStory(data);
+
+    // Injected clients are isolated (tests, migrations, and specialized callers).
+    // Only normal server-side repository writes invalidate the production public cache.
+    if (!options?.client && !this.clientOverride && typeof window === 'undefined') {
+      await invalidateStoryCachesBestEffort({
+        slug: saved.slug,
+        relatedTopicIds: saved.relatedTopicIds,
+        category: saved.category,
+      });
+    }
+    return saved;
   }
 
   async deleteStory(id: string, options?: { client?: any }) {
     const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
+    let existingSlug: string | undefined;
+    if (!options?.client && !this.clientOverride && typeof window === 'undefined') {
+      const { data: existing, error: lookupError } = await client
+        .from('stories')
+        .select('slug')
+        .eq('id', id)
+        .maybeSingle();
+      if (lookupError) throw lookupError;
+      existingSlug = existing?.slug;
+    }
+
     const { error } = await client.from('stories').delete().eq('id', id);
     if (error) throw error;
+
+    if (!options?.client && !this.clientOverride && typeof window === 'undefined') {
+      await invalidateStoryCachesBestEffort({ slug: existingSlug });
+    }
   }
   
   async publishStory(id: string, options?: { client?: any }) {
