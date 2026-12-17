@@ -531,4 +531,18 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(mockState.revalidatePath).toHaveBeenCalledWith(`/story/${publishableStory.slug}`);
   });
 
+  it('14. Timeline route uses the cached timeline-only projection directly', () => {
+    const timelinePage = fs.readFileSync(
+      path.join(process.cwd(), 'app/timeline/page.tsx'),
+      'utf8',
+    );
+
+    expect(timelinePage).toContain('export const revalidate = 3600;');
+    expect(timelinePage).toContain('getPublicStoryTimelines');
+    expect(timelinePage).toContain('buildPublicStoryTimelineEvents(allStories)');
+    expect(timelinePage).not.toContain('KnowledgeStoryPipeline');
+    expect(timelinePage).not.toContain('EntityBuilder');
+    expect(timelinePage).not.toContain('unifiedTimeline');
+  });
+
 });
