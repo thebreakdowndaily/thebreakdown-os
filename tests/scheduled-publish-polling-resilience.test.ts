@@ -1,0 +1,514 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { NextRequest } from 'next/server';
+import {
+  CircuitBreakerOpenError,
+  DbCircuitBreaker,
+  supabaseDbCircuitBreaker,
+} from '@/lib/resilience/db-circuit-breaker';
+import {
+  EDITORIAL_SCHEDULE_COLUMNS,
+  recoverStaleScheduleClaims,
+  validateAndPublishDueStories,
+} from '@/services/editorial/schedule';
+import { publishDueStories, resetSchedulerCircuitBreaker } from '@/services/editorial/schedule-cf';
+import { GET as publishDueRoute } from '@/app/api/editorial/publish-due/route';
+import { STORY_DETAIL_COLUMNS, STORY_SUMMARY_COLUMNS, SupabaseStoryRepository } from '@/services/repositories/supabase/story';
+import { TOPIC_COLUMNS, SupabaseTopicRepository } from '@/services/repositories/supabase/topic';
+import { FIX_COLUMNS, SupabaseFixRepository } from '@/services/repositories/supabase/fix';
+import { ENTITY_DETAIL_COLUMNS } from '@/services/repositories/supabase/entity';
+import { TIMELINE_COLUMNS } from '@/services/repositories/supabase/timeline';
+import { DATASET_COLUMNS } from '@/services/repositories/supabase/dataset';
+import { setServiceClient } from '@/supabase/client';
+
+const mockDbHolder = vi.hoisted(() => ({
+  publicDb: null as any,
+}));
+
+vi.mock('@/lib/api-v2', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/lib/api-v2')>();
+  return {
+    ...actual,
+    db: () => mockDbHolder.publicDb || actual.db(),
+  };
+});
+
+vi.mock('@/supabase/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/supabase/client')>();
+  return {
+    ...actual,
+    getSupabaseClient: () => mockDbHolder.publicDb || actual.getSupabaseClient(),
+  };
+});
+
+vi.mock('next/cache', () => ({
+  revalidatePath: vi.fn(),
+  revalidateTag: vi.fn(),
+  unstable_cache: (fn: () => Promise<unknown>) => fn,
+}));
+
+const ORIGINAL_CRON_SECRET = process.env.CRON_SECRET;
+
+function make402Error() {
+  return Object.assign(new Error('exceed_egress_quota'), {
+    status: 402,
+    code: 'exceed_egress_quota',
+  });
+}
+
+function make503Error() {
+  return Object.assign(new Error('Service Unavailable'), {
+    status: 503,
+  });
+}
+
+describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
+  beforeEach(() => {
+    supabaseDbCircuitBreaker.reset();
+    resetSchedulerCircuitBreaker();
+    setServiceClient(null);
+    mockDbHolder.publicDb = null;
+  });
+
+  afterEach(() => {
+    supabaseDbCircuitBreaker.reset();
+    resetSchedulerCircuitBreaker();
+    setServiceClient(null);
+    mockDbHolder.publicDb = null;
+    vi.unstubAllGlobals();
+    vi.restoreAllMocks();
+    if (ORIGINAL_CRON_SECRET === undefined) {
+      delete process.env.CRON_SECRET;
+    } else {
+      process.env.CRON_SECRET = ORIGINAL_CRON_SECRET;
+    }
+  });
+
+  it('uses explicit column projections without select(*) or non-existent publish_at', () => {
+    const columnSets = [
+      STORY_SUMMARY_COLUMNS,
+      STORY_DETAIL_COLUMNS,
+      EDITORIAL_SCHEDULE_COLUMNS,
+      TOPIC_COLUMNS,
+      FIX_COLUMNS,
+      ENTITY_DETAIL_COLUMNS,
+      TIMELINE_COLUMNS,
+      DATASET_COLUMNS,
+    ];
+    for (const cols of columnSets) {
+      expect(cols).not.toContain('*');
+      expect(cols).not.toContain('publish_at');
+      expect(cols.length).toBeGreaterThan(20);
+    }
+    expect(STORY_DETAIL_COLUMNS).toContain('scheduled_at');
+    expect(EDITORIAL_SCHEDULE_COLUMNS).toContain('slot_date');
+  });
+
+  it('halts immediately on HTTP 402 with zero retries and blocks repeat Supabase hits while breaker is open', async () => {
+    let queryCount = 0;
+    const selectColumns: string[] = [];
+    const breaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+    const sleep = vi.fn(async () => {});
+
+    const mockClient = {
+      from: (table: string) => {
+        const chain: any = {
+          select: (cols: string) => {
+            selectColumns.push(`${table}:${cols}`);
+            return chain;
+          },
+          in: () => chain,
+          lte: () => chain,
+          order: () => {
+            queryCount += 1;
+            if (queryCount === 1) {
+              // First .order() chains to second .order()
+              return {
+                order: async () => ({ data: null, error: make402Error() }),
+              };
+            }
+            return {
+              order: async () => ({ data: null, error: make402Error() }),
+            };
+          },
+        };
+        return chain;
+      },
+    };
+    setServiceClient(mockClient as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'), {
+        breaker,
+        maxAttempts: 3,
+        sleep,
+      }),
+    ).rejects.toMatchObject({ status: 402 });
+
+    expect(queryCount).toBe(1);
+    expect(sleep).not.toHaveBeenCalled();
+    expect(selectColumns[0]).toBe(`editorial_schedule:${EDITORIAL_SCHEDULE_COLUMNS}`);
+
+    // Second invocation during open cooldown makes 0 DB calls
+    await expect(
+      validateAndPublishDueStories(new Date('2026-12-17T10:00:05Z'), {
+        breaker,
+        maxAttempts: 3,
+        sleep,
+      }),
+    ).rejects.toBeInstanceOf(CircuitBreakerOpenError);
+    expect(queryCount).toBe(1);
+  });
+
+  it('aborts the remaining batch immediately if HTTP 402 occurs mid-entry without attempting reset writes', async () => {
+    const ops: string[] = [];
+    const breaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+    const dueEntries = [
+      { id: 'sched-1', story_id: 'story-1', status: 'ready', slot_date: '2026-12-17', slot_position: 1, priority: 10, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+      { id: 'sched-2', story_id: 'story-2', status: 'ready', slot_date: '2026-12-17', slot_position: 2, priority: 9, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+    ];
+
+    const mockClient = {
+      from: (table: string) => {
+        let isUpdate = false;
+        const chain: any = {
+          select: () => chain,
+          in: () => chain,
+          lte: () => chain,
+          eq: () => chain,
+          order: () => ({
+            order: async () => {
+              ops.push(`${table}:fetch_due`);
+              return { data: dueEntries, error: null };
+            },
+          }),
+          update: () => {
+            isUpdate = true;
+            ops.push(`${table}:update`);
+            return chain;
+          },
+          single: async () => {
+            if (isUpdate) {
+              return { data: null, error: make402Error() };
+            }
+            return { data: null, error: make402Error() };
+          },
+        };
+        return chain;
+      },
+    };
+    setServiceClient(mockClient as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    await expect(
+      validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'), {
+        breaker,
+        maxAttempts: 3,
+      }),
+    ).rejects.toMatchObject({ status: 402 });
+
+    // Only 1 initial fetch + 1 claim update attempt for sched-1; no reset write and sched-2 never touched
+    expect(ops).toEqual(['editorial_schedule:fetch_due', 'editorial_schedule:update']);
+  });
+
+  it('returns HTTP 402 with Retry-After from /api/editorial/publish-due and prevents schedule-cf retries', async () => {
+    process.env.CRON_SECRET = 'cron-test-secret';
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+
+    setServiceClient({
+      from: () => ({
+        select: () => ({
+          in: () => ({
+            lte: () => ({
+              order: () => ({
+                order: async () => ({ data: null, error: make402Error() }),
+              }),
+            }),
+          }),
+        }),
+      }),
+    } as any);
+
+    const routeResponse = await publishDueRoute(
+      new NextRequest('https://thebreakdown.in/api/editorial/publish-due', {
+        headers: { authorization: 'Bearer cron-test-secret' },
+      }),
+    );
+
+    expect(routeResponse.status).toBe(402);
+    expect(routeResponse.headers.get('Retry-After')).toBe('60');
+
+    // Feed that exact 402 response through schedule-cf dispatch: 1 fetch, 0 retries, breaker opens
+    const sleep = vi.fn(async () => {});
+    const fetchMock = vi.fn().mockResolvedValue(routeResponse);
+    vi.stubGlobal('fetch', fetchMock);
+    const cfBreaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+
+    const first = await publishDueStories(
+      { APP_URL: 'https://thebreakdown.in', CRON_SECRET: 'cron-test-secret', DRY_RUN: 'false' },
+      new Date('2026-12-17T10:00:00Z'),
+      { maxAttempts: 3, sleep, breaker: cfBreaker },
+    );
+
+    expect(first[0].failedChecks).toEqual(['canonical_quota_restricted']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+    expect(sleep).not.toHaveBeenCalled();
+
+    const second = await publishDueStories(
+      { APP_URL: 'https://thebreakdown.in', CRON_SECRET: 'cron-test-secret', DRY_RUN: 'false' },
+      new Date('2026-12-17T10:00:10Z'),
+      { maxAttempts: 3, sleep, breaker: cfBreaker },
+    );
+    expect(second[0].failedChecks).toEqual(['canonical_quota_restricted']);
+    expect(fetchMock).toHaveBeenCalledTimes(1);
+  });
+
+  it('bounds transient 503 retries with Full Jitter backoff and recovers on attempt 2', async () => {
+    let attempts = 0;
+    const sleep = vi.fn(async () => {});
+    const breaker = new DbCircuitBreaker({ transientFailureThreshold: 3, transientCooldownMs: 5_000 });
+
+    setServiceClient({
+      from: () => ({
+        select: () => ({
+          in: () => ({
+            lte: () => ({
+              order: () => ({
+                order: async () => {
+                  attempts += 1;
+                  if (attempts === 1) return { data: null, error: make503Error() };
+                  return { data: [], error: null };
+                },
+              }),
+            }),
+          }),
+        }),
+      }),
+    } as any);
+
+    const results = await validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'), {
+      breaker,
+      maxAttempts: 3,
+      baseDelayMs: 200,
+      maxDelayMs: 400,
+      random: () => 0.5,
+      sleep,
+    });
+
+    expect(results).toEqual([]);
+    expect(attempts).toBe(2);
+    expect(sleep).toHaveBeenCalledTimes(1);
+    expect(sleep).toHaveBeenCalledWith(100);
+  });
+
+  it('prevents duplicate publishing via CAS already_claimed and already-published idempotency while preserving gate blocks', async () => {
+    const dueEntries = [
+      { id: 'sched-dup', story_id: 'story-dup', status: 'ready', slot_date: '2026-12-17', slot_position: 1, priority: 10, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+      { id: 'sched-pub', story_id: 'story-pub', status: 'validated', slot_date: '2026-12-17', slot_position: 2, priority: 9, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+      { id: 'sched-unapproved', story_id: 'story-unapproved', status: 'ready', slot_date: '2026-12-17', slot_position: 3, priority: 8, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+    ];
+    let gateInsertCount = 0;
+
+    setServiceClient({
+      from: (table: string) => {
+        const filters: Record<string, unknown> = {};
+        let updatePayload: Record<string, unknown> | null = null;
+        const chain: any = {
+          select: () => chain,
+          in: () => chain,
+          lte: () => chain,
+          eq: (col: string, val: unknown) => {
+            filters[col] = val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => ({
+            order: async () => ({ data: dueEntries, error: null }),
+          }),
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          insert: async () => {
+            if (table === 'publication_gate_log') gateInsertCount += 1;
+            return { error: null };
+          },
+          single: async () => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              if (filters.id === 'sched-dup') {
+                // Concurrent worker already claimed this entry
+                return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+              }
+              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+            }
+            if (table === 'stories') {
+              if (filters.id === 'story-pub') {
+                return {
+                  data: { id: 'story-pub', slug: 'already-pub', title: 'Published', status: 'published', created_at: '2026-12-17', updated_at: '2026-12-17' },
+                  error: null,
+                };
+              }
+              return {
+                data: {
+                  id: 'story-unapproved',
+                  slug: 'missing-audit',
+                  title: 'Missing GSR Approval',
+                  headline: 'Missing GSR Approval',
+                  summary: 'Draft summary',
+                  hero_image: '/images/test.jpg',
+                  author: 'Reporter',
+                  category: 'economy',
+                  status: 'scheduled',
+                  evidence_score: 80,
+                  reading_time: 5,
+                  tags: ['economy'],
+                  blocks: [],
+                  sources: [],
+                  claims: [],
+                  timeline: [],
+                  faq: [],
+                  charts: [],
+                  related_story_ids: [],
+                  related_entity_ids: [],
+                  related_topic_ids: [],
+                  created_at: '2026-12-17',
+                  updated_at: '2026-12-17',
+                },
+                error: null,
+              };
+            }
+            return { data: null, error: null };
+          },
+        };
+        return chain;
+      },
+    } as any);
+
+    const results = await validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'));
+
+    expect(results).toHaveLength(3);
+    expect(results[0].checks[0].name).toBe('already_claimed');
+    expect(results[0].passed).toBe(false);
+    expect(results[1].checks[0].name).toBe('already_published');
+    expect(results[1].passed).toBe(true);
+    // Unapproved story without GSR/evidence remains strictly blocked by publication gates
+    expect(results[2].storyId).toBe('story-unapproved');
+    expect(results[2].passed).toBe(false);
+    expect(gateInsertCount).toBe(2);
+  });
+
+  it('halts cleanly on worker shutdown signal, releases interrupted claims, and recovers stale in_progress claims', async () => {
+    const controller = new AbortController();
+    const dueEntries = [
+      { id: 'sched-a', story_id: 'story-a', status: 'ready', slot_date: '2026-12-17', slot_position: 1, priority: 10, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+      { id: 'sched-b', story_id: 'story-b', status: 'ready', slot_date: '2026-12-17', slot_position: 2, priority: 9, category: 'economy', created_at: '2026-12-17', updated_at: '2026-12-17' },
+    ];
+    const claimedIds: string[] = [];
+    const releasedIds: string[] = [];
+    let staleResetCount = 0;
+
+    setServiceClient({
+      from: (table: string) => {
+        const filters: Record<string, unknown> = {};
+        let updatePayload: Record<string, unknown> | null = null;
+        const chain: any = {
+          select: () => chain,
+          in: () => chain,
+          lte: () => chain,
+          lt: (col: string, val: unknown) => {
+            filters[`lt:${col}`] = val;
+            return chain;
+          },
+          eq: (col: string, val: unknown) => {
+            filters[col] = val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => ({
+            order: async () => ({ data: dueEntries, error: null }),
+          }),
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          insert: async () => ({ error: null }),
+          single: async () => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              claimedIds.push(String(filters.id));
+              // Simulate shutdown signal arriving while sched-a is claimed
+              controller.abort('worker_shutdown');
+              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+            }
+            if (table === 'stories') {
+              return {
+                data: { id: 'story-a', slug: 'a', title: 'A', status: 'published', created_at: '2026-12-17', updated_at: '2026-12-17' },
+                error: null,
+              };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'ready') {
+              if (filters['lt:updated_at']) {
+                staleResetCount = 1;
+                resolve({ data: [{ id: 'sched-stale-1' }], error: null });
+                return;
+              }
+              if (filters.id) {
+                releasedIds.push(String(filters.id));
+              }
+            }
+            resolve({ data: null, error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+
+    const results = await validateAndPublishDueStories(new Date('2026-12-17T10:00:00Z'), {
+      signal: controller.signal,
+    });
+
+    // Mid-entry abort releases the active claim cleanly and never claims sched-b
+    expect(claimedIds).toEqual(['sched-a']);
+    expect(releasedIds).toEqual(['sched-a']);
+    expect(results).toEqual([]);
+
+    const recovered = await recoverStaleScheduleClaims(new Date('2026-12-17T10:20:00Z'), 15);
+    expect(recovered).toBe(1);
+    expect(staleResetCount).toBe(1);
+  });
+
+  it('stops repository list/taxonomy Supabase queries immediately after HTTP 402 opens the shared circuit breaker', async () => {
+    let dbHitCount = 0;
+    const makeMockDb = () => ({
+      from: () => {
+        const chain: any = {
+          select: () => chain,
+          eq: () => chain,
+          lte: () => chain,
+          or: () => chain,
+          range: () => chain,
+          order: async () => {
+            dbHitCount += 1;
+            return { data: null, count: null, error: make402Error() };
+          },
+        };
+        return chain;
+      },
+    });
+    mockDbHolder.publicDb = makeMockDb();
+
+    const storyRepo = new SupabaseStoryRepository();
+    const topicRepo = new SupabaseTopicRepository();
+    const fixRepo = new SupabaseFixRepository();
+
+    await expect(storyRepo.getPublicStorySummaries({ page: 1, pageSize: 10 })).rejects.toMatchObject({ status: 402 });
+    expect(dbHitCount).toBe(1);
+
+    // Follow-up calls across stories, topics, and fixes do not even hit Supabase REST during cooldown
+    await expect(topicRepo.getTopics({ page: 1, pageSize: 20 })).rejects.toBeInstanceOf(CircuitBreakerOpenError);
+    await expect(fixRepo.getFixes({ page: 1, pageSize: 20 })).rejects.toBeInstanceOf(CircuitBreakerOpenError);
+    expect(dbHitCount).toBe(1);
+  });
+});

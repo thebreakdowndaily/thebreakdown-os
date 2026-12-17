@@ -560,10 +560,55 @@ export interface BackoffOptions {
   breaker?: DbCircuitBreaker;
   sleep?: (ms: number) => Promise<void>;
   random?: () => number;
+  signal?: AbortSignal;
 }
 
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function createAbortError(signal?: AbortSignal): Error {
+  const reason = signal?.reason;
+  if (reason instanceof Error) {
+    if (reason.name !== 'AbortError') {
+      reason.name = 'AbortError';
+    }
+    return reason;
+  }
+  const err = new Error(typeof reason === 'string' && reason ? reason : 'Operation aborted');
+  err.name = 'AbortError';
+  return err;
+}
+
+/**
+ * Executes a single database/network call guarded by a `DbCircuitBreaker`.
+ * Immediately fails with `CircuitBreakerOpenError` (zero network traffic) while
+ * open, and trips immediately without retries when Supabase returns HTTP 402.
+ */
+export async function withSupabaseBreaker<T>(
+  fn: () => Promise<T>,
+  options: { breaker?: DbCircuitBreaker; signal?: AbortSignal } = {},
+): Promise<T> {
+  if (options.signal?.aborted) {
+    throw createAbortError(options.signal);
+  }
+  const breaker = options.breaker ?? supabaseDbCircuitBreaker;
+  const attempt = breaker.beginAttempt();
+  if (!attempt.allowed) {
+    const snap = breaker.getState();
+    throw new CircuitBreakerOpenError(snap.reason ?? 'open', snap.remainingCooldownMs);
+  }
+  try {
+    const value = await fn();
+    breaker.recordSuccess(attempt.epoch);
+    return value;
+  } catch (err) {
+    if (options.signal?.aborted && err instanceof Error && err.name === 'AbortError') {
+      throw err;
+    }
+    breaker.recordFailure(err, attempt.epoch);
+    throw err;
+  }
 }
 
 /**
@@ -580,6 +625,11 @@ export async function withBoundedBackoff<T>(
   const breaker = options.breaker;
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
+  const signal = options.signal;
+
+  if (signal?.aborted) {
+    throw createAbortError(signal);
+  }
 
   let attemptEpoch: number | undefined;
   if (breaker) {
@@ -593,12 +643,18 @@ export async function withBoundedBackoff<T>(
 
   let attempt = 0;
   while (true) {
+    if (signal?.aborted) {
+      throw createAbortError(signal);
+    }
     attempt += 1;
     try {
       const value = await fn();
       breaker?.recordSuccess(attemptEpoch);
       return value;
     } catch (err) {
+      if (signal?.aborted && err instanceof Error && err.name === 'AbortError') {
+        throw err;
+      }
       breaker?.recordFailure(err, attemptEpoch);
       const classification = classifySupabaseError(err);
       if (!classification.retryable || attempt >= maxAttempts) {
@@ -608,6 +664,9 @@ export async function withBoundedBackoff<T>(
       const delayMs = Math.floor(Math.max(0, Math.min(1, random())) * cap);
       if (delayMs > 0) {
         await sleep(delayMs);
+      }
+      if (signal?.aborted) {
+        throw createAbortError(signal);
       }
       if (breaker) {
         const nextAttempt = breaker.beginAttempt();

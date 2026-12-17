@@ -207,6 +207,7 @@ module.exports = {
       'tests/free-tier-resilience.test.ts',
       'tests/supabase-server-credentials.test.ts',
       'tests/cloudflare-cache-rules-draft.test.ts',
+      'tests/scheduled-publish-polling-resilience.test.ts',
       'tests/security/api-rbac-and-feed-resilience.test.ts',
     ],
 

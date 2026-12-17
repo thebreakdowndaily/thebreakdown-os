@@ -2,6 +2,7 @@ import type { NextRequest } from 'next/server';
 import { db, ok, notFound, serverError } from '@/lib/api-v2';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { TIMELINE_COLUMNS } from '@/services/repositories/supabase/timeline';
 
 export async function GET(
   request: NextRequest,
@@ -9,7 +10,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await context.params;
-    const { data, error } = await db().from('timelines').select('*').eq('id', slug).single();
+    const { data, error } = await db().from('timelines').select(TIMELINE_COLUMNS).eq('id', slug).single();
     if (error) throw error;
     if (!data) return notFound('Timeline');
     return applyPublicApiCacheHeaders(request, ok(data));

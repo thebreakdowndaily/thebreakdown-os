@@ -126,7 +126,8 @@ export async function publishDueStories(
   }
 
   const breaker = options.breaker ?? schedulerQuotaCircuitBreaker;
-  if (!breaker.canExecute()) {
+  let attemptState = breaker.beginAttempt();
+  if (!attemptState.allowed) {
     const snap = breaker.getState();
     return failedDispatch(
       snap.reason === 'http_402_quota_restricted' ? 'canonical_quota_restricted' : 'canonical_dispatch_circuit_open',
@@ -150,7 +151,7 @@ export async function publishDueStories(
       });
 
       if (response.status === 402) {
-        breaker.recordFailure({ status: 402, code: 'exceed_egress_quota', message: 'HTTP 402' });
+        breaker.recordFailure({ status: 402, code: 'exceed_egress_quota', message: 'HTTP 402' }, attemptState.epoch);
         return failedDispatch(
           'canonical_quota_restricted',
           'Canonical cron dispatch returned HTTP 402 (quota restricted); halted without retry',
@@ -158,14 +159,27 @@ export async function publishDueStories(
       }
 
       if (!response.ok) {
-        const retryableStatus = response.status === 429 || (response.status >= 500 && response.status <= 599);
+        const retryableStatus =
+          response.status === 429 ||
+          response.status === 502 ||
+          response.status === 503 ||
+          response.status === 504 ||
+          (response.status >= 520 && response.status <= 524);
+        breaker.recordFailure({ status: response.status, message: `HTTP ${response.status}` }, attemptState.epoch);
         if (retryableStatus && attempt < maxAttempts) {
           const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
           const delayMs = Math.floor(Math.max(0, Math.min(1, random())) * cap);
           if (delayMs > 0) await sleep(delayMs);
+          attemptState = breaker.beginAttempt();
+          if (!attemptState.allowed) {
+            const snap = breaker.getState();
+            return failedDispatch(
+              snap.reason === 'http_402_quota_restricted' ? 'canonical_quota_restricted' : 'canonical_dispatch_circuit_open',
+              `Canonical dispatch halted during backoff (${snap.reason ?? 'open'})`,
+            );
+          }
           continue;
         }
-        breaker.recordFailure({ status: response.status, message: `HTTP ${response.status}` });
         return failedDispatch(
           'canonical_dispatch_response',
           'Canonical cron dispatch returned HTTP ' + response.status,
@@ -203,18 +217,26 @@ export async function publishDueStories(
         );
       }
 
-      breaker.recordSuccess();
+      breaker.recordSuccess(attemptState.epoch);
       return body.results;
     } catch (error: unknown) {
       const err = error instanceof Error ? error : new Error(String(error));
       const isTimeout = err.name === 'TimeoutError' || err.name === 'AbortError';
+      breaker.recordFailure(err, attemptState.epoch);
       if (!isTimeout && attempt < maxAttempts) {
         const cap = Math.min(maxDelayMs, baseDelayMs * 2 ** (attempt - 1));
         const delayMs = Math.floor(Math.max(0, Math.min(1, random())) * cap);
         if (delayMs > 0) await sleep(delayMs);
+        attemptState = breaker.beginAttempt();
+        if (!attemptState.allowed) {
+          const snap = breaker.getState();
+          return failedDispatch(
+            snap.reason === 'http_402_quota_restricted' ? 'canonical_quota_restricted' : 'canonical_dispatch_circuit_open',
+            `Canonical dispatch halted during backoff (${snap.reason ?? 'open'})`,
+          );
+        }
         continue;
       }
-      breaker.recordFailure(err);
       const reason = isTimeout
         ? 'Canonical cron dispatch timed out (10s)'
         : 'Canonical cron dispatch failed: ' + err.message;

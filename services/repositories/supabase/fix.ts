@@ -8,6 +8,10 @@ import {
   invalidateTaxonomyCacheBestEffort,
   withPublicCache,
 } from '@/lib/cache/revalidation';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
+
+export const FIX_COLUMNS =
+  'id, slug, title, problem, root_causes, existing_solutions, global_examples, recommended_actions, citizen_actions, government_actions, metrics, category, tags, status, created_at, updated_at';
 
 type FixRow = TypedDatabase['public']['Tables']['fixes']['Row'];
 type FixInsert = TypedDatabase['public']['Tables']['fixes']['Insert'];
@@ -18,15 +22,15 @@ export class SupabaseFixRepository implements FixService {
   async getFixes(params?: APIListParams): Promise<APIResponse<Fix[]>> {
     const page = Math.max(1, params?.page ?? 1);
     const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
-    const run = async (): Promise<APIResponse<Fix[]>> => {
-      let query = sb().select('*', { count: 'exact' });
+    const run = async (): Promise<APIResponse<Fix[]>> => withSupabaseBreaker(async () => {
+      let query = sb().select(FIX_COLUMNS, { count: 'exact' });
       if (params?.search) query = query.or(`title.ilike.%${params.search}%,problem.ilike.%${params.search}%`);
       query = query.range((page - 1) * pageSize, page * pageSize - 1);
       query = query.order('created_at', { ascending: false });
       const { data, count, error } = await query;
       if (error) throw error;
       return { data: (data || []).map(rowToFix), meta: { total: count || 0, page, pageSize } };
-    };
+    });
     if (params?.search) return run();
     return withPublicCache(
       run,
@@ -38,11 +42,11 @@ export class SupabaseFixRepository implements FixService {
 
   async getFix(id: string) {
     return withPublicCache(
-      async () => {
-        const { data, error } = await sb().select('*').eq('id', id).single();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await sb().select(FIX_COLUMNS).eq('id', id).single();
         if (error && error.code !== 'PGRST116' && error.code !== '22P02') throw error;
         return data ? rowToFix(data) : undefined;
-      },
+      }),
       ['supabase-fix-id', id],
       [PUBLIC_CACHE_TAGS.FIXES, `fix:${id}`],
       PUBLIC_CACHE_TTL_SECONDS,
@@ -51,11 +55,11 @@ export class SupabaseFixRepository implements FixService {
 
   async getFixBySlug(slug: string) {
     return withPublicCache(
-      async () => {
-        const { data, error } = await sb().select('*').eq('slug', slug).single();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await sb().select(FIX_COLUMNS).eq('slug', slug).single();
         if (error && error.code !== 'PGRST116') throw error;
         return data ? rowToFix(data) : undefined;
-      },
+      }),
       ['supabase-fix-slug', slug],
       [PUBLIC_CACHE_TAGS.FIXES, `fix:${slug}`],
       PUBLIC_CACHE_TTL_SECONDS,

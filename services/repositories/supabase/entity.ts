@@ -8,6 +8,7 @@ import {
   invalidateTaxonomyCacheBestEffort,
   withPublicCache,
 } from '@/lib/cache/revalidation';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
 
 type EntityRow = TypedDatabase['public']['Tables']['entities']['Row'];
 type EntityInsert = TypedDatabase['public']['Tables']['entities']['Insert'];
@@ -18,6 +19,8 @@ type EntityInsert = TypedDatabase['public']['Tables']['entities']['Insert'];
  */
 export const ENTITY_SUMMARY_COLUMNS =
   'id, slug, name, description, type, aliases, image, story_count, evidence_score, related_entity_ids, related_story_ids, related_topic_ids, created_at, updated_at';
+
+export const ENTITY_DETAIL_COLUMNS = `${ENTITY_SUMMARY_COLUMNS}, tags, statistics, timeline, faq`;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 
@@ -31,14 +34,14 @@ export class SupabaseEntityRepository implements RawEntityRepository {
   async getEntities(params?: APIListParams): Promise<APIResponse<Entity[]>> {
     const page = Math.max(1, params?.page ?? 1);
     const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
-    const run = async (): Promise<APIResponse<Entity[]>> => {
+    const run = async (): Promise<APIResponse<Entity[]>> => withSupabaseBreaker(async () => {
       let query = e().select(ENTITY_SUMMARY_COLUMNS, { count: 'exact' });
       if (params?.search) query = query.or(`name.ilike.%${params.search}%,description.ilike.%${params.search}%`);
       query = query.range((page - 1) * pageSize, page * pageSize - 1);
       const { data, count, error } = await query.order('name');
       if (error) throw error;
       return { data: (data || []).map((row) => rowToEntity(row as EntityRow)), meta: { total: count || 0, page, pageSize } };
-    };
+    });
     if (params?.search) return run();
     return withPublicCache(
       run,
@@ -53,11 +56,11 @@ export class SupabaseEntityRepository implements RawEntityRepository {
     // correct column before querying so non-UUID slugs never cause 22P02.
     const column = isUuid(id) ? 'id' : 'slug';
     return withPublicCache(
-      async () => {
-        const { data, error } = await e().select('*').eq(column, id).maybeSingle();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await e().select(ENTITY_DETAIL_COLUMNS).eq(column, id).maybeSingle();
         if (error) throw error;
         return data ? rowToEntity(data) : undefined;
-      },
+      }),
       ['supabase-entity', column, id],
       [PUBLIC_CACHE_TAGS.ENTITIES, `entity:${id}`],
       PUBLIC_CACHE_TTL_SECONDS,
@@ -66,11 +69,11 @@ export class SupabaseEntityRepository implements RawEntityRepository {
 
   async getEntityBySlug(slug: string) {
     return withPublicCache(
-      async () => {
-        const { data, error } = await e().select('*').eq('slug', slug).single();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await e().select(ENTITY_DETAIL_COLUMNS).eq('slug', slug).single();
         if (error && error.code !== 'PGRST116') throw error;
         return data ? rowToEntity(data) : undefined;
-      },
+      }),
       ['supabase-entity-slug', slug],
       [PUBLIC_CACHE_TAGS.ENTITIES, `entity:${slug}`],
       PUBLIC_CACHE_TTL_SECONDS,
@@ -79,11 +82,11 @@ export class SupabaseEntityRepository implements RawEntityRepository {
 
   async getEntitiesByType(type: EntityKind) {
     return withPublicCache(
-      async () => {
+      async () => withSupabaseBreaker(async () => {
         const { data, error } = await e().select(ENTITY_SUMMARY_COLUMNS).eq('type', type).limit(100);
         if (error) throw error;
         return (data || []).map((row) => rowToEntity(row as EntityRow));
-      },
+      }),
       ['supabase-entities-by-type', type],
       [PUBLIC_CACHE_TAGS.ENTITIES],
       PUBLIC_CACHE_TTL_SECONDS,

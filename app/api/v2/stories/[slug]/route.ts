@@ -4,6 +4,7 @@ import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { STORY_DETAIL_COLUMNS } from '@/services/repositories/supabase/story';
 import type { Story, StoryStatus } from '@/types/canonical';
 
 export async function GET(
@@ -15,7 +16,7 @@ export async function GET(
     // Public route: only return currently published, non-test stories.
     const { data, error } = await db()
       .from('stories')
-      .select('*')
+      .select(STORY_DETAIL_COLUMNS)
       .eq('slug', slug)
       .eq('status', 'published')
       .eq('is_test_artifact', false)
@@ -40,7 +41,7 @@ export async function PUT(
     const principal = auth.principal;
 
     const { slug } = await context.params;
-    const { data: existing, error: fetchErr } = await db().from('stories').select('*').eq('slug', slug).single();
+    const { data: existing, error: fetchErr } = await db().from('stories').select(STORY_DETAIL_COLUMNS).eq('slug', slug).single();
     if (fetchErr || !existing) return notFound('Story');
 
     const body = await request.json();

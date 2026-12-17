@@ -19,7 +19,7 @@ export class CanonicalAnalyticsService {
       db().from('entities').select('id', { count: 'exact' }),
       db().from('timelines').select('id', { count: 'exact' }),
       db().from('fixes').select('id', { count: 'exact' }),
-      db().from('activity_log').select('*').order('created_at', { ascending: false }).limit(20),
+      db().from('activity_log').select('id, event_type, entity_slug, entity_id, created_at, user_id').order('created_at', { ascending: false }).limit(20),
     ]);
 
     const stories = (storiesRes.data || []) as { id: string; status: string }[];

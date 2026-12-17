@@ -8,13 +8,16 @@ import { DatasetValidator } from '../../datasets/validator';
 type DatasetRow = TypedDatabase['public']['Tables']['datasets']['Row'];
 type DatasetInsert = TypedDatabase['public']['Tables']['datasets']['Insert'];
 
+export const DATASET_COLUMNS =
+  'id, slug, title, description, category, frequency, unit_label, source, source_url, methodology, tags, related_entity_ids, related_story_ids, related_topic_ids, created_at, updated_at';
+
 function sb() { return getSupabaseClient().from('datasets'); }
 
 export class SupabaseDatasetRepository implements DatasetService {
   private validator = new DatasetValidator();
 
   async getDatasets(params?: APIListParams): Promise<APIResponse<Dataset[]>> {
-    let query = sb().select('*', { count: 'exact' });
+    let query = sb().select(DATASET_COLUMNS, { count: 'exact' });
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,description.ilike.%${params.search}%`);
     if (params?.page && params?.pageSize) query = query.range((params.page - 1) * params.pageSize, params.page * params.pageSize - 1);
     query = query.order('created_at', { ascending: false });
@@ -24,13 +27,13 @@ export class SupabaseDatasetRepository implements DatasetService {
   }
 
   async getDataset(id: string) {
-    const { data, error } = await sb().select('*').eq('id', id).single();
+    const { data, error } = await sb().select(DATASET_COLUMNS).eq('id', id).single();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? rowToDataset(data) : undefined;
   }
 
   async getDatasetBySlug(slug: string) {
-    const { data, error } = await sb().select('*').eq('slug', slug).single();
+    const { data, error } = await sb().select(DATASET_COLUMNS).eq('slug', slug).single();
     if (error && error.code !== 'PGRST116') throw error;
     return data ? rowToDataset(data) : undefined;
   }

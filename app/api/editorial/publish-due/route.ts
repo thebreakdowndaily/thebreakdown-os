@@ -19,6 +19,8 @@
 
 import { NextRequest, NextResponse } from 'next/server';
 import { validateAndPublishDueStories } from '@/services/editorial/schedule';
+import { classifySupabaseError } from '@/lib/resilience/db-circuit-breaker';
+import { PRIVATE_NO_STORE_HEADER } from '@/lib/infrastructure/cache-policy';
 
 export const dynamic = 'force-dynamic';
 export const maxDuration = 30;
@@ -63,7 +65,42 @@ export async function GET(request: NextRequest) {
       })),
     });
   } catch (error) {
-    console.error('[Editorial Cron] Error:', error);
+    const classification = classifySupabaseError(error);
+    console.error('[Editorial Cron] Error:', classification.reason, error);
+    if (classification.quotaRestricted) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Database quota temporarily restricted',
+          code: classification.reason,
+          timestamp: new Date().toISOString(),
+        },
+        {
+          status: 402,
+          headers: {
+            'Retry-After': '60',
+            'Cache-Control': PRIVATE_NO_STORE_HEADER,
+          },
+        },
+      );
+    }
+    if (classification.transient) {
+      return NextResponse.json(
+        {
+          ok: false,
+          error: 'Upstream data service temporarily unavailable',
+          code: classification.reason,
+          timestamp: new Date().toISOString(),
+        },
+        {
+          status: 503,
+          headers: {
+            'Retry-After': '60',
+            'Cache-Control': PRIVATE_NO_STORE_HEADER,
+          },
+        },
+      );
+    }
     return NextResponse.json(
       {
         ok: false,

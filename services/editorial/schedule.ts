@@ -14,6 +14,27 @@
  */
 
 import { getServiceClient } from '@/supabase/client';
+import { STORY_DETAIL_COLUMNS } from '@/services/repositories/supabase/story';
+import {
+  CircuitBreakerOpenError,
+  classifySupabaseError,
+  DbCircuitBreaker,
+  supabaseDbCircuitBreaker,
+  withBoundedBackoff,
+} from '@/lib/resilience/db-circuit-breaker';
+
+export const EDITORIAL_SCHEDULE_COLUMNS =
+  'id, story_id, slot_date, slot_position, priority, category, rationale, notes, status, validated_at, published_at, blocked_at, block_reason, fallback_schedule_id, created_at, updated_at';
+
+export interface ValidateAndPublishOptions {
+  breaker?: DbCircuitBreaker;
+  maxAttempts?: number;
+  baseDelayMs?: number;
+  maxDelayMs?: number;
+  sleep?: (ms: number) => Promise<void>;
+  random?: () => number;
+  signal?: AbortSignal;
+}
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import type {
   EditorialScheduleEntry,
@@ -86,7 +107,7 @@ export async function getScheduleEntries(
 
   const { data, error } = await db
     .from('editorial_schedule')
-    .select('*')
+    .select(EDITORIAL_SCHEDULE_COLUMNS)
     .gte('slot_date', weekStart)
     .lte('slot_date', weekEnd)
     .order('slot_date', { ascending: true })
@@ -103,7 +124,7 @@ export async function getEntryByStoryId(
 
   const { data, error } = await db
     .from('editorial_schedule')
-    .select('*')
+    .select(EDITORIAL_SCHEDULE_COLUMNS)
     .eq('story_id', storyId)
     .order('created_at', { ascending: false })
     .limit(1)
@@ -115,42 +136,109 @@ export async function getEntryByStoryId(
 
 // ─── Validation & Publishing ─────────────────────────────────────────────────
 
+export async function recoverStaleScheduleClaims(
+  now: Date = new Date(),
+  maxAgeMinutes = 15,
+  options: ValidateAndPublishOptions = {},
+): Promise<number> {
+  const db = getServiceClient();
+  const cutoffIso = new Date(now.getTime() - Math.max(1, maxAgeMinutes) * 60_000).toISOString();
+  const breaker = options.breaker ?? supabaseDbCircuitBreaker;
+
+  return withBoundedBackoff(
+    async () => {
+      const { data, error } = await db
+        .from('editorial_schedule')
+        .update({ status: 'ready', updated_at: now.toISOString() } as never)
+        .eq('status', 'in_progress')
+        .lt('updated_at', cutoffIso)
+        .select('id');
+      if (error) throw error;
+      return Array.isArray(data) ? data.length : 0;
+    },
+    {
+      maxAttempts: options.maxAttempts ?? 2,
+      baseDelayMs: options.baseDelayMs ?? 150,
+      maxDelayMs: options.maxDelayMs ?? 1_000,
+      breaker,
+      sleep: options.sleep,
+      random: options.random,
+      signal: options.signal,
+    },
+  );
+}
+
 export async function validateAndPublishDueStories(
   now: Date = new Date(),
+  options: ValidateAndPublishOptions = {},
 ): Promise<PublicationGateResult[]> {
   const db = getServiceClient();
   const results: PublicationGateResult[] = [];
+  const breaker = options.breaker ?? supabaseDbCircuitBreaker;
+  const backoffOptions = {
+    maxAttempts: options.maxAttempts ?? 2,
+    baseDelayMs: options.baseDelayMs ?? 150,
+    maxDelayMs: options.maxDelayMs ?? 1_000,
+    breaker,
+    sleep: options.sleep,
+    random: options.random,
+    signal: options.signal,
+  };
 
   const today = formatDate(now);
 
   // Only pick entries with status 'validated' or 'ready' (ready = re-validate on cron).
   // 'planned', 'in_progress', 'blocked', 'skipped', 'published' are NOT eligible.
-  const { data: dueEntries, error: fetchError } = await db
-    .from('editorial_schedule')
-    .select('*')
-    .in('status', ['validated', 'ready'])
-    .lte('slot_date', today)
-    .order('slot_date', { ascending: true })
-    .order('priority', { ascending: false });
+  const dueEntries = await withBoundedBackoff(async () => {
+    const { data, error: fetchError } = await db
+      .from('editorial_schedule')
+      .select(EDITORIAL_SCHEDULE_COLUMNS)
+      .in('status', ['validated', 'ready'])
+      .lte('slot_date', today)
+      .order('slot_date', { ascending: true })
+      .order('priority', { ascending: false });
 
-  if (fetchError) throw fetchError;
+    if (fetchError) throw fetchError;
+    return (data || []) as Record<string, unknown>[];
+  }, backoffOptions);
 
-  for (const entry of dueEntries || []) {
+  for (const entry of dueEntries) {
+    if (options.signal?.aborted) {
+      break;
+    }
+
     try {
-      const result = await validateAndPublishEntry(entry, now);
+      const result = await validateAndPublishEntry(entry, now, options);
       results.push(result);
     } catch (error) {
+      const classification = classifySupabaseError(error);
+      const isAborted =
+        options.signal?.aborted || (error instanceof Error && error.name === 'AbortError');
+      const isQuotaOrCircuitOpen =
+        classification.quotaRestricted || error instanceof CircuitBreakerOpenError;
+
       const storyId = String(entry.story_id || '');
       const scheduleId = String(entry.id || '');
       const message = error instanceof Error ? error.message : 'Unknown publication workflow error';
+
+      // If Supabase returned HTTP 402 or opened the circuit breaker, halt immediately
+      // without issuing additional recovery writes or continuing the batch.
+      if (isQuotaOrCircuitOpen) {
+        console.error('[Editorial Gate] Quota/circuit restriction interrupted scheduled batch', {
+          storyId,
+          scheduleId,
+          reason: classification.reason,
+        });
+        throw error;
+      }
+
       console.error('[Editorial Gate] Scheduled entry processing failed; publication was not authorized', {
         storyId,
         scheduleId,
         message,
       });
 
-      // Release the atomic claim for a later retry. The story itself is not
-      // published here; a future run must repeat the complete gate workflow.
+      // Release any acquired claim for a later retry without publishing.
       const { error: resetError } = await db
         .from('editorial_schedule')
         .update({ status: 'ready', updated_at: now.toISOString() } as never)
@@ -162,6 +250,10 @@ export async function validateAndPublishDueStories(
           scheduleId,
           message: resetError.message,
         });
+      }
+
+      if (isAborted) {
+        break;
       }
 
       results.push({
@@ -192,24 +284,47 @@ export async function validateAndPublishDueStories(
 async function validateAndPublishEntry(
   entry: Record<string, unknown>,
   now: Date,
+  options: ValidateAndPublishOptions = {},
 ): Promise<PublicationGateResult> {
   const db = getServiceClient();
   const storyId = entry.story_id as string;
   const scheduleId = entry.id as string;
   const currentScheduleStatus = entry.status as string;
+  const breaker = options.breaker ?? supabaseDbCircuitBreaker;
+  const backoffOptions = {
+    maxAttempts: options.maxAttempts ?? 2,
+    baseDelayMs: options.baseDelayMs ?? 150,
+    maxDelayMs: options.maxDelayMs ?? 1_000,
+    breaker,
+    sleep: options.sleep,
+    random: options.random,
+    signal: options.signal,
+  };
 
   // ── ATOMIC CLAIM: transition the row to 'in_progress'.
   // Unlike validated → validated, this is a real state change. Only one
   // worker can win the WHERE status=currentScheduleStatus compare-and-set.
-  const { data: claimedEntry, error: claimError } = await db
-    .from('editorial_schedule')
-    .update({ status: 'in_progress', updated_at: now.toISOString() } as never)
-    .eq('id', scheduleId)
-    .eq('status', currentScheduleStatus)  // atomic: only if still in expected state
-    .select()
-    .single();
+  const claimedEntry = await withBoundedBackoff(async () => {
+    const { data, error: claimError } = await db
+      .from('editorial_schedule')
+      .update({ status: 'in_progress', updated_at: now.toISOString() } as never)
+      .eq('id', scheduleId)
+      .eq('status', currentScheduleStatus)  // atomic: only if still in expected state
+      .select('id, status')
+      .single();
 
-  if (claimError || !claimedEntry) {
+    if (claimError) {
+      // PGRST116 (0 rows updated) means another worker won the CAS transition.
+      // Any other error (e.g. HTTP 402, 503, network) must propagate to the breaker.
+      if ((claimError as { code?: string }).code === 'PGRST116') {
+        return null;
+      }
+      throw claimError;
+    }
+    return data ?? null;
+  }, backoffOptions);
+
+  if (!claimedEntry) {
     // Another worker already claimed or status changed — skip
     return {
       storyId,
@@ -225,14 +340,23 @@ async function validateAndPublishEntry(
     };
   }
 
-  // ── Fetch the story
-  const { data: storyRow, error: storyError } = await db
-    .from('stories')
-    .select('*')
-    .eq('id', storyId)
-    .single();
+  // ── Fetch the story (explicit detail columns + bounded backoff / 402 abort)
+  const storyRow = await withBoundedBackoff(async () => {
+    const { data, error: storyError } = await db
+      .from('stories')
+      .select(STORY_DETAIL_COLUMNS)
+      .eq('id', storyId)
+      .single();
+    if (storyError) {
+      if ((storyError as { code?: string }).code === 'PGRST116') {
+        return null;
+      }
+      throw storyError;
+    }
+    return (data as Record<string, unknown> | null) ?? null;
+  }, backoffOptions);
 
-  if (storyError || !storyRow) {
+  if (!storyRow) {
     const result: PublicationGateResult = {
       storyId,
       scheduleId,

@@ -3,6 +3,7 @@ import { db, ok, notFound, serverError } from '@/lib/api-v2';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { FIX_COLUMNS } from '@/services/repositories/supabase/fix';
 
 export async function GET(
   request: NextRequest,
@@ -10,7 +11,7 @@ export async function GET(
 ) {
   try {
     const { slug } = await context.params;
-    const { data, error } = await db().from('fixes').select('*').eq('slug', slug).single();
+    const { data, error } = await db().from('fixes').select(FIX_COLUMNS).eq('slug', slug).single();
     if (error) throw error;
     if (!data) return notFound('Fix');
     return applyPublicApiCacheHeaders(request, ok(data));

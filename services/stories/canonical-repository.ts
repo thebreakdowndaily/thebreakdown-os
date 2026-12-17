@@ -1,7 +1,9 @@
 import type { Story, StorySummary, APIListParams, APIResponse } from '@/types/canonical';
 import { db } from '@/lib/api-v2';
+import type { TypedDatabase } from '@/supabase/client';
 import type { StoryService } from '@/services/interfaces/story';
 import {
+  STORY_DETAIL_COLUMNS,
   STORY_SUMMARY_COLUMNS,
   STORY_TIMELINE_COLUMNS,
   normalizePagination,
@@ -25,12 +27,15 @@ export class CanonicalStoryService implements StoryService {
   }
   async getStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
     const { page, pageSize } = normalizePagination(params);
-    let query = db().from('stories').select('*', { count: 'exact' });
+    let query = db().from('stories').select(STORY_DETAIL_COLUMNS, { count: 'exact' });
     if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
     query = query.range((page - 1) * pageSize, page * pageSize - 1);
     const { data, count, error } = await query.order('published_at', { ascending: false });
     if (error) throw error;
-    return { data: (data || []).map(rowToStory), meta: { total: count || 0, page, pageSize } };
+    return {
+      data: (data || []).map((row) => rowToStory(row as TypedDatabase['public']['Tables']['stories']['Row'])),
+      meta: { total: count || 0, page, pageSize },
+    };
   }
 
   async getStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
@@ -48,15 +53,15 @@ export class CanonicalStoryService implements StoryService {
   }
 
   async getStory(id: string): Promise<Story | undefined> {
-    const { data, error } = await db().from('stories').select('*').eq('id', id).single();
+    const { data, error } = await db().from('stories').select(STORY_DETAIL_COLUMNS).eq('id', id).single();
     if (error && error.code !== 'PGRST116') throw error;
-    return data ? rowToStory(data) : undefined;
+    return data ? rowToStory(data as TypedDatabase['public']['Tables']['stories']['Row']) : undefined;
   }
 
   async getStoryBySlug(slug: string): Promise<Story | undefined> {
-    const { data, error } = await db().from('stories').select('*').eq('slug', slug).single();
+    const { data, error } = await db().from('stories').select(STORY_DETAIL_COLUMNS).eq('slug', slug).single();
     if (error && error.code !== 'PGRST116') throw error;
-    return data ? rowToStory(data) : undefined;
+    return data ? rowToStory(data as TypedDatabase['public']['Tables']['stories']['Row']) : undefined;
   }
 
   async saveStory(story: Story, options?: { publicationToken?: string }): Promise<Story> {
