@@ -140,11 +140,9 @@ export class SupabaseStoryRepository implements StoryService {
     // Injected clients are isolated (tests, migrations, and specialized callers).
     // Only normal server-side repository writes invalidate the production public cache.
     if (!options?.client && !this.clientOverride && typeof window === 'undefined') {
-      await invalidateStoryCachesBestEffort({
-        slug: saved.slug,
-        relatedTopicIds: saved.relatedTopicIds,
-        category: saved.category,
-      });
+      // The shared STORIES tag invalidates all public story projections and topic caches.
+      // Avoid a second topic lookup here; publication side-effects resolve route-specific tags.
+      await invalidateStoryCachesBestEffort({ slug: saved.slug });
     }
     return saved;
   }
