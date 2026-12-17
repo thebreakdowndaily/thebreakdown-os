@@ -7,6 +7,11 @@ import { validateStoryEvidenceCompleteness, PublicationBlockedError, DirectPubli
 import { consumePublicationToken } from '@/lib/editorial/publication-token';
 import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 import { getServiceClient } from '@/supabase/client';
+import {
+  PUBLIC_CACHE_TAGS,
+  PUBLIC_CACHE_TTL_SECONDS,
+  withPublicCache,
+} from '@/lib/cache/revalidation';
 
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
 const DEFAULT_PAGE_SIZE = 20;
@@ -171,61 +176,93 @@ export class SupabaseStoryRepository implements StoryService {
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
     const { page, pageSize } = normalizePagination(params);
-    let query = db().from('stories').select('*', { count: 'exact' });
-    const now = new Date().toISOString();
-    query = query
-      .eq('status', 'published')
-      .eq('is_test_artifact', false)
-      .lte('published_at', now);
-    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
-    query = query.range((page - 1) * pageSize, page * pageSize - 1);
-    const { data, count, error } = await query.order('published_at', { ascending: false });
-    if (error) throw error;
-    return {
-      data: (data || []).map(rowToStory),
-      meta: { total: count || 0, page, pageSize },
+    const run = async (): Promise<APIResponse<Story[]>> => {
+      let query = db().from('stories').select('*', { count: 'exact' });
+      const now = new Date().toISOString();
+      query = query
+        .eq('status', 'published')
+        .eq('is_test_artifact', false)
+        .lte('published_at', now);
+      if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+      query = query.range((page - 1) * pageSize, page * pageSize - 1);
+      const { data, count, error } = await query.order('published_at', { ascending: false });
+      if (error) throw error;
+      return {
+        data: (data || []).map(rowToStory),
+        meta: { total: count || 0, page, pageSize },
+      };
     };
+
+    // Search results are intentionally uncached. Stable public list pages share
+    // a tagged one-hour cache to avoid repeated full-row egress.
+    if (params?.search) return run();
+    return withPublicCache(
+      run,
+      ['supabase-public-stories-full', String(page), String(pageSize)],
+      [PUBLIC_CACHE_TAGS.STORIES],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const { page, pageSize } = normalizePagination(params);
-    let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
-    const now = new Date().toISOString();
-    query = query
-      .eq('status', 'published')
-      .eq('is_test_artifact', false)
-      .lte('published_at', now);
-    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
-    query = query.range((page - 1) * pageSize, page * pageSize - 1);
-    const { data, count, error } = await query.order('published_at', { ascending: false });
-    if (error) throw error;
-    return {
-      data: (data || []).map(rowToStorySummary),
-      meta: { total: count || 0, page, pageSize },
+    const run = async (): Promise<APIResponse<StorySummary[]>> => {
+      let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
+      const now = new Date().toISOString();
+      query = query
+        .eq('status', 'published')
+        .eq('is_test_artifact', false)
+        .lte('published_at', now);
+      if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+      query = query.range((page - 1) * pageSize, page * pageSize - 1);
+      const { data, count, error } = await query.order('published_at', { ascending: false });
+      if (error) throw error;
+      return {
+        data: (data || []).map(rowToStorySummary),
+        meta: { total: count || 0, page, pageSize },
+      };
     };
+
+    if (params?.search) return run();
+    return withPublicCache(
+      run,
+      ['supabase-public-story-summaries', String(page), String(pageSize)],
+      [PUBLIC_CACHE_TAGS.STORIES],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   async getPublicStoryTimelines(
     params?: APIListParams,
   ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> {
     const { page, pageSize } = normalizePagination(params);
-    let query = db().from('stories').select(STORY_TIMELINE_COLUMNS, { count: 'exact' });
-    const now = new Date().toISOString();
-    query = query
-      .eq('status', 'published')
-      .eq('is_test_artifact', false)
-      .lte('published_at', now);
-    if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
-    query = query.range((page - 1) * pageSize, page * pageSize - 1);
-    const { data, count, error } = await query.order('published_at', { ascending: false });
-    if (error) throw error;
-    return {
-      data: (data || []).map((row) => ({
-        ...rowToStorySummary(row as StorySummaryRow),
-        timeline: ((row as { timeline?: Story['timeline'] }).timeline || []) as Story['timeline'],
-      })),
-      meta: { total: count || 0, page, pageSize },
+    const run = async (): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> => {
+      let query = db().from('stories').select(STORY_TIMELINE_COLUMNS, { count: 'exact' });
+      const now = new Date().toISOString();
+      query = query
+        .eq('status', 'published')
+        .eq('is_test_artifact', false)
+        .lte('published_at', now);
+      if (params?.search) query = query.or(`title.ilike.%${params.search}%,summary.ilike.%${params.search}%`);
+      query = query.range((page - 1) * pageSize, page * pageSize - 1);
+      const { data, count, error } = await query.order('published_at', { ascending: false });
+      if (error) throw error;
+      return {
+        data: (data || []).map((row) => ({
+          ...rowToStorySummary(row as StorySummaryRow),
+          timeline: ((row as { timeline?: Story['timeline'] }).timeline || []) as Story['timeline'],
+        })),
+        meta: { total: count || 0, page, pageSize },
+      };
     };
+
+    if (params?.search) return run();
+    return withPublicCache(
+      run,
+      ['supabase-public-story-timelines', String(page), String(pageSize)],
+      [PUBLIC_CACHE_TAGS.STORIES],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
 
   /**
@@ -235,77 +272,96 @@ export class SupabaseStoryRepository implements StoryService {
   async getPublicStoriesForTopic(
     topic: Pick<Topic, 'id' | 'slug' | 'storyIds' | 'featuredStoryIds'>,
   ): Promise<APIResponse<StorySummary[]>> {
-    const now = new Date().toISOString();
-    const buildPublicQuery = () => db()
-      .from('stories')
-      .select(STORY_SUMMARY_COLUMNS, { count: 'exact' })
-      .eq('status', 'published')
-      .eq('is_test_artifact', false)
-      .lte('published_at', now)
-      .order('published_at', { ascending: false });
-
-    const storedRefs = [...new Set([
+    const topicRefs = [...new Set([
       ...(topic.storyIds ?? []),
       ...(topic.featuredStoryIds ?? []),
-    ].filter((value): value is string => typeof value === 'string' && value.length > 0))];
-    const uuidRefs = storedRefs.filter(isUuid);
-    const slugRefs = storedRefs.filter((value) => !isUuid(value));
+    ].filter((value): value is string => typeof value === 'string' && value.length > 0))].sort();
 
-    const queryFactories: Array<() => ReturnType<typeof buildPublicQuery>> = [];
-    if (uuidRefs.length > 0) {
-      queryFactories.push(() => buildPublicQuery().in('id', uuidRefs));
-    }
-    if (slugRefs.length > 0) {
-      queryFactories.push(() => buildPublicQuery().in('slug', slugRefs));
-    }
-    for (const reference of new Set([topic.id, topic.slug])) {
-      queryFactories.push(() => buildPublicQuery().contains('related_topic_ids', [reference]));
-    }
+    return withPublicCache(
+      async (): Promise<APIResponse<StorySummary[]>> => {
+        const now = new Date().toISOString();
+        const buildPublicQuery = () => db()
+          .from('stories')
+          .select(STORY_SUMMARY_COLUMNS, { count: 'exact' })
+          .eq('status', 'published')
+          .eq('is_test_artifact', false)
+          .lte('published_at', now)
+          .order('published_at', { ascending: false });
 
-    const readAllPages = async (
-      makeQuery: () => ReturnType<typeof buildPublicQuery>,
-    ): Promise<StorySummary[]> => {
-      const pageSize = 250;
-      const stories: StorySummary[] = [];
-      let page = 0;
+        const uuidRefs = topicRefs.filter(isUuid);
+        const slugRefs = topicRefs.filter((value) => !isUuid(value));
+        const queryFactories: Array<() => ReturnType<typeof buildPublicQuery>> = [];
 
-      while (true) {
-        const start = page * pageSize;
-        const { data, count, error } = await makeQuery().range(start, start + pageSize - 1);
-        if (error) throw error;
+        if (uuidRefs.length > 0) queryFactories.push(() => buildPublicQuery().in('id', uuidRefs));
+        if (slugRefs.length > 0) queryFactories.push(() => buildPublicQuery().in('slug', slugRefs));
 
-        const rows = (data ?? []).map(rowToStorySummary);
-        stories.push(...rows);
-        if (
-          rows.length < pageSize ||
-          (count !== null && count !== undefined && stories.length >= count)
-        ) {
-          break;
+        for (const reference of new Set([topic.id, topic.slug])) {
+          queryFactories.push(() => buildPublicQuery().contains('related_topic_ids', [reference]));
         }
-        page += 1;
-      }
 
-      return stories;
-    };
+        const readAllPages = async (
+          makeQuery: () => ReturnType<typeof buildPublicQuery>,
+        ): Promise<StorySummary[]> => {
+          const pageSize = 250;
+          const stories: StorySummary[] = [];
+          let page = 0;
 
-    const results = await Promise.all(queryFactories.map(readAllPages));
-    const uniqueStories = new Map<string, StorySummary>();
-    for (const story of results.flat()) uniqueStories.set(story.id, story);
-    const data = [...uniqueStories.values()].sort(
-      (left, right) => Date.parse(right.publishedAt) - Date.parse(left.publishedAt),
+          while (true) {
+            const start = page * pageSize;
+            const { data, count, error } = await makeQuery().range(start, start + pageSize - 1);
+            if (error) throw error;
+
+            const rows = (data ?? []).map(rowToStorySummary);
+            stories.push(...rows);
+            if (
+              rows.length < pageSize ||
+              (count !== null && count !== undefined && stories.length >= count)
+            ) {
+              break;
+            }
+            page += 1;
+          }
+
+          return stories;
+        };
+
+        const results = await Promise.all(queryFactories.map(readAllPages));
+        const uniqueStories = new Map<string, StorySummary>();
+        for (const story of results.flat()) uniqueStories.set(story.id, story);
+        const data = [...uniqueStories.values()].sort(
+          (left, right) => Date.parse(right.publishedAt) - Date.parse(left.publishedAt),
+        );
+
+        return {
+          data,
+          meta: { total: data.length, page: 1, pageSize: data.length },
+        };
+      },
+      ['supabase-public-stories-topic', topic.id, topic.slug, ...topicRefs],
+      [PUBLIC_CACHE_TAGS.STORIES, PUBLIC_CACHE_TAGS.TOPICS, `topic:${topic.slug}`],
+      PUBLIC_CACHE_TTL_SECONDS,
     );
-
-    return {
-      data,
-      meta: { total: data.length, page: 1, pageSize: data.length },
-    };
   }
 
   async getPublicStoryBySlug(slug: string): Promise<Story | undefined> {
-    const story = await this.getStoryBySlug(slug);
-    if (!story || story.isTestArtifact) return undefined;
-    return isPubliclyPublished(storyPublicationContext(story)) ? story : undefined;
+    const loadPublicStory = async () => {
+      const story = await this.getStoryBySlug(slug);
+      if (!story || story.isTestArtifact) return undefined;
+      return isPubliclyPublished(storyPublicationContext(story)) ? story : undefined;
+    };
+
+    // Injected clients (tests and isolated callers) must not share production cache entries.
+    if (this.clientOverride) return loadPublicStory();
+
+    return withPublicCache(
+      loadPublicStory,
+      ['supabase-public-story-detail', slug],
+      [PUBLIC_CACHE_TAGS.STORIES, `story:${slug}`],
+      PUBLIC_CACHE_TTL_SECONDS,
+    );
   }
+
+
 }
 
 export type StorySummaryRow = Pick<
