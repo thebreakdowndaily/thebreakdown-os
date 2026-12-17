@@ -25,14 +25,29 @@ const mockState = vi.hoisted(() => ({
   topicRows: [] as Array<{ id: string; slug: string }>,
   topicError: null as { message: string } | null,
   unstableCacheCallError: null as Error | null,
+  unstableCacheCalls: [] as Array<{ keyParts: string[]; options: { revalidate?: number; tags?: string[] } }>,
+  unstableCacheEntries: new Map<string, unknown>(),
 }));
 
 vi.mock('next/cache', () => ({
   revalidatePath: mockState.revalidatePath,
   revalidateTag: mockState.revalidateTag,
-  unstable_cache: (fn: () => Promise<unknown>) => async () => {
-    if (mockState.unstableCacheCallError) throw mockState.unstableCacheCallError;
-    return fn();
+  unstable_cache: (
+    fn: () => Promise<unknown>,
+    keyParts: string[],
+    options: { revalidate?: number; tags?: string[] },
+  ) => {
+    mockState.unstableCacheCalls.push({ keyParts, options });
+    return async () => {
+      if (mockState.unstableCacheCallError) throw mockState.unstableCacheCallError;
+      const cacheKey = JSON.stringify(keyParts);
+      if (mockState.unstableCacheEntries.has(cacheKey)) {
+        return mockState.unstableCacheEntries.get(cacheKey);
+      }
+      const value = await fn();
+      mockState.unstableCacheEntries.set(cacheKey, value);
+      return value;
+    };
   },
 }));
 
@@ -106,6 +121,8 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     ];
     mockState.topicError = null;
     mockState.unstableCacheCallError = null;
+    mockState.unstableCacheCalls = [];
+    mockState.unstableCacheEntries.clear();
     mockState.rows = [
       {
         id: 'story-1',
@@ -410,4 +427,44 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(log).toHaveBeenCalled();
     log.mockRestore();
   });
+
+  it('11. Reuses one-hour tagged caches for public full, summary, and timeline story reads', async () => {
+    const repo = new SupabaseStoryRepository();
+
+    const fullFirst = await repo.getPublicStories({ page: 1, pageSize: 10 });
+    const fullSecond = await repo.getPublicStories({ page: 1, pageSize: 10 });
+    expect(fullSecond).toEqual(fullFirst);
+    expect(mockState.selectCalls).toHaveLength(1);
+    expect(mockState.selectCalls[0].columns).toBe('*');
+
+    const fullCache = mockState.unstableCacheCalls.find((call) =>
+      call.keyParts[0] === 'supabase-public-stories-full',
+    );
+    expect(fullCache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+    expect(fullCache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+
+    const summaryFirst = await repo.getPublicStorySummaries({ page: 1, pageSize: 10 });
+    const summarySecond = await repo.getPublicStorySummaries({ page: 1, pageSize: 10 });
+    expect(summarySecond).toEqual(summaryFirst);
+    expect(mockState.selectCalls).toHaveLength(2);
+    expect(mockState.selectCalls[1].columns).toBe(STORY_SUMMARY_COLUMNS);
+
+    const timelineFirst = await repo.getPublicStoryTimelines({ page: 1, pageSize: 10 });
+    const timelineSecond = await repo.getPublicStoryTimelines({ page: 1, pageSize: 10 });
+    expect(timelineSecond).toEqual(timelineFirst);
+    expect(mockState.selectCalls).toHaveLength(3);
+    expect(mockState.selectCalls[2].columns).toBe(
+      `${STORY_SUMMARY_COLUMNS}, timeline`,
+    );
+
+    for (const cacheKey of [
+      'supabase-public-story-summaries',
+      'supabase-public-story-timelines',
+    ]) {
+      const cache = mockState.unstableCacheCalls.find((call) => call.keyParts[0] === cacheKey);
+      expect(cache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+      expect(cache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+    }
+  });
+
 });
