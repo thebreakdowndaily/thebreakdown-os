@@ -41,6 +41,8 @@ Under Supabase Free-plan egress constraints, Cloudflare edge caching absorbs rep
 ### Rule 2 (Priority 2) — `tbos_allowlist_public_editorial_reads`
 
 Its expression independently excludes `Authorization`, `x-api-key`, `apikey`, all `Cookie` headers, and `search=`, `q=`, `preview=`, and `draft=` query parameters. This prevents this later rule from overriding an earlier bypass.
+
+Its expression independently excludes `Authorization`, `x-api-key`, `apikey`, all `Cookie` headers, and `search=`, `q=`, `preview=`, and `draft=` query parameters. This prevents this later rule from overriding an earlier bypass.
 - **Action:** `Eligible for cache` (`cache: true`, `edge_ttl.mode = "respect_origin"`, `browser_ttl.mode = "respect_origin"`, full query-string key, `serve_stale` enabled)
 - **Host Scope:** `thebreakdown.in` and `www.thebreakdown.in` only.
 - **Explicit Allowlist:**
