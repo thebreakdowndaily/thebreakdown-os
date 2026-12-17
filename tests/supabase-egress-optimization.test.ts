@@ -212,7 +212,10 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
 
     mockState.rows[0].status = 'published';
     mockState.rows[0].is_test_artifact = true;
-    expect(await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality')).toBeUndefined();
+    // Use a distinct cache key so this assertion exercises the published test-artifact row,
+    // rather than reusing the deliberately cached "draft not found" result above.
+    expect(await repo.getPublicStoryBySlug('test-artifact-story')).toBeUndefined();
+    expect(mockState.selectCalls).toHaveLength(2);
   });
 
   it('5. Summary projection achieves >80% byte payload reduction on canonical story records', () => {
