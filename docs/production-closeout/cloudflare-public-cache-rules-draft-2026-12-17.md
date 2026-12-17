@@ -16,7 +16,7 @@ Under Supabase Free-plan egress constraints, Cloudflare edge caching absorbs rep
 
 1. **Respect Origin TTLs Only (`edge_ttl.mode = "respect_origin"`):** Never override origin `Cache-Control`. Any origin response returning `private, no-cache, no-store, must-revalidate` (e.g., `/api/health`, `/api/stories?search=...`, `401`, `403`, `500`, `503`) is never cached at the Cloudflare edge.
 2. **Preserve Query-String Cache Keys:** Public list endpoints (`/api/stories?page=2&limit=20`, `/api/topics?limit=50`) include full query strings in the Cloudflare cache key so paginated/filtered slices never collide.
-3. **Top-Down Bypass Before Allowlist:** Rule 1 executes unconditionally before Rule 2.
+3. **Cloudflare last-match semantics:** Cache Rules are stackable; the last matching rule wins for conflicting settings. Rule 2 therefore repeats credential, cookie, and sensitive-query exclusions in its own expression. Bypass ordering alone is not a security boundary.
 
 ---
 
@@ -26,8 +26,8 @@ Under Supabase Free-plan egress constraints, Cloudflare edge caching absorbs rep
 - **Action:** `Bypass cache` (`cache: false`)
 - **Bypass Conditions:**
   - **Methods:** Anything other than `GET` or `HEAD`.
-  - **Auth Headers:** Any request carrying `Authorization` or `x-api-key`.
-  - **Sensitive Cookies:** Any cookie matching `sb-`, `next-auth`, `tb_`, `session`, `auth`, or `token`.
+  - **Auth Headers:** Any request carrying `Authorization`, `x-api-key`, or `apikey`.
+  - **Cookies:** Any request carrying a `Cookie` header is bypassed, not merely cookies with known prefixes.
   - **Sensitive Query Parameters:** `search=`, `q=`, `preview=`, or `draft=`.
   - **Private / Auth / Editorial / Health / Search APIs (exact or prefix `/<path>/`):**
     `/api/health`, `/api/auth`, `/api/editorial`, `/api/ai`, `/api/analytics`, `/api/checkout`, `/api/corrections`, `/api/data`, `/api/graph`, `/api/institution`, `/api/intelligence`, `/api/newsletter`, `/api/search`, `/api/statistics`, `/api/story`, `/api/up403`, `/api/v1/auth`, `/api/v1/analytics`, `/api/v1/datasets`, `/api/v1/editorial`, `/api/v1/media`, `/api/v1/search`, `/api/v2/*`
@@ -39,6 +39,8 @@ Under Supabase Free-plan egress constraints, Cloudflare edge caching absorbs rep
 - **Wirefilter Ceiling Check:** Splitting bypass across 1a + 1b keeps every rule well under Cloudflare's 4,096-character per-rule expression limit.
 
 ### Rule 2 (Priority 2) — `tbos_allowlist_public_editorial_reads`
+
+Its expression independently excludes `Authorization`, `x-api-key`, `apikey`, all `Cookie` headers, and `search=`, `q=`, `preview=`, and `draft=` query parameters. This prevents this later rule from overriding an earlier bypass.
 - **Action:** `Eligible for cache` (`cache: true`, `edge_ttl.mode = "respect_origin"`, `browser_ttl.mode = "respect_origin"`, full query-string key, `serve_stale` enabled)
 - **Host Scope:** `thebreakdown.in` and `www.thebreakdown.in` only.
 - **Explicit Allowlist:**
