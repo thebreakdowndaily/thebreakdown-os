@@ -1,9 +1,10 @@
 import type { NextRequest } from 'next/server';
 import { db, ok, notFound, serverError } from '@/lib/api-v2';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
@@ -11,7 +12,7 @@ export async function GET(
     const { data, error } = await db().from('topics').select('*').eq('slug', slug).single();
     if (error) throw error;
     if (!data) return notFound('Topic');
-    return ok(data);
+    return applyPublicApiCacheHeaders(request, ok(data));
   } catch (e) { return serverError(e); }
 }
 

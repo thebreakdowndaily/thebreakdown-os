@@ -3,22 +3,27 @@ import { SupabaseTopicRepository } from '@/services/repositories/supabase/topic'
 import type { Topic, APIResponse, APIListParams } from '@/types/canonical';
 import { syncTopic } from '@/lib/data-sync';
 import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { serverError } from '@/lib/api-v2';
 
 const repo = new SupabaseTopicRepository();
 
 export async function GET(request: NextRequest) {
-  const { searchParams } = new URL(request.url);
-  const parsedPage = searchParams.get('page') ? parseInt(searchParams.get('page')!, 10) : 1;
-  const parsedPageSize = searchParams.get('pageSize') ? parseInt(searchParams.get('pageSize')!, 10) : 50;
-  const params: APIListParams = {
-    page: Math.max(1, Number.isFinite(parsedPage) ? parsedPage : 1),
-    pageSize: Math.min(Math.max(1, Number.isFinite(parsedPageSize) ? parsedPageSize : 50), 100),
-    search: searchParams.get('search') || undefined,
-  };
+  try {
+    const { searchParams } = new URL(request.url);
+    const parsedPage = searchParams.get('page') ? parseInt(searchParams.get('page')!, 10) : 1;
+    const parsedPageSize = searchParams.get('pageSize') ? parseInt(searchParams.get('pageSize')!, 10) : 50;
+    const params: APIListParams = {
+      page: Math.max(1, Number.isFinite(parsedPage) ? parsedPage : 1),
+      pageSize: Math.min(Math.max(1, Number.isFinite(parsedPageSize) ? parsedPageSize : 50), 100),
+      search: searchParams.get('search') || undefined,
+    };
 
-  const result = await repo.getTopics(params);
-  const response = NextResponse.json(result);
-  return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
+    const result = await repo.getTopics(params);
+    const response = NextResponse.json(result);
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !params.search });
+  } catch (e) {
+    return serverError(e);
+  }
 }
 
 export async function POST(request: NextRequest) {

@@ -62,6 +62,7 @@ const QUOTA_ERROR_CODES = new Set(['exceed_egress_quota', 'quota_restricted']);
 const RATE_LIMIT_ERROR_CODES = new Set(['over_request_rate_limit', 'rate_limit_exceeded', 'too_many_requests']);
 const PERMANENT_JS_ERROR_NAMES = new Set(['SyntaxError', 'ReferenceError', 'RangeError', 'EvalError', 'URIError']);
 const TIMEOUT_ERROR_NAMES = new Set(['AbortError', 'TimeoutError', 'FetchError']);
+const TRANSIENT_GATEWAY_STATUSES = new Set([502, 503, 504, 520, 521, 522, 523, 524]);
 
 interface InspectedErrorFields {
   statuses: number[];
@@ -214,15 +215,17 @@ export function classifySupabaseError(err: unknown): SupabaseErrorClassification
     };
   }
 
-  // 7. HTTP 5xx upstream gateway/server failures
-  const status5xx = statuses.find((s) => s >= 500 && s <= 599);
-  if (status5xx !== undefined) {
+  // 7. Upstream gateway/service-unavailable 5xx failures (502, 503, 504, Cloudflare 520-524).
+  // Deliberately excludes bare HTTP 500, which commonly indicates an application/SQL/trigger bug
+  // unless paired with an explicit PG connection SQLSTATE or network failure checked below.
+  const transientGatewayStatus = statuses.find((s) => TRANSIENT_GATEWAY_STATUSES.has(s));
+  if (transientGatewayStatus !== undefined) {
     return {
       transient: true,
       quotaRestricted: false,
       rateLimited: false,
       retryable: true,
-      reason: `http_${status5xx}_upstream_error`,
+      reason: `http_${transientGatewayStatus}_upstream_error`,
     };
   }
   if (
@@ -230,7 +233,7 @@ export function classifySupabaseError(err: unknown): SupabaseErrorClassification
     codes.length === 0 &&
     messages.some(
       (m) =>
-        /^(?:50[0234]|52[0-4])\b.*(?:internal server error|bad gateway|service unavailable|gateway time-?out)?$/i.test(
+        /^(?:50[234]|52[0-4])\b.*(?:bad gateway|service unavailable|gateway time-?out)?$/i.test(
           m,
         ) || /^(?:service unavailable|bad gateway|gateway time-?out)$/i.test(m),
     )
@@ -290,6 +293,17 @@ export function classifySupabaseError(err: unknown): SupabaseErrorClassification
     };
   }
 
+  // Fail closed on bare HTTP 500 internal server errors when no transient infra/PG signal exists
+  if (statuses.includes(500)) {
+    return {
+      transient: false,
+      quotaRestricted: false,
+      rateLimited: false,
+      retryable: false,
+      reason: 'http_500_internal_error',
+    };
+  }
+
   // 10. Default fail closed for everything else
   return {
     transient: false,
@@ -324,6 +338,7 @@ export type CircuitState = 'closed' | 'open' | 'half_open';
 
 export interface CircuitSnapshot {
   state: CircuitState;
+  epoch: number;
   failures: number;
   quotaFailures: number;
   reason: string | null;
@@ -332,23 +347,39 @@ export interface CircuitSnapshot {
   quotaResetAtMs: number | null;
 }
 
-function parseConfiguredQuotaResetAtMs(): number | null {
-  const raw = process.env.SUPABASE_QUOTA_RESET_AT;
-  if (!raw) return null;
-  const parsed = Date.parse(raw);
-  return Number.isFinite(parsed) ? parsed : null;
+const STRICT_ISO_DATETIME_RE =
+  /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:\d{2})$/;
+
+function parseResetTimestamp(input: Date | number | string | null | undefined, nowMs: number): number | null {
+  if (input === null || input === undefined) return null;
+  let ms: number;
+  if (typeof input === 'number') {
+    ms = input;
+  } else if (input instanceof Date) {
+    ms = input.getTime();
+  } else if (typeof input === 'string') {
+    const trimmed = input.trim();
+    if (!STRICT_ISO_DATETIME_RE.test(trimmed)) return null;
+    ms = Date.parse(trimmed);
+  } else {
+    return null;
+  }
+  if (!Number.isFinite(ms) || ms <= 0 || ms <= nowMs) {
+    return null;
+  }
+  return ms;
+}
+
+function parseConfiguredQuotaResetAtMs(nowMs: number = Date.now()): number | null {
+  return parseResetTimestamp(process.env.SUPABASE_QUOTA_RESET_AT, nowMs);
 }
 
 /**
  * In-process circuit breaker protecting Supabase Free-tier quotas against
  * retry amplification during HTTP 402 `exceed_egress_quota` or 5xx outages.
  *
- * For HTTP 402 (monthly org egress lock):
- *   - Never retries automatically.
- *   - Opens immediately with progressively increasing cooldown (`1m -> 2m -> 4m -> ... -> 60m`)
- *     and +/- jitter to prevent synchronized thundering-herd probes across serverless isolates.
- *   - Allows exactly one half-open recovery probe per runtime instance after cooldown
- *     (or immediately when a verified `quotaResetAtMs` cycle boundary passes).
+ * Scope: Coordinates requests per Node/Edge runtime instance ONLY (process/isolate-local).
+ * Zero shared state across serverless isolates; zero paid Redis/KV required.
  */
 export class DbCircuitBreaker {
   private readonly quotaCooldownMs: number;
@@ -361,6 +392,7 @@ export class DbCircuitBreaker {
   private readonly random: () => number;
 
   private state: CircuitState = 'closed';
+  private epoch = 0;
   private failures = 0;
   private quotaFailures = 0;
   private openedAt = 0;
@@ -370,30 +402,31 @@ export class DbCircuitBreaker {
   private halfOpenProbeInFlight = false;
 
   constructor(options: DbCircuitBreakerOptions = {}) {
-    this.quotaCooldownMs = options.quotaCooldownMs ?? 60_000;
+    this.quotaCooldownMs = Math.max(1, options.quotaCooldownMs ?? 60_000);
     this.maxQuotaCooldownMs = Math.max(this.quotaCooldownMs, options.maxQuotaCooldownMs ?? 3_600_000);
-    this.transientCooldownMs = options.transientCooldownMs ?? 15_000;
+    this.transientCooldownMs = Math.max(1, options.transientCooldownMs ?? 15_000);
     this.maxCooldownMs = Math.max(this.transientCooldownMs, options.maxCooldownMs ?? 120_000);
-    this.transientFailureThreshold = options.transientFailureThreshold ?? 3;
+    this.transientFailureThreshold = Math.max(1, options.transientFailureThreshold ?? 3);
     this.cooldownJitterRatio = Math.max(0, Math.min(0.5, options.cooldownJitterRatio ?? 0.15));
-    this.quotaResetAtMs =
-      options.quotaResetAtMs !== undefined ? options.quotaResetAtMs : parseConfiguredQuotaResetAtMs();
     this.now = options.now ?? (() => Date.now());
     this.random = options.random ?? Math.random;
+    this.quotaResetAtMs =
+      options.quotaResetAtMs !== undefined
+        ? parseResetTimestamp(options.quotaResetAtMs, this.now())
+        : parseConfiguredQuotaResetAtMs(this.now());
   }
 
   setQuotaResetAt(resetAt: Date | number | string | null): void {
-    if (resetAt === null) {
-      this.quotaResetAtMs = null;
-      return;
-    }
-    const ms =
-      typeof resetAt === 'number'
-        ? resetAt
-        : resetAt instanceof Date
-          ? resetAt.getTime()
-          : Date.parse(resetAt);
-    this.quotaResetAtMs = Number.isFinite(ms) ? ms : null;
+    this.quotaResetAtMs = parseResetTimestamp(resetAt, this.now());
+  }
+
+  getEpoch(): number {
+    return this.epoch;
+  }
+
+  beginAttempt(): { allowed: boolean; epoch: number } {
+    const allowed = this.canExecute();
+    return { allowed, epoch: this.epoch };
   }
 
   canExecute(): boolean {
@@ -409,6 +442,7 @@ export class DbCircuitBreaker {
         if (billingCycleResetCrossed) {
           this.quotaResetAtMs = null;
         }
+        this.epoch += 1;
         this.state = 'half_open';
         this.halfOpenProbeInFlight = true;
         return true;
@@ -423,7 +457,13 @@ export class DbCircuitBreaker {
     return false;
   }
 
-  recordSuccess(): void {
+  recordSuccess(expectedEpoch?: number): void {
+    if (expectedEpoch !== undefined && expectedEpoch !== this.epoch) {
+      return;
+    }
+    if (this.state !== 'closed' || this.failures > 0 || this.quotaFailures > 0 || this.halfOpenProbeInFlight) {
+      this.epoch += 1;
+    }
     this.state = 'closed';
     this.failures = 0;
     this.quotaFailures = 0;
@@ -433,13 +473,18 @@ export class DbCircuitBreaker {
     this.halfOpenProbeInFlight = false;
   }
 
-  recordFailure(err: unknown): { opened: boolean; quotaRestricted: boolean; reason: string } {
+  recordFailure(err: unknown, expectedEpoch?: number): { opened: boolean; quotaRestricted: boolean; reason: string } {
+    if (expectedEpoch !== undefined && expectedEpoch !== this.epoch && this.state === 'open') {
+      const classification = classifySupabaseError(err);
+      return { opened: false, quotaRestricted: classification.quotaRestricted, reason: classification.reason };
+    }
     this.halfOpenProbeInFlight = false;
     const classification = classifySupabaseError(err);
 
     // Do not trip the DB availability breaker for caller bugs or auth denials (400/401/403).
     if (!classification.transient) {
       if (this.state === 'half_open') {
+        this.epoch += 1;
         this.state = 'closed';
       }
       return { opened: false, quotaRestricted: false, reason: classification.reason };
@@ -450,6 +495,7 @@ export class DbCircuitBreaker {
 
     if (classification.quotaRestricted) {
       this.quotaFailures += 1;
+      this.epoch += 1;
       this.state = 'open';
       this.openedAt = this.now();
       const rawCooldown = Math.min(
@@ -460,15 +506,16 @@ export class DbCircuitBreaker {
         this.cooldownJitterRatio === 0
           ? 1
           : 1 - this.cooldownJitterRatio + Math.max(0, Math.min(1, this.random())) * (2 * this.cooldownJitterRatio);
-      this.activeCooldownMs = Math.min(this.maxQuotaCooldownMs, Math.round(rawCooldown * jitterFactor));
+      this.activeCooldownMs = Math.max(0, Math.min(this.maxQuotaCooldownMs, Math.round(rawCooldown * jitterFactor)));
       return { opened: true, quotaRestricted: true, reason: classification.reason };
     }
 
     if (this.state === 'half_open' || this.failures >= this.transientFailureThreshold) {
+      this.epoch += 1;
       this.state = 'open';
       this.openedAt = this.now();
       const exponent = Math.max(0, this.failures - this.transientFailureThreshold);
-      this.activeCooldownMs = Math.min(this.maxCooldownMs, this.transientCooldownMs * 2 ** exponent);
+      this.activeCooldownMs = Math.max(0, Math.min(this.maxCooldownMs, this.transientCooldownMs * 2 ** exponent));
       return { opened: true, quotaRestricted: false, reason: classification.reason };
     }
 
@@ -480,6 +527,7 @@ export class DbCircuitBreaker {
       this.state === 'open' ? Math.max(0, this.activeCooldownMs - (this.now() - this.openedAt)) : 0;
     return {
       state: this.state,
+      epoch: this.epoch,
       failures: this.failures,
       quotaFailures: this.quotaFailures,
       reason: this.lastReason,
@@ -491,7 +539,7 @@ export class DbCircuitBreaker {
 
   reset(): void {
     this.recordSuccess();
-    this.quotaResetAtMs = parseConfiguredQuotaResetAtMs();
+    this.quotaResetAtMs = parseConfiguredQuotaResetAtMs(this.now());
   }
 }
 
@@ -530,9 +578,14 @@ export async function withBoundedBackoff<T>(
   const sleep = options.sleep ?? defaultSleep;
   const random = options.random ?? Math.random;
 
-  if (breaker && !breaker.canExecute()) {
-    const snap = breaker.getState();
-    throw new CircuitBreakerOpenError(snap.reason ?? 'open', snap.remainingCooldownMs);
+  let attemptEpoch: number | undefined;
+  if (breaker) {
+    const attempt = breaker.beginAttempt();
+    if (!attempt.allowed) {
+      const snap = breaker.getState();
+      throw new CircuitBreakerOpenError(snap.reason ?? 'open', snap.remainingCooldownMs);
+    }
+    attemptEpoch = attempt.epoch;
   }
 
   let attempt = 0;
@@ -540,10 +593,10 @@ export async function withBoundedBackoff<T>(
     attempt += 1;
     try {
       const value = await fn();
-      breaker?.recordSuccess();
+      breaker?.recordSuccess(attemptEpoch);
       return value;
     } catch (err) {
-      breaker?.recordFailure(err);
+      breaker?.recordFailure(err, attemptEpoch);
       const classification = classifySupabaseError(err);
       if (!classification.retryable || attempt >= maxAttempts) {
         throw err;
@@ -552,6 +605,14 @@ export async function withBoundedBackoff<T>(
       const delayMs = Math.floor(Math.max(0, Math.min(1, random())) * cap);
       if (delayMs > 0) {
         await sleep(delayMs);
+      }
+      if (breaker) {
+        const nextAttempt = breaker.beginAttempt();
+        if (!nextAttempt.allowed) {
+          const snap = breaker.getState();
+          throw new CircuitBreakerOpenError(snap.reason ?? 'open', snap.remainingCooldownMs);
+        }
+        attemptEpoch = nextAttempt.epoch;
       }
     }
   }

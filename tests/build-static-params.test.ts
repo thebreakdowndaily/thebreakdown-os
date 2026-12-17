@@ -208,4 +208,31 @@ describe('safeBuildStaticParams & classifyBuildStaticParamsError', () => {
       }),
     ).rejects.toThrow('exceed_egress_quota');
   });
+
+  it('11. fails closed on bare HTTP 500 application/SQL internal errors while allowing 502/504 gateway fallbacks', async () => {
+    process.env.DATA_PROVIDER = 'supabase';
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const app500 = { status: 500, message: 'Internal Server Error' };
+    expect(classifyBuildStaticParamsError(app500)).toEqual({
+      transient: false,
+      reason: 'http_500_internal_error',
+    });
+    await expect(
+      safeBuildStaticParams('/entity/[slug]', async () => {
+        throw app500;
+      }),
+    ).rejects.toBe(app500);
+
+    await expect(
+      safeBuildStaticParams('/entity/[slug]', async () => {
+        throw { status: 502, message: 'Bad Gateway' };
+      }),
+    ).resolves.toEqual([]);
+    await expect(
+      safeBuildStaticParams('/topic/[slug]', async () => {
+        throw { status: 504, message: 'Gateway Timeout' };
+      }),
+    ).resolves.toEqual([]);
+  });
 });

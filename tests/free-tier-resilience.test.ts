@@ -247,6 +247,8 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       );
       expect(quotaResp.status).toBe(503);
       expect(quotaResp.headers.get('Retry-After')).toBe('60');
+      expect(quotaResp.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_HEADER);
+      expect(quotaResp.headers.get('Vary')).toBe('Cookie, Authorization, x-api-key');
       const quotaJson = await quotaResp.json();
       expect(quotaJson).toEqual({
         error: 'Database quota temporarily restricted',
@@ -255,6 +257,8 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
 
       const bugResp = serverError(new Error('select * from internal_secret_table failed'));
       expect(bugResp.status).toBe(500);
+      expect(bugResp.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_HEADER);
+      expect(bugResp.headers.get('Vary')).toBe('Cookie, Authorization, x-api-key');
       const bugJson = await bugResp.json();
       expect(bugJson).toEqual({ error: 'Internal server error' });
       expect(bugJson.details).toBeUndefined();
@@ -334,6 +338,51 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       expect(breaker.getState().state).toBe('closed');
       expect(breaker.getState().failures).toBe(0);
       expect(breaker.getState().quotaFailures).toBe(0);
+    });
+
+    it('prevents concurrent stale requests from overwriting a newer open 402 epoch and rejects malformed reset timestamps', async () => {
+      let nowMs = 5_000_000;
+      const breaker = new DbCircuitBreaker({
+        quotaCooldownMs: 10_000,
+        maxQuotaCooldownMs: 60_000,
+        cooldownJitterRatio: 0.15,
+        now: () => nowMs,
+        random: () => 0,
+      });
+
+      // Malformed / past reset dates fail safely without arming early reset
+      breaker.setQuotaResetAt('not-a-valid-iso-date');
+      expect(breaker.getState().quotaResetAtMs).toBeNull();
+      breaker.setQuotaResetAt(nowMs - 1_000);
+      expect(breaker.getState().quotaResetAtMs).toBeNull();
+      breaker.setQuotaResetAt(-500);
+      expect(breaker.getState().quotaResetAtMs).toBeNull();
+
+      // Concurrent Request A enters during closed epoch 0
+      const reqA = breaker.beginAttempt();
+      expect(reqA).toEqual({ allowed: true, epoch: 0 });
+
+      // Concurrent Request B trips 402 opening the breaker at epoch 1 with non-negative bounded jitter
+      const err402 = Object.assign(new Error('exceed_egress_quota'), { status: 402 });
+      breaker.recordFailure(err402, reqA.epoch);
+      expect(breaker.getState().state).toBe('open');
+      expect(breaker.getState().epoch).toBe(1);
+      expect(breaker.getState().remainingCooldownMs).toBeGreaterThanOrEqual(8_500);
+      expect(breaker.getState().remainingCooldownMs).toBeLessThanOrEqual(11_500);
+
+      // Stale Request A later succeeds and calls recordSuccess(0) -> MUST NOT close open epoch 1
+      breaker.recordSuccess(reqA.epoch);
+      expect(breaker.getState().state).toBe('open');
+      expect(breaker.getState().epoch).toBe(1);
+
+      // Bare HTTP 500 app error does not trigger transient classification or retry
+      expect(classifySupabaseError({ status: 500, message: 'Internal Server Error' })).toEqual({
+        transient: false,
+        quotaRestricted: false,
+        rateLimited: false,
+        retryable: false,
+        reason: 'http_500_internal_error',
+      });
     });
   });
 

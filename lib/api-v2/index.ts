@@ -3,6 +3,7 @@
 import { NextResponse } from 'next/server';
 import { getSupabaseClient } from '@/supabase/client';
 import { classifySupabaseError } from '@/lib/resilience/db-circuit-breaker';
+import { PRIVATE_NO_STORE_HEADER } from '@/lib/infrastructure/cache-policy';
 
 export type { NextRequest } from 'next/server';
 
@@ -51,10 +52,23 @@ export function serverError(error: unknown) {
       },
       {
         status: 503,
-        headers: { 'Retry-After': '60' },
+        headers: {
+          'Retry-After': '60',
+          'Cache-Control': PRIVATE_NO_STORE_HEADER,
+          Vary: 'Cookie, Authorization, x-api-key',
+        },
       },
     );
   }
 
-  return NextResponse.json({ error: 'Internal server error' }, { status: 500 });
+  return NextResponse.json(
+    { error: 'Internal server error' },
+    {
+      status: 500,
+      headers: {
+        'Cache-Control': PRIVATE_NO_STORE_HEADER,
+        Vary: 'Cookie, Authorization, x-api-key',
+      },
+    },
+  );
 }
