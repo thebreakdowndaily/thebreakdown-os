@@ -44,7 +44,7 @@ describe('API RBAC Enforcement & Feed/Sitemap Quota Resilience', () => {
       const invalidKey = await handler(
         new NextRequest('https://thebreakdown.in/api/test', {
           method: 'POST',
-          headers: { 'x-api-key': 'tb_live_invalid_bogus_key_12345' },
+          headers: { 'x-api-key': 'not-a-valid-token-value' },
           body: '{}',
         }),
       );
