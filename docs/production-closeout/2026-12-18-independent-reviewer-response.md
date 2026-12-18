@@ -1,0 +1,86 @@
+# The Breakdown OS — Independent Technical Reviewer Remediation Response (PR #194)
+
+**Date:** 2026-12-18  
+**Branch:** `fix/production-closeout-20261216` (`C:/newsjack-content/tbos-production-closeout`)  
+**Reviewed PR Head:** `070874755792632b90b4acaf19441510a4742831`  
+**Local Remediation Commit:** `65fd00173dfd2debcc046ec6b4f5e749766437df`  
+**Constraints Preserved:** `DRY_RUN=true`; zero pushes, merges, deployments, remote migrations, Cloudflare edits, Render changes, or live publishing activations executed.
+
+---
+
+## 1. Changed-File List (Commit `65fd0017` + Docs Tip)
+
+| File | Finding | Scope |
+|---|---|---|
+| `lib/editorial/gsr-governance.ts` | 1, 2, 3 | Added `Phase6MachineEvidenceRecord`, `computePhase6MachineOutputDigest`, `createPhase6MachineEvidence`, `verifyPhase6MachineEvidence` (`PHASE6_MACHINE_RULESET_VERSION = 'phase6-density-v1'`, 30-day max age), removed hardcoded `automatedDensityPassed = true`, enforced Phase 1 normalized `disciplineOrPerspective` diversity (>= 2 experts, >= 2 distinct perspectives), added full 7-phase `PHASE_CHECKLIST_CRITERIA` (`1.1`–`7.10`), `buildPassingChecklistResponses`, `validatePhaseCriteriaResponses`, `validateConflictOfInterestDeclaration`, and publication-time COI & checklist validation inside `evaluateAuthenticatedGsrQuorum()` |
+| `services/editorial/gsr-ledger.service.ts` | 1, 2, 3 | Added `getLatestPhase6MachineEvidence` and `recordPhase6MachineEvidence` backed by existing `newsroom.story_production_runs.gate_preview.phase6MachineEvidence` (no invented tables), enforced `disciplineOrPerspective` when registering `external_expert` profiles, enforced checklist & COI validation + COI assignment revocation in `submitReviewDecision()`, and removed `automatedDensityPassed = true` from `evaluateStoryQuorum()` and `verifyStoryForPublication()` |
+| `services/editorial/schedule.ts` | 4 | Added `ScheduleClaimOwnershipError`, unique per-attempt `__claim:<uuid>` fence in `block_reason`, `updateOwnedScheduleRow()` asserting `.eq('id', scheduleId).eq('status', 'in_progress').eq('block_reason', ownedFence).select('id').maybeSingle()`, pre-publish ownership re-verification prior to `repo.saveStory()`, clearing `block_reason` on completion/stale recovery, and conservative `ownedClaimFence` gating so ambiguous claim errors never reset another worker's active claim |
+| `features/rate-limiting/limiter.ts` | 5 | Blocked `MemoryRateLimitStore` fallback on all `failClosed: true` tiers (even when wired as fallback behind Postgres) and refused per-instance memory primary counters across distributed/production runtimes while preserving graceful degradation strictly for `public_api` / `unlimited` |
+| `features/rate-limiting/stores/postgres-store.ts` | 5 | Preserved numeric `status`/`statusCode` and string `code` directly on thrown `PostgresRateLimitStore` errors (alongside `{ cause }`) |
+| `lib/infrastructure/cache-policy.ts` | 6 | Replaced `SENSITIVE_COOKIE_PREFIX_RE` allow-by-omission check in `requestHasCredentials()` so any non-empty `Cookie`, `Authorization`, or `x-api-key` header forces `Cache-Control: private, no-cache, no-store, must-revalidate` and `Vary: Cookie, Authorization, x-api-key` |
+| `tests/editorial/gsr-governance.test.ts` | 1, 2, 3 | Updated fixtures and added unit/quorum tests for missing/stale/mismatched/tampered Phase 6 machine evidence + human editor requirement, missing/duplicate perspectives and duplicate users in Phase 1, and incomplete criteria + unresolved COI exclusion |
+| `tests/editorial/gsr-ledger-service.test.ts` | 1, 2, 3 | Updated GSR ledger service/API handler fixtures and added regression tests for `422` expert missing perspective, `422` incomplete criteria, `422` missing negative-response explanation, `422` conflicted pass rejection, COI assignment revocation, and stale Phase 6 machine evidence |
+| `tests/scheduled-publish-polling-resilience.test.ts` | 4 | Added two-worker regression tests for ambiguous `503` claim failure leaving another worker's active claim untouched, plus stale-worker fence loss before `repo.saveStory()` preventing duplicate story mutations |
+| `tests/free-tier-resilience.test.ts` | 5, 6 | Added HTTP `402` regression test across all 8 `failClosed` tiers (`auth`, `ai`, `intelligence`, `export`, `search`, `mutation`, `checkout`, `standard_api`) + `public_api` graceful degradation, and arbitrary/unrecognized `Cookie` isolation tests |
+| `tests/image-intelligence/public-story-image-approval.test.ts` | 4 | Updated static source assertion for the fenced `block_reason: claimFence` atomic `in_progress` claim transition |
+| `docs/production-closeout/2026-12-18-independent-reviewer-response.md` | All | This remediation response |
+
+---
+
+## 2. Root-Cause Explanation & Remediation Per Finding
+
+### Finding 1 — GSR Phase 6 Machine Evidence
+- **Root cause:** `evaluateAuthenticatedGsrQuorum()` defaulted `automatedDensityPassed = true`, and both `GsrLedgerService.evaluateStoryQuorum()` and `GsrLedgerService.verifyStoryForPublication()` hardcoded `automatedDensityPassed = true`. Phase 6 therefore checked only whether an authenticated `editor` submitted a pass event, with zero verification of objective machine density execution, ruleset version, story version/fingerprint currency, or output integrity.
+- **Fix:** Using the existing reconciled `newsroom.story_production_runs` schema (`20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql`, field `gate_preview.phase6MachineEvidence`) without inventing an unmigrated table, implemented `Phase6MachineEvidenceRecord` binding `jobRunId`, `storyId`, `storyVersion`, `contentFingerprint`, `rulesetVersion` (`phase6-density-v1`), `executedAt`, `passed`, `metrics`, and SHA-256 `outputDigest`. Both `GsrLedgerService.verifyStoryForPublication()` and `evaluateStoryQuorum()` now load and cryptographically verify machine evidence via `verifyPhase6MachineEvidence()`, failing closed on missing, stale (`> 30d` or future), mismatched fingerprint/version/ruleset, failed, or digest-tampered evidence while keeping authenticated human `editor` approval mandatory.
+
+### Finding 2 — GSR Phase 1 Expert Diversity
+- **Root cause:** Phase 1 checked only `distinct reviewerUserId >= 2` across `external_expert` events. Two experts with identical disciplinary background or blank `disciplineOrPerspective` satisfied quorum, contradicting Editorial Constitution Article XI ("Minimum 2 experts from different disciplinary or interpretive perspectives").
+- **Fix:** Enforced non-blank `disciplineOrPerspective` at `GsrLedgerService.approveOrRegisterProfile()` (`422`) and `validateReviewerSubmissionEligibility()`. Normalized perspectives in `evaluateAuthenticatedGsrQuorum()` (`trim().toLowerCase().replace(/\s+/g, ' ')`) and required **both** `>= 2` distinct authenticated `reviewerUserId`s **and** `>= 2` distinct normalized perspectives while preserving author-independence exclusion.
+
+### Finding 3 — Review Criteria & Conflicts of Interest
+- **Root cause:** `GsrLedgerService.submitReviewDecision()` accepted arbitrary single-item arrays (e.g., `[{ id: '1.1', passed: true }]`) on passing decisions without verifying checklist completeness or negative explanations, `evaluateAuthenticatedGsrQuorum()` did not inspect `criteriaResponses` at publication time, and `conflictOfInterestDeclared: true` was stored on events without affecting approval eligibility or quorum validity.
+- **Fix:** Defined canonical `PHASE_CHECKLIST_CRITERIA` across Phases 1–7 (`1.1`–`1.8`, `2.1`–`2.6`, `3.1`–`3.10`, `4.1`–`4.12`, `5.1`–`5.12`, `6.1`–`6.12`, `7.1`–`7.10`) aligned with `docs/editorial/editorial-review-checklist.md`. Added `validatePhaseCriteriaResponses()` (unknown/duplicate ID rejection, mandatory `notes` on `passed: false`, full checklist completeness + all `passed: true` required for `decision: 'pass'`) and `validateConflictOfInterestDeclaration()` (COI requires explanatory notes, rejects `decision: 'pass'`, revokes conflicted assignment on escalation). Both validations execute on submission (`422`) AND again during `evaluateAuthenticatedGsrQuorum()` so any unresolved COI event or incomplete checklist blocks publication quorum fail-closed.
+
+### Finding 4 — Scheduler Claim Ownership (`services/editorial/schedule.ts`)
+- **Root cause:** Claims transitioned rows to `status: 'in_progress'` without an ownership token, and outer error handling reset `.eq('id', scheduleId).eq('status', 'in_progress')` unconditionally even when the initial claim update failed ambiguously (e.g., gateway `503`/timeout while another worker won the lock). Subsequent publish/block transitions also did not prove the worker still owned the claim before mutating `stories` or `editorial_schedule`.
+- **Fix:** Generated a per-attempt unique token `claimFence = __claim:${crypto.randomUUID()}` persisted in existing `editorial_schedule.block_reason` on `in_progress` claim (compatible with `014_editorial_calendar.sql` without requiring an unapplied remote schema change) and echoed via `.select('id, status, block_reason').single()`. Tracked `ownedClaimFence` strictly on verified claim success, gated every follow-up write and pre-save re-verification through `updateOwnedScheduleRow()` asserting `.eq('status', 'in_progress').eq('block_reason', ownedFence).select('id').maybeSingle()` (`ScheduleClaimOwnershipError` if lost), cleared `block_reason` on completion and stale-claim recovery, and left entries untouched on ambiguous errors so active claims owned by other workers are never clobbered.
+
+### Finding 5 — Distributed Rate Limiting (`features/rate-limiting/limiter.ts`)
+- **Root cause:** When `PostgresRateLimitStore` was paired with `MemoryRateLimitStore` fallback (`hasServerSupabaseConfig()`), `executeFallbackOrFail()` ran `this.fallbackStore.increment(...)` before checking `policy.failClosed`. Under Supabase HTTP `402` or circuit-breaker open state, sensitive tiers (`auth`, `ai`, `checkout`, `mutation`, `standard_api`, `export`, `search`, `intelligence`) silently degraded to per-instance memory counters instead of failing closed.
+- **Fix:** Refused `MemoryRateLimitStore` fallback whenever `policy.failClosed === true` and enforced fail-closed denial across production/distributed runtimes if primary store is `memory`. Preserved graceful degradation solely for `public_api` / `unlimited`. Preserved HTTP `status`/`statusCode`/`code` directly on `PostgresRateLimitStore` errors.
+
+### Finding 6 — Cache Credential Isolation (`lib/infrastructure/cache-policy.ts`)
+- **Root cause:** `requestHasCredentials()` matched `Cookie` names only against `SENSITIVE_COOKIE_PREFIX_RE`, allowing arbitrary or unrecognized cookie names (e.g. `custom_session_id`, `__Secure-sid`) on `/api/...` routes to receive `public, s-maxage=...` CDN cache headers.
+- **Fix:** Updated `requestHasCredentials()` to treat **any** non-empty `Cookie` header (alongside non-empty `Authorization` and `x-api-key`) as credentialed, forcing `Cache-Control: private, no-cache, no-store, must-revalidate` and `Vary: Cookie, Authorization, x-api-key` while keeping anonymous cacheability intact.
+
+---
+
+## 3. Verification Results & Baseline Comparison
+
+All checks below ran **after final code and test edits** on branch `fix/production-closeout-20261216`:
+
+| Check | Outcome | Details |
+|---|---|---|
+| Targeted Vitest (9 files) | **PASSED** (`106/106` tests) | `gsr-governance` (9), `gsr-ledger-service` (12), `gold-standard-review-integrity` (15), `scheduled-publish-polling-resilience` (11), `scheduled-publish-dispatch` (16), `free-tier-resilience` (16), `supabase-egress-optimization` (14), `supabase-server-credentials` (9), `api-rbac-and-feed-resilience` (4) |
+| `npm run check:type` | **PASSED** (exit `0`) | Zero TypeScript errors |
+| `npm run check:lint` | **PASSED** (exit `0`) | `0` errors (`514` pre-existing warnings) |
+| `npm run test:security` | **PASSED** (exit `0`) | `39/39` migrations, auth/redirect, `75` RLS checks, `30` API security, `intel-auth`, `78` SEC-003 RPC checks passed |
+| `npm run test` | **PASSED** (exit `0`) | All `35` core `npx tsx` test scripts passed (after `public-story-image-approval.test.ts` update) |
+| `npm run build:scheduled-worker` | **PASSED** (exit `0`) | `workers/scheduled-publish/dist/index.js` (`23.0kb`) |
+| `npm run build` | **PASSED** (exit `0`) | Next.js `15.5.31` build & `1,104` static pages |
+| `npm run test:vitest` | **160 passed, 5 failed, 1 skipped (166 files); 1,657 passed, 12 failed, 5 skipped (1,674 tests)** | Exact same 12 failures across the same 5 baseline files verified on `882a3510` / `07087475` (`cloudflare-cache-rules-draft` [1], `editorial-remediation-quality` [2], `phase2b1-reconciliation` [4], `story-image-context-gate` [3], `image-contract-regression` [2]); `0` new failures |
+
+---
+
+## 4. Remaining Risks & Operational Dependencies
+
+1. **Remote Supabase schema migrations unapplied:** `20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` (creating `newsroom.story_production_runs`) and `20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` (creating `newsroom.gsr_*`) are not yet applied remotely; Supabase publication paths remain fail-closed (`503 RELEASE_BLOCKER_GSR_SCHEMA_MISSING`) until explicitly applied and verified.
+2. **Schedule claim token storage trade-off:** Using `editorial_schedule.block_reason` (`__claim:<uuid>`) avoids an unapplied DDL dependency before remote deployment, assuming manual operators do not rely on preserving `block_reason` on `ready`/`validated` entries while actively in-flight; a dedicated `claim_token UUID` column should follow once remote migration sequencing resumes.
+3. **Isolate-local breaker & rate-limit unavailability:** `DbCircuitBreaker` coordinates per serverless isolate (not cluster-wide); under HTTP `402` from Supabase without Redis (`UPSTASH_REDIS_*`) configured, all sensitive `failClosed` rate-limit tiers intentionally return `allowed: false` (denying auth/mutations/checkout/AI cleanly) until `402` clears or Redis is provisioned.
+4. **Pending external owner actions:** Retiring the off-repo Render `publish_at` poller (`74.220.49.18`), clearing Supabase `402 exceed_egress_quota`, independent human PR #194 review/merge/deploy, Cloudflare cache ruleset fix (`cloudflare-cache-rules-draft.test.ts`), and verifying with `DRY_RUN=true` before any release toggle.
+
+---
+
+## 5. Independent-Review Response Summary
+
+All six findings raised against commit `07087475` are remediated and regression-tested locally in commit `65fd0017` (plus this report commit) on `fix/production-closeout-20261216`. No changes were pushed, merged, or deployed, no remote database schemas or Cloudflare/Render configs were altered, and `DRY_RUN=true` remains enforced.
