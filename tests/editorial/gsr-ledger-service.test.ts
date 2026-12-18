@@ -19,6 +19,7 @@ import {
 } from '@/services/editorial/gsr-ledger.service';
 import {
   handleGsrAssignmentsPost,
+  handleGsrEventAdjudicatePost,
   handleGsrEventsPost,
   handleGsrProfilesPost,
   handleGsrStatusGet,
@@ -81,7 +82,11 @@ function makeStoryRepo(story: Story): StoryService {
   } as unknown as StoryService;
 }
 
-async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: Story) {
+async function completeFullAuthenticatedQuorum(
+  ledger: GsrLedgerService,
+  story: Story,
+  repo?: InMemoryGsrLedgerRepository,
+) {
   const managingEditor = makePrincipal('user-me-1', 'managing_editor');
   const reviewerSpecs = [
     { userId: 'u-exp-1', type: 'external_expert' as const, phase: 1 as ReviewPhaseId, perspective: 'Fiscal Policy Analysis' },
@@ -96,6 +101,21 @@ async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: 
     { userId: 'u-den-1', type: 'editor' as const, phase: 6 as ReviewPhaseId },
     { userId: 'u-eic-1', type: 'editor_in_chief' as const, phase: 7 as ReviewPhaseId },
   ];
+
+  const activeRepo = repo ?? ((ledger as unknown as { repo: InMemoryGsrLedgerRepository }).repo);
+  if (typeof activeRepo?.upsertProductionRun === 'function') {
+    activeRepo.upsertProductionRun({
+      id: 'run-gsr-ledger-001',
+      storyId: story.id,
+      version: 2,
+      stage: 'gate_evaluated',
+      sourcesCount: story.sources.length,
+      claimsCount: story.claims.length,
+      createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: new Date().toISOString(),
+    });
+    activeRepo.setStoryVersion(story.id, story.version ?? 1);
+  }
 
   await ledger.recordPhase6MachineEvidence(managingEditor, story, {
     jobRunId: 'run-gsr-ledger-001',
@@ -463,14 +483,176 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
     expect(coiSubmission.quorum.phases[1].satisfied).toBe(false);
     expect(coiSubmission.quorum.violations.some(v => v.includes('conflict-of-interest'))).toBe(true);
 
-    // Mismatched Phase 6 machine evidence fails quorum even when human quorum completed
-    const ledgerFull = new GsrLedgerService(new InMemoryGsrLedgerRepository());
-    await completeFullAuthenticatedQuorum(ledgerFull, story);
-    const mismatchEvidence = createPhase6MachineEvidence(story, { jobRunId: 'run-bad' });
-    mismatchEvidence.storyVersion = 999;
-    const staleEval = await ledgerFull.evaluateStoryQuorum(story, mismatchEvidence);
-    expect(staleEval.allPhasesSatisfied).toBe(false);
-    expect(staleEval.phases[6].satisfied).toBe(false);
+    // Mismatched / drifted DB production-run or story version fails quorum even when human quorum completed
+    const repoFull = new InMemoryGsrLedgerRepository();
+    const ledgerFull = new GsrLedgerService(repoFull);
+    await completeFullAuthenticatedQuorum(ledgerFull, story, repoFull);
+
+    // Reject fabricated jobRunId when recording Phase 6 machine evidence
+    await expect(
+      ledgerFull.recordPhase6MachineEvidence(me, story, { jobRunId: 'run-fabricated-does-not-exist' }),
+    ).rejects.toMatchObject({ httpStatus: 404 });
+
+    // Production run version drift in DB invalidates Phase 6 quorum
+    repoFull.upsertProductionRun({
+      id: 'run-gsr-ledger-001',
+      storyId: story.id,
+      version: 99,
+      stage: 'gate_evaluated',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: new Date().toISOString(),
+    });
+    const runDriftEval = await ledgerFull.evaluateStoryQuorum(story);
+    expect(runDriftEval.allPhasesSatisfied).toBe(false);
+    expect(runDriftEval.phases[6].satisfied).toBe(false);
+
+    // Database story version drift invalidates Phase 6 quorum
+    repoFull.upsertProductionRun({
+      id: 'run-gsr-ledger-001',
+      storyId: story.id,
+      version: 2,
+      stage: 'gate_evaluated',
+      createdAt: '2026-12-16T00:00:00.000Z',
+      updatedAt: new Date().toISOString(),
+    });
+    repoFull.setStoryVersion(story.id, 7);
+    const storyVersionDriftEval = await ledgerFull.evaluateStoryQuorum(story);
+    expect(storyVersionDriftEval.allPhasesSatisfied).toBe(false);
+    expect(storyVersionDriftEval.phases[6].satisfied).toBe(false);
+  });
+
+  it('Second Pass Finding 2 & 3: enforces atomic single-terminal decision, idempotent retry, and full COI adjudication workflow via API', async () => {
+    const repo = new InMemoryGsrLedgerRepository();
+    const ledger = new GsrLedgerService(repo);
+    const story = makeStory();
+    await completeFullAuthenticatedQuorum(ledger, story, repo);
+
+    const me = makePrincipal('user-me-1', 'managing_editor');
+    const depsBase = {
+      getLedger: () => ledger,
+      getStoryRepo: async () => makeStoryRepo(story),
+    };
+
+    // Add an expert assignment for concurrency & COI resolution tests
+    const expProfile = await ledger.approveOrRegisterProfile(me, {
+      userId: 'u-exp-coi',
+      displayName: 'Dr. Conflict',
+      profileType: 'external_expert',
+      disciplineOrPerspective: 'Monetary Institutions',
+    });
+    const coiAssign = await ledger.assignReviewer(me, story, {
+      phaseId: 1,
+      reviewerProfileId: expProfile.id,
+    });
+    const coiReviewer = makePrincipal('u-exp-coi', 'analyst');
+
+    // Reviewer declares COI -> revokes assignment and blocks Phase 1 quorum
+    const coiSub = await ledger.submitReviewDecision(coiReviewer, story, {
+      assignmentId: coiAssign.id,
+      decision: 'revision_required',
+      criteriaResponses: buildPassingChecklistResponses(1).map((c, idx) =>
+        idx === 0 ? { id: c.id, passed: false, notes: 'Conflict disclosed' } : c,
+      ),
+      conflictOfInterestDeclared: true,
+      notes: 'Previously consulted for regulatory panel.',
+      idempotencyKey: 'idem-coi-1',
+    });
+    expect(coiSub.quorum.phases[1].satisfied).toBe(false);
+    expect((await repo.getAssignmentById(coiAssign.id))?.status).toBe('revoked');
+
+    // Second submission on already-revoked assignment fails closed (422)
+    await expect(
+      ledger.submitReviewDecision(coiReviewer, story, {
+        assignmentId: coiAssign.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: false,
+        idempotencyKey: 'idem-coi-2',
+      }),
+    ).rejects.toMatchObject({ httpStatus: 422 });
+
+    // Ordinary reviewer cannot adjudicate COI via HTTP API (403)
+    const unauthAdj = await handleGsrEventAdjudicatePost(
+      new NextRequest('http://localhost/api/editorial/gsr/events/adjudicate', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          targetEventId: coiSub.event.id,
+          actionKind: 'superseded',
+          reason: 'Ordinary reviewer trying to supersede COI',
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => makePrincipal('u-exp-1', 'analyst') },
+    );
+    expect(unauthAdj.status).toBe(403);
+
+    // Conflicted reviewer even with managing_editor role cannot clear their own COI (403)
+    const selfAdj = await handleGsrEventAdjudicatePost(
+      new NextRequest('http://localhost/api/editorial/gsr/events/adjudicate', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          targetEventId: coiSub.event.id,
+          actionKind: 'superseded',
+          reason: 'Self-clearance attempt',
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => makePrincipal('u-exp-coi', 'managing_editor') },
+    );
+    expect(selfAdj.status).toBe(403);
+
+    // Assign independent replacement expert and test atomic concurrent submissions
+    const repProfile = await ledger.approveOrRegisterProfile(me, {
+      userId: 'u-exp-rep',
+      displayName: 'Dr. Replacement',
+      profileType: 'external_expert',
+      disciplineOrPerspective: 'Public Finance Governance',
+    });
+    const repAssign = await ledger.assignReviewer(me, story, {
+      phaseId: 1,
+      reviewerProfileId: repProfile.id,
+    });
+    const repReviewer = makePrincipal('u-exp-rep', 'analyst');
+
+    const [s1, s2] = await Promise.allSettled([
+      ledger.submitReviewDecision(repReviewer, story, {
+        assignmentId: repAssign.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: false,
+        idempotencyKey: 'idem-rep-race-1',
+      }),
+      ledger.submitReviewDecision(repReviewer, story, {
+        assignmentId: repAssign.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: false,
+        idempotencyKey: 'idem-rep-race-2',
+      }),
+    ]);
+    const settledStatuses = [s1.status, s2.status].sort();
+    expect(settledStatuses).toEqual(['fulfilled', 'rejected']);
+    const wonEvent = s1.status === 'fulfilled' ? s1.value.event : (s2 as PromiseFulfilledResult<any>).value.event;
+    expect((await repo.getAssignmentById(repAssign.id))?.status).toBe('completed');
+
+    // Authorized managing editor adjudicates COI linking replacement event -> Phase 1 resolves cleanly!
+    const okAdj = await handleGsrEventAdjudicatePost(
+      new NextRequest('http://localhost/api/editorial/gsr/events/adjudicate', {
+        method: 'POST',
+        body: JSON.stringify({
+          storyId: story.id,
+          targetEventId: coiSub.event.id,
+          actionKind: 'superseded',
+          reason: 'Independent external expert replacement verified and approved.',
+          replacementEventId: wonEvent.id,
+        }),
+      }),
+      { ...depsBase, getPrincipal: async () => me },
+    );
+    expect(okAdj.status).toBe(201);
+    const adjPayload = await okAdj.json();
+    expect(adjPayload.quorum.phases[1].satisfied).toBe(true);
+    expect(adjPayload.quorum.allPhasesSatisfied).toBe(true);
   });
 
   describe('Production Governance Fail-Closed Policy', () => {

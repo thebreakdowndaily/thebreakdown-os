@@ -168,11 +168,12 @@ async function main() {
       WHERE n.nspname = 'newsroom'
         AND c.relname IN (
           'story_production_runs','story_production_audit_events','story_production_outbox',
-          'story_production_outbox_consumptions','gsr_reviewer_profiles','gsr_review_assignments','gsr_review_events'
+          'story_production_outbox_consumptions','gsr_reviewer_profiles','gsr_review_assignments',
+          'gsr_review_events','gsr_review_event_actions','gsr_phase6_machine_evidence'
         )
       ORDER BY c.relname
     `);
-    assert(tablesCheck.rows.length === 7 && tablesCheck.rows.every(r => r.relrowsecurity === true), 'Path A (Prod): all 7 autopilot + GSR tables created with RLS enabled');
+    assert(tablesCheck.rows.length === 9 && tablesCheck.rows.every(r => r.relrowsecurity === true), 'Path A (Prod): all 9 autopilot + GSR tables created with RLS enabled');
 
     const rpcCheck = await client.query(`
       SELECT p.proname, pg_get_function_identity_arguments(p.oid) AS args
@@ -221,9 +222,9 @@ async function main() {
 
     const gsrTables = await client.query(`
       SELECT count(*)::int AS cnt FROM pg_class c JOIN pg_namespace n ON n.oid = c.relnamespace
-      WHERE n.nspname = 'newsroom' AND c.relname IN ('gsr_reviewer_profiles','gsr_review_assignments','gsr_review_events') AND c.relrowsecurity = true
+      WHERE n.nspname = 'newsroom' AND c.relname IN ('gsr_reviewer_profiles','gsr_review_assignments','gsr_review_events','gsr_review_event_actions','gsr_phase6_machine_evidence') AND c.relrowsecurity = true
     `);
-    assert(gsrTables.rows[0]?.cnt === 3, 'Path B (Staging): all 3 GSR tables created with RLS without colliding on 037');
+    assert(gsrTables.rows[0]?.cnt === 5, 'Path B (Staging): all 5 GSR tables created with RLS without colliding on 037');
   });
 
   console.log(`\nReconciliation Suite Complete: ${passed} passed, ${failed} failed`);

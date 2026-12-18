@@ -4,6 +4,7 @@ import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerpr
 import { validateGoldStandardAuditRecord } from '@/lib/editorial/gold-standard-review';
 import {
   buildPassingChecklistResponses,
+  computePhase6MachineOutputDigest,
   createPhase6MachineEvidence,
   evaluateAuthenticatedGsrQuorum,
   PHASE6_MACHINE_RULESET_VERSION,
@@ -11,6 +12,8 @@ import {
   validateReviewerSubmissionEligibility,
   type AppendOnlyReviewEvent,
   type Phase6MachineEvidenceRecord,
+  type Phase6ProductionRunMetadata,
+  type ReviewEventAction,
   type ReviewerProfile,
   type ReviewerProfileType,
   type StoryReviewAssignment,
@@ -125,9 +128,24 @@ function buildFullQuorumFixture(story: Story) {
   const phaseMap: ReviewPhaseId[] = [1, 1, 2, 2, 2, 2, 3, 4, 5, 6, 7];
   const assignments = profiles.map((p, i) => makeAssignment(`a-${i}`, story, phaseMap[i], p));
   const events = profiles.map((p, i) => makeEvent(`e-${i}`, assignments[i], p, 'pass'));
-  const phase6MachineEvidence = createPhase6MachineEvidence(story, { jobRunId: 'run-gov-001' });
+  const phase6ProductionRun: Phase6ProductionRunMetadata = {
+    id: 'run-gov-001',
+    storyId: story.id,
+    version: 2,
+    stage: 'gate_evaluated',
+    sourcesCount: story.sources.length,
+    claimsCount: story.claims.length,
+    createdAt: '2026-12-13T00:00:00.000Z',
+    updatedAt: new Date().toISOString(),
+  };
+  const phase6MachineEvidence = createPhase6MachineEvidence(story, {
+    jobRunId: phase6ProductionRun.id,
+    productionRunVersion: phase6ProductionRun.version,
+    storyVersion: story.version ?? 1,
+    recordedByUserId: 'u-den',
+  });
 
-  return { profiles, assignments, events, phase6MachineEvidence };
+  return { profiles, assignments, events, phase6MachineEvidence, phase6ProductionRun };
 }
 
 describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () => {
@@ -366,5 +384,175 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     expect(coiRes.allPhasesSatisfied).toBe(false);
     expect(coiRes.phases[4].satisfied).toBe(false);
     expect(coiRes.violations.some(v => v.includes('unresolved conflict-of-interest'))).toBe(true);
+  });
+
+  it('Second Pass Finding 1: rejects forged Phase 6 metrics, forged pass booleans, fabricated production run IDs, and DB version mismatches', () => {
+    const story = buildStory();
+    const { profiles, assignments, events, phase6MachineEvidence, phase6ProductionRun } =
+      buildFullQuorumFixture(story);
+
+    // 1. Forged metrics with recomputed SHA-256 digest (e.g. inflated claim/word count) fails closed
+    const forgedMetricsBase: Omit<Phase6MachineEvidenceRecord, 'outputDigest'> = {
+      ...phase6MachineEvidence,
+      metrics: {
+        ...phase6MachineEvidence.metrics,
+        claimsCount: 99,
+        verifiedClaimsCount: 99,
+      },
+    };
+    const forgedMetrics: Phase6MachineEvidenceRecord = {
+      ...forgedMetricsBase,
+      outputDigest: computePhase6MachineOutputDigest(forgedMetricsBase),
+    };
+    const forgedMetricsRes = evaluateAuthenticatedGsrQuorum({
+      story,
+      profiles,
+      assignments,
+      events,
+      phase6MachineEvidence: forgedMetrics,
+      phase6ProductionRun,
+    });
+    expect(forgedMetricsRes.phases[6].satisfied).toBe(false);
+    expect(forgedMetricsRes.violations.some(v => v.includes('contradicts recomputed story value'))).toBe(true);
+
+    // 2. Forged passed=true on an unverified claim or undersized explainer fails closed on threshold recomputation
+    const failingExplainer = buildStory({ storyType: 'explainer' }); // 3 words < 1800-word editorial target
+    const failingFixture = buildFullQuorumFixture(failingExplainer);
+    const forgedPassBase: Omit<Phase6MachineEvidenceRecord, 'outputDigest'> = {
+      ...failingFixture.phase6MachineEvidence,
+      passed: true,
+    };
+    const forgedPass: Phase6MachineEvidenceRecord = {
+      ...forgedPassBase,
+      outputDigest: computePhase6MachineOutputDigest(forgedPassBase),
+    };
+    const forgedPassRes = evaluateAuthenticatedGsrQuorum({
+      story: failingExplainer,
+      ...failingFixture,
+      phase6MachineEvidence: forgedPass,
+    });
+    expect(forgedPassRes.phases[6].satisfied).toBe(false);
+    expect(forgedPassRes.violations.some(v => v.includes('1800 narrative words'))).toBe(true);
+
+    // 3. Fabricated/missing production run row or run version mismatch fails closed
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        profiles,
+        assignments,
+        events,
+        phase6MachineEvidence,
+        phase6ProductionRun: null,
+      }).phases[6].satisfied,
+    ).toBe(false);
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        profiles,
+        assignments,
+        events,
+        phase6MachineEvidence,
+        phase6ProductionRun: { ...phase6ProductionRun, version: 99 },
+      }).phases[6].satisfied,
+    ).toBe(false);
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        profiles,
+        assignments,
+        events,
+        phase6MachineEvidence,
+        phase6ProductionRun: { ...phase6ProductionRun, stage: 'failed' },
+      }).phases[6].satisfied,
+    ).toBe(false);
+
+    // 4. Database story.version mismatch fails closed
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        profiles,
+        assignments,
+        events,
+        phase6MachineEvidence,
+        phase6ProductionRun,
+        expectedStoryVersion: 3,
+      }).phases[6].satisfied,
+    ).toBe(false);
+  });
+
+  it('Second Pass Finding 2: resolves COI via authorized adjudication action + independent replacement while blocking self-clearance', () => {
+    const story = buildStory();
+    const fixture = buildFullQuorumFixture(story);
+    // Reviewer u-bias-1 declares COI on phase 4
+    fixture.events[7] = {
+      ...fixture.events[7],
+      decision: 'revision_required',
+      criteriaResponses: buildPassingChecklistResponses(4).map((c, idx) =>
+        idx === 0 ? { id: c.id, passed: false, notes: 'Recused for conflict' } : c,
+      ),
+      conflictOfInterestDeclared: true,
+      notes: 'Previously advised body examined in section 2.',
+    };
+    fixture.assignments[7] = { ...fixture.assignments[7], status: 'revoked' };
+
+    // Replacement independent editor approves phase 4, but COI event is NOT yet adjudicated -> STILL fails closed!
+    const repProfile = makeProfile('p-bias-rep', 'u-bias-rep', 'editor', 'active');
+    const repAssign = makeAssignment('a-bias-rep', story, 4, repProfile);
+    const repEvent = makeEvent('e-bias-rep', repAssign, repProfile, 'pass');
+    fixture.profiles.push(repProfile);
+    fixture.assignments.push(repAssign);
+    fixture.events.push(repEvent);
+
+    const beforeAdj = evaluateAuthenticatedGsrQuorum({
+      story,
+      ...fixture,
+      eventActions: [],
+    });
+    expect(beforeAdj.phases[4].satisfied).toBe(false);
+
+    // Ordinary reviewer or conflicted reviewer attempting self-clearance action is ignored
+    const selfAction: ReviewEventAction = {
+      id: 'act-self',
+      targetEventId: fixture.events[7].id,
+      storyId: story.id,
+      phaseId: 4,
+      assignmentId: fixture.assignments[7].id,
+      actionKind: 'superseded',
+      actorUserId: 'u-bias',
+      actorRole: 'managing_editor',
+      reason: 'Attempting to clear own conflict',
+      replacementEventId: repEvent.id,
+      createdAt: new Date().toISOString(),
+    };
+    const unauthorizedRoleAction: ReviewEventAction = {
+      ...selfAction,
+      id: 'act-unauth',
+      actorUserId: 'u-exp-1',
+      actorRole: 'researcher',
+    };
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        ...fixture,
+        eventActions: [selfAction, unauthorizedRoleAction],
+      }).phases[4].satisfied,
+    ).toBe(false);
+
+    // Authorized managing editor records append-only adjudication action -> Phase 4 resolves cleanly!
+    const validAction: ReviewEventAction = {
+      ...selfAction,
+      id: 'act-me-1',
+      actorUserId: 'user-managing-editor',
+      actorRole: 'managing_editor',
+      reason: 'COI accepted and superseded by independent editor assignment.',
+    };
+    const afterAdj = evaluateAuthenticatedGsrQuorum({
+      story,
+      ...fixture,
+      eventActions: [validAction],
+    });
+    expect(afterAdj.phases[4].satisfied).toBe(true);
+    expect(afterAdj.allPhasesSatisfied).toBe(true);
+    expect(afterAdj.phases[4].acceptedReviewerUserIds).toEqual(['u-bias-rep']);
   });
 });

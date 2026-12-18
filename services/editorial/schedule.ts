@@ -44,6 +44,8 @@ export interface ValidateAndPublishOptions {
   random?: () => number;
   signal?: AbortSignal;
   staleClaimMaxAgeMinutes?: number;
+  vault?: import('@/services/intelligence/evidence-vault.service').EvidenceVaultService;
+  gsrLedger?: import('@/services/editorial/gsr-ledger.service').GsrLedgerService;
 }
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import type {
@@ -538,8 +540,11 @@ async function validateAndPublishEntry(
   const story = rowToStory(storyRow);
 
   // ── Run Canonical Publication Contract (All 12 Gates + Gate 13 Evidence Vault)
-  const { evaluatePublicationContractAsync, executePostPublicationEffects } = await import('@/lib/editorial/canonical-publication');
-  const { RepositoryFactory } = await import('@/services/factory/repository');
+  const {
+    consumePublicationToken,
+    evaluatePublicationContractAsync,
+    executePostPublicationEffects,
+  } = await import('@/lib/editorial/canonical-publication');
 
   const schedulerPrincipal = {
     userId: 'system-scheduler',
@@ -555,7 +560,13 @@ async function validateAndPublishEntry(
     story,
     story,
     schedulerPrincipal,
-    { scheduleId, triggeredBy: 'cron', now }
+    {
+      scheduleId,
+      triggeredBy: 'cron',
+      now,
+      ...(options.vault ? { vault: options.vault } : {}),
+      ...(options.gsrLedger ? { gsrLedger: options.gsrLedger } : {}),
+    }
   );
 
   const result: PublicationGateResult = decision.gateResult || {
@@ -578,52 +589,69 @@ async function validateAndPublishEntry(
   // ── Log the gate check
   await logGateResult(result, options);
 
-  if (decision.allowed && decision.publicationToken) {
-    // ── FENCE CHECK BEFORE PUBLICATION: prove this worker still owns the claim before touching stories.
-    await updateOwnedScheduleRow(
-      db,
-      scheduleId,
-      claimFence,
-      { updated_at: new Date().toISOString() },
-      'publishing story',
-      claimContext,
-      breaker,
-      options.signal,
-    );
+  if (decision.allowed) {
+    // Consume any in-process capability token if issued, while relying strictly
+    // on the atomic PostgreSQL RPC claim fence rather than an in-memory token.
+    if (decision.publicationToken) {
+      consumePublicationToken(decision.publicationToken, storyId);
+    }
 
-    // ── PUBLISH via Story Repository with validated Publication Token
-    const repo = RepositoryFactory.getStoryRepository([], { client: db });
     const publishedAt = now.toISOString();
 
     try {
-      await repo.saveStory(
-        {
-          ...decision.updatedStory!,
-          status: 'published',
-          publicationStatus: 'published',
-          publishedAt,
-          updatedAt: publishedAt,
+      const rpcResult = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await db.rpc('fn_publish_scheduled_story_fenced', {
+            p_schedule_id: scheduleId,
+            p_story_id: storyId,
+            p_claim_fence: claimFence,
+            p_published_at: publishedAt,
+            p_updated_by: null,
+            p_gold_standard_audit: decision.updatedStory?.goldStandardAudit ?? null,
+            p_content_fingerprint: decision.updatedStory?.contentFingerprint ?? null,
+          });
+          if (error) {
+            throw error;
+          }
+          return (data as {
+            published?: boolean;
+            reason?: string;
+            published_at?: string;
+          } | null) ?? null;
         },
-        { publicationToken: decision.publicationToken }
+        { breaker, signal: options.signal },
       );
 
-      executePostPublicationEffects(decision.updatedStory!, schedulerPrincipal, result);
+      if (!rpcResult || (!rpcResult.published && rpcResult.reason === 'claim_ownership_lost')) {
+        claimContext.ownedClaimFence = null;
+        throw new ScheduleClaimOwnershipError(
+          `Lost scheduler claim ownership during atomic story publication for schedule entry ${scheduleId}`,
+          false,
+        );
+      }
 
-      // Update schedule entry using the same ownership fence
-      await updateOwnedScheduleRow(
-        db,
-        scheduleId,
-        claimFence,
+      if (!rpcResult.published && rpcResult.reason === 'already_published') {
+        result.publishedAt = rpcResult.published_at || publishedAt;
+        return result;
+      }
+
+      if (!rpcResult.published) {
+        throw new Error(`Atomic publication rejected (${rpcResult.reason || 'unknown_reason'})`);
+      }
+
+      const effectivePublishedAt = rpcResult.published_at || publishedAt;
+      result.publishedAt = effectivePublishedAt;
+
+      executePostPublicationEffects(
         {
+          ...(decision.updatedStory ?? story),
           status: 'published',
-          block_reason: null,
-          published_at: publishedAt,
-          updated_at: publishedAt,
+          publicationStatus: 'published',
+          publishedAt: effectivePublishedAt,
+          updatedAt: effectivePublishedAt,
         },
-        'finalizing published schedule',
-        claimContext,
-        breaker,
-        options.signal,
+        schedulerPrincipal,
+        result,
       );
     } catch (publishErr: any) {
       const errClassification = classifySupabaseError(publishErr);
@@ -786,6 +814,7 @@ function rowToStory(row: Record<string, unknown>) {
     storyType: 'standard' as import('@/types/canonical').StoryType,
     evidenceScore: (row.evidence_score as number) || 0,
     readingTime: (row.reading_time as number) || 0,
+    version: typeof row.version === 'number' ? row.version : 1,
     publishedAt: (row.published_at as string) || '',
     createdAt: row.created_at as string,
     updatedAt: row.updated_at as string,

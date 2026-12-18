@@ -72,6 +72,15 @@ const SubmitEventSchema = z.object({
   idempotencyKey: z.string().max(200).optional(),
 });
 
+const AdjudicateEventSchema = z.object({
+  storyId: z.string().min(1),
+  targetEventId: z.string().min(1),
+  actionKind: z.enum(['superseded', 'revoked']),
+  reason: z.string().trim().min(3).max(5000),
+  replacementEventId: z.string().min(1).optional(),
+  idempotencyKey: z.string().max(200).optional(),
+});
+
 function handleGsrError(err: unknown): NextResponse {
   if (err instanceof GsrLedgerError) {
     return NextResponse.json({ error: err.message }, { status: err.httpStatus });
@@ -215,6 +224,32 @@ export async function handleGsrEventsPost(req: NextRequest, deps: GsrRouteDeps =
       criteriaResponses: parsed.data.criteriaResponses,
       notes: parsed.data.notes,
       conflictOfInterestDeclared: parsed.data.conflictOfInterestDeclared,
+      idempotencyKey: parsed.data.idempotencyKey,
+    });
+    return NextResponse.json(result, { status: 201 });
+  } catch (err) {
+    return handleGsrError(err);
+  }
+}
+
+export async function handleGsrEventAdjudicatePost(req: NextRequest, deps: GsrRouteDeps = {}): Promise<NextResponse> {
+  try {
+    const { principal, ledger } = await resolveDeps(deps, { requireReviewerClient: true });
+    const body = await req.json();
+    const parsed = AdjudicateEventSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json({ error: 'Invalid event adjudication payload', details: parsed.error.flatten() }, { status: 400 });
+    }
+
+    const storyRepo = deps.getStoryRepo ? await deps.getStoryRepo() : (await bootstrapServices()).stories;
+    const story = await storyRepo.getStory(parsed.data.storyId);
+    if (!story) return NextResponse.json({ error: 'Story not found.' }, { status: 404 });
+
+    const result = await ledger.adjudicateReviewEvent(principal, story, {
+      targetEventId: parsed.data.targetEventId,
+      actionKind: parsed.data.actionKind,
+      reason: parsed.data.reason,
+      replacementEventId: parsed.data.replacementEventId,
       idempotencyKey: parsed.data.idempotencyKey,
     });
     return NextResponse.json(result, { status: 201 });

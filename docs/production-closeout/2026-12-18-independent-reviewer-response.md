@@ -83,4 +83,41 @@ All checks below ran **after final code and test edits** on branch `fix/producti
 
 ## 5. Independent-Review Response Summary
 
-All six findings raised against commit `07087475` are remediated and regression-tested locally in commit `65fd0017` (plus this report commit) on `fix/production-closeout-20261216`. No changes were pushed, merged, or deployed, no remote database schemas or Cloudflare/Render configs were altered, and `DRY_RUN=true` remains enforced.
+All six findings raised against commit `07087475` were remediated in commit `65fd0017` on `fix/production-closeout-20261216`.
+
+---
+
+## 6. Second-Pass Remediation (`REQUEST CHANGES` on Commit `5497a265`)
+
+### Changed / Added Files (Second Pass)
+
+| File | Finding | Scope |
+|---|---|---|
+| `supabase/migrations/20261218090000_gsr_ledger_hardening_and_scheduler_publish.sql` | 1, 2, 3, 4 | Adds server-only append-only `newsroom.gsr_phase6_machine_evidence` with DB trigger binding to `newsroom.story_production_runs(id, version, stage, created_at)` and `public.stories(id, version)`; adds `uq_gsr_one_terminal_event_per_assignment`, `FOR UPDATE` locking + COI CHECK constraints, `AFTER INSERT` atomic assignment transition trigger, and `newsroom.fn_gsr_submit_review_decision()` RPC; adds append-only `newsroom.gsr_review_event_actions` ledger with RLS, self-clearance/ordinary-reviewer prohibition, and `newsroom.fn_gsr_adjudicate_review_event()` RPC; adds `public.fn_publish_scheduled_story_fenced()` `SECURITY DEFINER` RPC (`service_role` only) |
+| `lib/editorial/gsr-governance.ts` | 1, 2 | Updates Phase 6 ruleset to `phase6-density-v2` (`executionSource = 'server_machine_execution'`), removes misleading signature wording (documents `outputDigest` strictly as unkeyed SHA-256 integrity checksum, not proof of origin), derives objective thresholds strictly from `publication-gate.ts` (Gates 5, 6, 7, 7b, 12, 16) + `lib/story/narrative-metrics.ts` (no invented thresholds for `standard`/`briefing`), enforces `productionRun` metadata + `expectedStoryVersion` + full metric/threshold recomputation inside `verifyPhase6MachineEvidence()`, and adds `ReviewEventAction` history ingestion in `evaluateAuthenticatedGsrQuorum()` |
+| `services/editorial/gsr-ledger.service.ts` | 1, 2, 3 | Removes caller-supplied `options.evidence` in `recordPhase6MachineEvidence()` and caller `phase6MachineEvidence` override in `evaluateStoryQuorum()`; requires live `story_production_runs` row + `public.stories.version` verification in both `InMemoryGsrLedgerRepository` and `SupabaseGsrLedgerRepository`; switches `submitReviewDecision()` to atomic `submitAssignmentEvent()` (`newsroom.fn_gsr_submit_review_decision`); adds `adjudicateReviewEvent()` and `listEventActionsForStory()` (`newsroom.gsr_review_event_actions` / `fn_gsr_adjudicate_review_event`) |
+| `app/api/editorial/gsr/handlers.ts` & `app/api/editorial/gsr/events/adjudicate/route.ts` | 2 | Adds authenticated HTTP endpoint `POST /api/editorial/gsr/events/adjudicate` validating editorial managing authority (`managing_editor`/`owner`), blocking self-clearance, and recording append-only adjudication actions |
+| `services/editorial/schedule.ts` | 4 | Replaces the TOCTOU pre-publish ownership update + `repo.saveStory()` + schedule finalization sequence with a single atomic `db.rpc('fn_publish_scheduled_story_fenced', ...)` call verifying the active `__claim:<uuid>` fence, updating `public.stories`, and finalizing `public.editorial_schedule` in one PostgreSQL transaction; stops relying on the process-local publication token as a substitute for DB claim fencing; maps `version` in `rowToStory` |
+| `services/repositories/supabase/story.ts` & `lib/editorial/canonical-publication.ts` & `supabase/schema.ts` | 1, 4 | Maps `version` in `SupabaseStoryRepository.rowToStory`, preserves projected `goldStandardAudit` / `contentFingerprint` on `decision.updatedStory` in `evaluatePublicationContractAsync`, and types `fn_publish_scheduled_story_fenced` on `Database['public']['Functions']` |
+| `tests/security/database-enforcement.test.ts` & `tests/security/migration-reconciliation.test.ts` | 1, 2, 3, 4 | Adds real isolated `embedded-postgres` verification covering Phase 6 triggers/RLS, full COI adjudication + replacement resolution + ordinary-reviewer/self-clearance rejection + action immutability, two-connection concurrent `fn_gsr_submit_review_decision` + direct PostgREST `INSERT` concurrency/blocking + idempotent retry, `fn_publish_scheduled_story_fenced` stale-worker rejection + atomic publication + `audit.story_versions` archiving, and dual-path Prod/Staging reconciliation across all 3 forward migrations |
+| `tests/editorial/gsr-governance.test.ts`, `tests/editorial/gsr-ledger-service.test.ts`, `tests/scheduled-publish-polling-resilience.test.ts` | 1, 2, 3, 4 | Adds adversarial tests for forged Phase 6 metrics, forged `passed: true`, fabricated `jobRunId`, run/story version drift, COI lifecycle + HTTP endpoint, concurrent duplicate submissions, and deterministic Worker A pause -> Worker B reclaim -> Worker A resume failing atomic RPC publication |
+
+### Second-Pass Verification Results (After Final Code & Test Edits)
+
+| Check | Outcome | Details |
+|---|---|---|
+| `npm run check:type` | **PASSED** (exit `0`) | Zero TypeScript errors |
+| `npm run check:lint` | **PASSED** (exit `0`) | `0` errors across ESLint targets |
+| `npm run test:security` | **PASSED** (exit `0`) | `40/40` migrations verified + auth/redirect + `75` RLS checks + `30` API security + `intel-auth` + `78` SEC-003 RPC checks passed |
+| `npm run test:migration` | **PASSED** (exit `0`) | `40/40` migrations + `Direct Database Tests Completed: 135 passed, 0 failed` (`embedded-postgres`) |
+| `npx tsx tests/security/migration-reconciliation.test.ts` | **PASSED** (exit `0`) | `6 passed, 0 failed` across Path A (Prod) and Path B (Staging) with all 3 forward migrations |
+| `npm run test` | **PASSED** (exit `0`) | Complete core `npx tsx` test chain passed |
+| `npm run build:scheduled-worker` | **PASSED** (exit `0`) | Scheduled worker bundle built cleanly |
+| `npm run build` | **PASSED** (exit `0`) | Production Next.js `15.5.31` build succeeded |
+| `npm run test:vitest` | **160 passed, 5 failed, 1 skipped (166 files); 1,661 passed, 12 failed, 5 skipped (1,678 tests)** | Exact same 12 baseline failures across the same 5 baseline files as `5497a265` (`cloudflare-cache-rules-draft` [1], `editorial-remediation-quality` [2], `phase2b1-reconciliation` [4], `story-image-context-gate` [3], `image-contract-regression` [2]); `+4` new passing tests, `0` new failures |
+
+### Unresolved Limitations & External Blockers
+
+1. **Pending remote migrations (3 forward migrations):** `20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql`, `20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql`, and `20261218090000_gsr_ledger_hardening_and_scheduler_publish.sql` have been verified against isolated PostgreSQL clusters (`embedded-postgres`) and static DDL gates, but have **not** been applied to staging or production Supabase.
+2. **Schedule claim storage compatibility:** `editorial_schedule.block_reason` continues to hold `__claim:<uuid>` so zero unapplied columns are assumed on `editorial_schedule` prior to remote migration rollout, while `public.fn_publish_scheduled_story_fenced` enforces atomic claim-token validation alongside story publication and schedule finalization.
+3. **External operational items unchanged:** `DRY_RUN=true` remains enforced; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.

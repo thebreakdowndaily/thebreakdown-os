@@ -20,6 +20,15 @@ import { ENTITY_DETAIL_COLUMNS } from '@/services/repositories/supabase/entity';
 import { TIMELINE_COLUMNS } from '@/services/repositories/supabase/timeline';
 import { DATASET_COLUMNS } from '@/services/repositories/supabase/dataset';
 import { setServiceClient } from '@/supabase/client';
+import {
+  buildPassingChecklistResponses,
+  type ReviewerProfileType,
+} from '@/lib/editorial/gsr-governance';
+import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
+import type { ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
+import { GsrLedgerService, InMemoryGsrLedgerRepository } from '@/services/editorial/gsr-ledger.service';
+import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
+import type { Story } from '@/types/canonical';
 
 const mockDbHolder = vi.hoisted(() => ({
   publicDb: null as any,
@@ -1006,5 +1015,349 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
     await expect(topicRepo.getTopics({ page: 1, pageSize: 20 })).rejects.toBeInstanceOf(CircuitBreakerOpenError);
     await expect(fixRepo.getFixes({ page: 1, pageSize: 20 })).rejects.toBeInstanceOf(CircuitBreakerOpenError);
     expect(dbHitCount).toBe(1);
+  });
+
+  it('Second Pass Finding 4: pauses Worker A after pre-publication checks, lets Worker B reclaim lease, and proves Worker A cannot publish via atomic RPC fence', async () => {
+    const t0 = new Date('2026-12-18T10:00:00Z');
+    const tReclaim = new Date('2026-12-18T10:06:00Z');
+
+    const storyObj: Story & { authorId?: string } = {
+      id: 'story-atomic-fence-1',
+      slug: 'atomic-fence-regression',
+      title: 'Atomic Scheduler Fence Verification',
+      headline: 'Atomic Scheduler Fence Verification',
+      summary: 'Verified evidence story for atomic scheduler fence testing.',
+      heroImage: '/images/test.jpg',
+      author: 'Staff Reporter',
+      authorId: 'u-author-fence',
+      category: 'economy',
+      status: 'scheduled',
+      publicationStatus: 'scheduled',
+      storyType: 'briefing',
+      evidenceScore: 95,
+      readingTime: 2,
+      version: 1,
+      publishedAt: '2026-12-18T09:00:00.000Z',
+      createdAt: '2026-12-18T08:00:00.000Z',
+      updatedAt: '2026-12-18T09:00:00.000Z',
+      tags: ['economy'],
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'Verified primary-source analysis.' }],
+      sources: [{ id: 'src-1', title: 'CAG Audit', url: 'https://cag.gov.in/1', tier: 1 }],
+      claims: [
+        {
+          id: 'clm-1',
+          claim: 'Verified statutory finding.',
+          source: 'CAG Audit',
+          sourceId: 'src-1',
+          sourceUrl: 'https://cag.gov.in/1',
+          archiveId: 'arch-fence-1',
+          status: 'verified',
+          tier: 1,
+          confidence: 95,
+        } as any,
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    storyObj.contentFingerprint = computeStoryContentFingerprint(storyObj);
+
+    const gsrRepo = new InMemoryGsrLedgerRepository();
+    const gsrLedger = new GsrLedgerService(gsrRepo);
+    const managingEditor = {
+      userId: 'u-me-fence',
+      email: 'me@thebreakdown.in',
+      name: 'Managing Editor',
+      role: 'managing_editor' as const,
+      isSuperAdmin: false,
+      status: 'active' as const,
+      organizationId: null,
+    };
+    gsrRepo.upsertProductionRun({
+      id: 'run-fence-001',
+      storyId: storyObj.id,
+      version: 2,
+      stage: 'gate_evaluated',
+      sourcesCount: storyObj.sources.length,
+      claimsCount: storyObj.claims.length,
+      createdAt: '2026-12-18T06:00:00.000Z',
+      updatedAt: '2026-12-18T06:30:00.000Z',
+    });
+    gsrRepo.setStoryVersion(storyObj.id, 1);
+    await gsrLedger.recordPhase6MachineEvidence(managingEditor, storyObj, {
+      jobRunId: 'run-fence-001',
+    });
+
+    const specs: Array<{ userId: string; type: ReviewerProfileType; phase: ReviewPhaseId; perspective?: string }> = [
+      { userId: 'u-f-exp1', type: 'external_expert', phase: 1, perspective: 'Macroeconomics' },
+      { userId: 'u-f-exp2', type: 'external_expert', phase: 1, perspective: 'Constitutional Law' },
+      { userId: 'u-f-r1', type: 'upsc_aspirant', phase: 2 },
+      { userId: 'u-f-r2', type: 'ma_history_student', phase: 2 },
+      { userId: 'u-f-r3', type: 'journalist', phase: 2 },
+      { userId: 'u-f-r4', type: 'curious_layperson', phase: 2 },
+      { userId: 'u-f-fc', type: 'fact_checker', phase: 3 },
+      { userId: 'u-f-bias', type: 'editor', phase: 4 },
+      { userId: 'u-f-vis', type: 'visual_reviewer', phase: 5 },
+      { userId: 'u-f-den', type: 'editor', phase: 6 },
+      { userId: 'u-f-eic', type: 'editor_in_chief', phase: 7 },
+    ];
+    for (const s of specs) {
+      const profile = await gsrLedger.approveOrRegisterProfile(managingEditor, {
+        userId: s.userId,
+        displayName: `Rev ${s.userId}`,
+        profileType: s.type,
+        disciplineOrPerspective: s.perspective,
+      });
+      const assign = await gsrLedger.assignReviewer(managingEditor, storyObj, {
+        phaseId: s.phase,
+        reviewerProfileId: profile.id,
+      });
+      await gsrLedger.submitReviewDecision(
+        {
+          userId: s.userId,
+          email: `${s.userId}@thebreakdown.in`,
+          name: `Rev ${s.userId}`,
+          role: s.type === 'fact_checker' ? 'fact_checker' : 'editor',
+          isSuperAdmin: false,
+          status: 'active',
+          organizationId: null,
+        },
+        storyObj,
+        {
+          assignmentId: assign.id,
+          decision: 'pass',
+          criteriaResponses: buildPassingChecklistResponses(s.phase),
+          conflictOfInterestDeclared: false,
+          idempotencyKey: `fence-idem-${s.userId}-${s.phase}`,
+        },
+      );
+    }
+
+    const mockVault = {
+      getArtifactMetadata: async () => ({
+        id: 'arch-fence-1',
+        retentionState: 'verified',
+        preservationState: 'preserved',
+        byteLength: 2048,
+      }),
+      verifyCryptographicIntegrity: async () => true,
+    } as unknown as EvidenceVaultService;
+
+    // Shared stateful database simulation with deterministic barriers around atomic RPC publish
+    const scheduleRow = {
+      id: 'sched-fence-1',
+      story_id: storyObj.id,
+      slot_date: '2026-12-18',
+      slot_position: 1,
+      priority: 10,
+      category: 'economy',
+      status: 'ready',
+      block_reason: null as string | null,
+      published_at: null as string | null,
+      created_at: '2026-12-18T08:00:00.000Z',
+      updated_at: '2026-12-18T09:59:00.000Z',
+    };
+    const storyDbRow: Record<string, unknown> = {
+      id: storyObj.id,
+      slug: storyObj.slug,
+      title: storyObj.title,
+      headline: storyObj.headline,
+      summary: storyObj.summary,
+      hero_image: storyObj.heroImage,
+      author: storyObj.author,
+      category: storyObj.category,
+      status: 'scheduled',
+      evidence_score: storyObj.evidenceScore,
+      reading_time: storyObj.readingTime,
+      version: 1,
+      published_at: storyObj.publishedAt,
+      created_at: storyObj.createdAt,
+      updated_at: storyObj.updatedAt,
+      tags: storyObj.tags,
+      blocks: storyObj.blocks,
+      sources: storyObj.sources,
+      claims: storyObj.claims,
+      timeline: [],
+      faq: [],
+      charts: [],
+      related_story_ids: [],
+      related_entity_ids: [],
+      related_topic_ids: [],
+      content_fingerprint: storyObj.contentFingerprint,
+    };
+
+    let workerAArrivedPrePublish!: () => void;
+    const workerAAtPrePublish = new Promise<void>(r => { workerAArrivedPrePublish = r; });
+    let releaseWorkerA!: () => void;
+    const workerACanResume = new Promise<void>(r => { releaseWorkerA = r; });
+
+    let workerBArrivedPrePublish!: () => void;
+    const workerBAtPrePublish = new Promise<void>(r => { workerBArrivedPrePublish = r; });
+    let releaseWorkerB!: () => void;
+    const workerBCanResume = new Promise<void>(r => { releaseWorkerB = r; });
+
+    let gateLogCount = 0;
+    const rpcAttempts: Array<{ fence: string; published: boolean; reason?: string }> = [];
+
+    setServiceClient({
+      rpc: async (fnName: string, args: Record<string, unknown>) => {
+        if (fnName !== 'fn_publish_scheduled_story_fenced') {
+          return { data: null, error: new Error(`Unexpected RPC ${fnName}`) };
+        }
+        const fence = String(args.p_claim_fence || '');
+        if (
+          scheduleRow.id !== args.p_schedule_id ||
+          scheduleRow.story_id !== args.p_story_id ||
+          scheduleRow.status !== 'in_progress' ||
+          scheduleRow.block_reason !== fence
+        ) {
+          rpcAttempts.push({ fence, published: false, reason: 'claim_ownership_lost' });
+          return { data: { published: false, reason: 'claim_ownership_lost' }, error: null };
+        }
+        storyDbRow.status = 'published';
+        storyDbRow.published_at = args.p_published_at;
+        scheduleRow.status = 'published';
+        scheduleRow.block_reason = null;
+        scheduleRow.published_at = String(args.p_published_at);
+        rpcAttempts.push({ fence, published: true });
+        return {
+          data: {
+            published: true,
+            schedule_id: scheduleRow.id,
+            story_id: storyObj.id,
+            published_at: args.p_published_at,
+          },
+          error: null,
+        };
+      },
+      from: (table: string) => {
+        let predicate = (_row: any) => true;
+        let updatePayload: Record<string, unknown> | null = null;
+        let expectSingle = false;
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: unknown) => {
+            const prev = predicate;
+            predicate = row => prev(row) && row[col] === val;
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            const prev = predicate;
+            predicate = row => prev(row) && vals.includes(row[col]);
+            return chain;
+          },
+          lte: (col: string, val: string) => {
+            const prev = predicate;
+            predicate = row => prev(row) && String(row[col] || '') <= val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => chain,
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          insert: async () => {
+            if (table === 'publication_gate_log') {
+              gateLogCount += 1;
+              if (gateLogCount === 1) {
+                // Worker A just completed pre-publication checks + gate logging -> pause before atomic RPC!
+                workerAArrivedPrePublish();
+                await workerACanResume;
+              } else if (gateLogCount === 2) {
+                // Worker B reclaimed & passed pre-publication checks -> pause briefly while Worker A resumes!
+                workerBArrivedPrePublish();
+                await workerBCanResume;
+              }
+            }
+            return { error: null };
+          },
+          single: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              if (!predicate(scheduleRow)) {
+                return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+              }
+              Object.assign(scheduleRow, updatePayload);
+              return {
+                data: {
+                  id: scheduleRow.id,
+                  status: scheduleRow.status,
+                  block_reason: scheduleRow.block_reason,
+                },
+                error: null,
+              };
+            }
+            if (table === 'stories' && predicate(storyDbRow)) {
+              return { data: { ...storyDbRow }, error: null };
+            }
+            return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+          },
+          maybeSingle: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && predicate(scheduleRow)) {
+              if (updatePayload) Object.assign(scheduleRow, updatePayload);
+              return { data: { id: scheduleRow.id }, error: null };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (expectSingle || table !== 'editorial_schedule') {
+              return resolve({ data: null, error: null });
+            }
+            const matched = predicate(scheduleRow) ? [scheduleRow] : [];
+            if (updatePayload) {
+              for (const row of matched) Object.assign(row, updatePayload);
+            }
+            return resolve({ data: matched.map(r => ({ ...r })), error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    // 1. Start Worker A at t0; it claims __claim:A, passes pre-pub checks, and pauses BEFORE atomic publish
+    const workerAPromise = validateAndPublishDueStories(t0, { vault: mockVault, gsrLedger });
+    await workerAAtPrePublish;
+    const workerAFence = scheduleRow.block_reason;
+    expect(workerAFence).toMatch(/^__claim:/);
+    expect(storyDbRow.status).toBe('scheduled');
+
+    // 2. Worker B starts at tReclaim (+6m > 5m lease); recovers stale claim, reclaims __claim:B, pauses before publish
+    const workerBPromise = validateAndPublishDueStories(tReclaim, { vault: mockVault, gsrLedger });
+    await workerBAtPrePublish;
+    const workerBFence = scheduleRow.block_reason;
+    expect(workerBFence).toMatch(/^__claim:/);
+    expect(workerBFence).not.toBe(workerAFence);
+    expect(storyDbRow.status).toBe('scheduled');
+
+    // 3. Resume Worker A FIRST while story is still unpublished and owned by Worker B!
+    releaseWorkerA();
+    const workerARes = await workerAPromise;
+    expect(workerARes).toHaveLength(1);
+    expect(workerARes[0].passed).toBe(false);
+    // Worker A failed atomic RPC fence, story remained unpublished, and Worker B's claim stayed intact!
+    expect(storyDbRow.status).toBe('scheduled');
+    expect(scheduleRow.status).toBe('in_progress');
+    expect(scheduleRow.block_reason).toBe(workerBFence);
+
+    // 4. Resume Worker B -> publishes cleanly once via atomic RPC!
+    releaseWorkerB();
+    const workerBRes = await workerBPromise;
+    expect(workerBRes).toHaveLength(1);
+    expect(workerBRes[0].checks.filter(c => !c.passed)).toEqual([]);
+    expect(workerBRes[0].passed).toBe(true);
+    expect(storyDbRow.status).toBe('published');
+    expect(scheduleRow.status).toBe('published');
+    expect(scheduleRow.block_reason).toBeNull();
+    expect(rpcAttempts).toEqual([
+      { fence: workerAFence!, published: false, reason: 'claim_ownership_lost' },
+      { fence: workerBFence!, published: true },
+    ]);
   });
 });

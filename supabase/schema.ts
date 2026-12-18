@@ -44,6 +44,25 @@ export interface Database {
           reset_seconds: number;
         }[];
       };
+      fn_publish_scheduled_story_fenced: {
+        Args: {
+          p_schedule_id: string;
+          p_story_id: string;
+          p_claim_fence: string;
+          p_published_at?: string;
+          p_updated_by?: string | null;
+          p_gold_standard_audit?: unknown;
+          p_content_fingerprint?: string | null;
+        };
+        Returns: {
+          published: boolean;
+          reason?: string;
+          schedule_id?: string;
+          story_id?: string;
+          published_at?: string;
+          current_status?: string;
+        };
+      };
     };
   };
 }

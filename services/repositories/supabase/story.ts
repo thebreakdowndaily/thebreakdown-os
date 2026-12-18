@@ -501,6 +501,7 @@ function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Ta
     storyType: 'standard' as import('@/types/canonical').StoryType,
     evidenceScore: row.evidence_score || 0,
     readingTime: row.reading_time || 0,
+    version: typeof (row as { version?: unknown }).version === 'number' ? (row as { version: number }).version : 1,
     publishedAt: row.published_at || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,

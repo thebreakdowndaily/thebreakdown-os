@@ -33,16 +33,25 @@ import {
   validateConflictOfInterestDeclaration,
   validatePhaseCriteriaResponses,
   validateReviewerSubmissionEligibility,
+  VALID_PHASE6_RUN_STAGES,
   type AppendOnlyReviewEvent,
   type AuthenticatedGsrQuorumResult,
   type Phase6MachineEvidenceRecord,
+  type Phase6ProductionRunMetadata,
   type ReviewAssignmentStatus,
   type ReviewDecision,
+  type ReviewEventAction,
   type ReviewerProfile,
   type ReviewerProfileType,
   type ReviewerVerificationState,
   type StoryReviewAssignment,
 } from '@/lib/editorial/gsr-governance';
+
+export interface Phase6EvidenceBundle {
+  evidence: Phase6MachineEvidenceRecord | null;
+  productionRun: Phase6ProductionRunMetadata | null;
+  expectedStoryVersion: number;
+}
 
 export interface GsrLedgerRepository {
   listProfiles(): Promise<ReviewerProfile[]>;
@@ -54,15 +63,40 @@ export interface GsrLedgerRepository {
   updateAssignmentStatus(id: string, status: ReviewAssignmentStatus): Promise<void>;
   revokeAssignmentsForProfile(profileId: string): Promise<void>;
   listEventsForStory(storyId: string): Promise<AppendOnlyReviewEvent[]>;
+  listEventActionsForStory?(storyId: string): Promise<ReviewEventAction[]>;
   insertEvent(event: AppendOnlyReviewEvent & { idempotencyKey?: string }): Promise<AppendOnlyReviewEvent>;
-  getLatestPhase6MachineEvidence?(
+  submitAssignmentEvent?(params: {
+    event: AppendOnlyReviewEvent & { idempotencyKey?: string };
+    nextAssignmentStatus: ReviewAssignmentStatus;
+    expectedStoryId: string;
+    expectedFingerprint: string;
+  }): Promise<{
+    event: AppendOnlyReviewEvent;
+    idempotent: boolean;
+    assignmentStatus: ReviewAssignmentStatus;
+  }>;
+  adjudicateReviewEvent?(params: {
+    targetEventId: string;
+    storyId: string;
+    phaseId: ReviewPhaseId;
+    assignmentId: string;
+    actionKind: 'superseded' | 'revoked';
+    actorUserId: string;
+    actorRole: string;
+    reason: string;
+    replacementEventId?: string;
+    idempotencyKey?: string;
+  }): Promise<{ action: ReviewEventAction; idempotent: boolean }>;
+  getPhase6MachineEvidenceBundle?(
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
-  ): Promise<Phase6MachineEvidenceRecord | null>;
-  recordPhase6MachineEvidence?(
-    record: Phase6MachineEvidenceRecord,
-  ): Promise<Phase6MachineEvidenceRecord>;
+  ): Promise<Phase6EvidenceBundle>;
+  recordServerPhase6MachineEvidence?(params: {
+    story: Story;
+    jobRunId: string;
+    recordedByUserId: string;
+  }): Promise<Phase6MachineEvidenceRecord>;
 }
 
 export class GsrLedgerError extends Error {
@@ -91,6 +125,40 @@ export const GSR_ASSIGNMENT_COLUMNS =
 
 export const GSR_EVENT_COLUMNS =
   'id, assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, notes, conflict_of_interest_declared, superseded_event_id, created_at';
+
+export const GSR_EVENT_ACTION_COLUMNS =
+  'id, target_event_id, story_id, phase_id, assignment_id, action_kind, actor_user_id, actor_role, reason, replacement_event_id, idempotency_key, created_at';
+
+export const GSR_PHASE6_EVIDENCE_COLUMNS =
+  'id, job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, thresholds, execution_source, recorded_by_user_id, created_at';
+
+function mapRpcError(prefix: string, err: unknown): never {
+  if (err instanceof GsrLedgerError || err instanceof CircuitBreakerOpenError) {
+    throw err;
+  }
+  const raw = err as { message?: unknown; code?: unknown; status?: unknown } | null;
+  const code = typeof raw?.code === 'string' ? raw.code : undefined;
+  const message =
+    err instanceof Error
+      ? err.message
+      : typeof raw?.message === 'string'
+        ? raw.message
+        : String(err || 'unknown');
+
+  if (code === '42501') {
+    throw new GsrLedgerError(`${prefix}: ${message}`, 403, { cause: err, code, status: 403 });
+  }
+  if (code === 'P0002') {
+    throw new GsrLedgerError(`${prefix}: ${message}`, 404, { cause: err, code, status: 404 });
+  }
+  if (code === '23505' || code === '40001') {
+    throw new GsrLedgerError(`${prefix}: ${message}`, 409, { cause: err, code, status: 409 });
+  }
+  if (code === '23514' || code === '22000' || code === '22023' || code === '23503') {
+    throw new GsrLedgerError(`${prefix}: ${message}`, 422, { cause: err, code, status: 422 });
+  }
+  throwGsrSupabaseError(prefix, err);
+}
 
 function throwGsrSupabaseError(prefix: string, err: unknown): never {
   if (err instanceof CircuitBreakerOpenError) {
@@ -121,7 +189,29 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
   private profiles = new Map<string, ReviewerProfile>();
   private assignments = new Map<string, StoryReviewAssignment>();
   private events: Array<AppendOnlyReviewEvent & { idempotencyKey?: string }> = [];
+  private eventActions: ReviewEventAction[] = [];
+  private productionRuns = new Map<string, Phase6ProductionRunMetadata>();
+  private storyVersions = new Map<string, number>();
   private phase6Evidence: Phase6MachineEvidenceRecord[] = [];
+
+  upsertProductionRun(run: Phase6ProductionRunMetadata): Phase6ProductionRunMetadata {
+    const saved = { ...run };
+    this.productionRuns.set(saved.id, saved);
+    return { ...saved };
+  }
+
+  getProductionRun(jobRunId: string): Phase6ProductionRunMetadata | null {
+    const found = this.productionRuns.get(jobRunId);
+    return found ? { ...found } : null;
+  }
+
+  setStoryVersion(storyId: string, version: number): void {
+    this.storyVersions.set(storyId, version);
+  }
+
+  getStoryVersion(storyId: string, fallback = 1): number {
+    return this.storyVersions.get(storyId) ?? fallback;
+  }
 
   async listProfiles(): Promise<ReviewerProfile[]> {
     return Array.from(this.profiles.values());
@@ -174,6 +264,10 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     return this.events.filter(e => e.storyId === storyId).map(e => ({ ...e }));
   }
 
+  async listEventActionsForStory(storyId: string): Promise<ReviewEventAction[]> {
+    return this.eventActions.filter(a => a.storyId === storyId).map(a => ({ ...a }));
+  }
+
   async insertEvent(
     event: AppendOnlyReviewEvent & { idempotencyKey?: string }
   ): Promise<AppendOnlyReviewEvent> {
@@ -185,36 +279,218 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     return { ...event };
   }
 
-  async getLatestPhase6MachineEvidence(
+  async submitAssignmentEvent(params: {
+    event: AppendOnlyReviewEvent & { idempotencyKey?: string };
+    nextAssignmentStatus: ReviewAssignmentStatus;
+    expectedStoryId: string;
+    expectedFingerprint: string;
+  }): Promise<{
+    event: AppendOnlyReviewEvent;
+    idempotent: boolean;
+    assignmentStatus: ReviewAssignmentStatus;
+  }> {
+    const { event, nextAssignmentStatus, expectedStoryId, expectedFingerprint } = params;
+    const assignment = this.assignments.get(event.assignmentId);
+    if (!assignment) {
+      throw new GsrLedgerError('Review assignment not found.', 404);
+    }
+    if (assignment.reviewerUserId !== event.reviewerUserId) {
+      throw new GsrLedgerError('Assignment is bound to a different reviewer identity.', 403);
+    }
+
+    if (event.idempotencyKey) {
+      const existing = this.events.find(e => e.idempotencyKey === event.idempotencyKey);
+      if (existing) {
+        if (existing.assignmentId !== event.assignmentId || existing.reviewerUserId !== event.reviewerUserId) {
+          throw new GsrLedgerError('Idempotency key already used for another assignment or reviewer.', 409);
+        }
+        if (
+          existing.decision !== event.decision ||
+          existing.conflictOfInterestDeclared !== event.conflictOfInterestDeclared
+        ) {
+          throw new GsrLedgerError('Idempotency key payload mismatch for existing submission.', 409);
+        }
+        return {
+          event: { ...existing },
+          idempotent: true,
+          assignmentStatus: assignment.status,
+        };
+      }
+    }
+
+    if (assignment.status !== 'assigned') {
+      throw new GsrLedgerError(`Assignment status "${assignment.status}" is not open for submission.`, 409);
+    }
+    if (assignment.storyId !== expectedStoryId || assignment.contentFingerprint !== expectedFingerprint) {
+      throw new GsrLedgerError('Assignment no longer matches story or content fingerprint.', 409);
+    }
+
+    const isTerminal = event.decision === 'pass' || event.decision === 'fail' || event.conflictOfInterestDeclared;
+    if (
+      isTerminal &&
+      this.events.some(
+        e =>
+          e.assignmentId === event.assignmentId &&
+          e.eventKind === 'submitted' &&
+          (e.decision === 'pass' || e.decision === 'fail' || e.conflictOfInterestDeclared)
+      )
+    ) {
+      throw new GsrLedgerError('Assignment already has a terminal review event.', 409);
+    }
+
+    const persisted = { ...event };
+    this.events.push(persisted);
+    if (nextAssignmentStatus !== assignment.status) {
+      this.assignments.set(assignment.id, { ...assignment, status: nextAssignmentStatus });
+    }
+    return {
+      event: { ...persisted },
+      idempotent: false,
+      assignmentStatus: nextAssignmentStatus,
+    };
+  }
+
+  async adjudicateReviewEvent(params: {
+    targetEventId: string;
+    storyId: string;
+    phaseId: ReviewPhaseId;
+    assignmentId: string;
+    actionKind: 'superseded' | 'revoked';
+    actorUserId: string;
+    actorRole: string;
+    reason: string;
+    replacementEventId?: string;
+    idempotencyKey?: string;
+  }): Promise<{ action: ReviewEventAction; idempotent: boolean }> {
+    const target = this.events.find(e => e.id === params.targetEventId);
+    if (!target) {
+      throw new GsrLedgerError('Target review event not found.', 404);
+    }
+    if (target.reviewerUserId === params.actorUserId) {
+      throw new GsrLedgerError('Reviewers cannot adjudicate or clear their own review event.', 403);
+    }
+    if (params.idempotencyKey) {
+      const existing = this.eventActions.find(a => a.idempotencyKey === params.idempotencyKey);
+      if (existing) {
+        if (existing.targetEventId !== params.targetEventId || existing.actorUserId !== params.actorUserId) {
+          throw new GsrLedgerError('Idempotency key already used for another adjudication target or actor.', 409);
+        }
+        return { action: { ...existing }, idempotent: true };
+      }
+    }
+
+    const action: ReviewEventAction = {
+      id: crypto.randomUUID(),
+      targetEventId: target.id,
+      storyId: target.storyId,
+      phaseId: target.phaseId,
+      assignmentId: target.assignmentId,
+      actionKind: params.actionKind,
+      actorUserId: params.actorUserId,
+      actorRole: params.actorRole,
+      reason: params.reason.trim(),
+      replacementEventId: params.replacementEventId,
+      idempotencyKey: params.idempotencyKey,
+      createdAt: new Date().toISOString(),
+    };
+    this.eventActions.push(action);
+
+    const assignment = this.assignments.get(target.assignmentId);
+    if (assignment && assignment.status !== 'revoked') {
+      this.assignments.set(assignment.id, { ...assignment, status: 'revoked' });
+    }
+
+    return { action: { ...action }, idempotent: false };
+  }
+
+  async getPhase6MachineEvidenceBundle(
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
-  ): Promise<Phase6MachineEvidenceRecord | null> {
+  ): Promise<Phase6EvidenceBundle> {
+    const effectiveStoryVersion = this.storyVersions.get(storyId) ?? storyVersion;
     const matching = this.phase6Evidence
       .filter(
         r =>
           r.storyId === storyId &&
           r.contentFingerprint === contentFingerprint &&
-          r.storyVersion === storyVersion,
+          r.storyVersion === effectiveStoryVersion,
       )
       .sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt));
-    if (matching.length > 0) {
-      return { ...matching[0], metrics: { ...matching[0].metrics } };
-    }
     const latestForStory = this.phase6Evidence
       .filter(r => r.storyId === storyId)
       .sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt));
-    return latestForStory[0]
-      ? { ...latestForStory[0], metrics: { ...latestForStory[0].metrics } }
-      : null;
+
+    const selected = matching[0] ?? latestForStory[0] ?? null;
+    if (!selected) {
+      return {
+        evidence: null,
+        productionRun: null,
+        expectedStoryVersion: effectiveStoryVersion,
+      };
+    }
+
+    const run = this.productionRuns.get(selected.jobRunId) ?? null;
+    return {
+      evidence: {
+        ...selected,
+        metrics: { ...selected.metrics },
+        thresholds: { ...selected.thresholds },
+      },
+      productionRun: run ? { ...run } : null,
+      expectedStoryVersion: effectiveStoryVersion,
+    };
   }
 
-  async recordPhase6MachineEvidence(
-    record: Phase6MachineEvidenceRecord,
-  ): Promise<Phase6MachineEvidenceRecord> {
-    const copy: Phase6MachineEvidenceRecord = { ...record, metrics: { ...record.metrics } };
+  async recordServerPhase6MachineEvidence(params: {
+    story: Story;
+    jobRunId: string;
+    recordedByUserId: string;
+  }): Promise<Phase6MachineEvidenceRecord> {
+    const { story, jobRunId, recordedByUserId } = params;
+    const run = this.productionRuns.get(jobRunId);
+    if (!run) {
+      throw new GsrLedgerError(
+        `Production run "${jobRunId}" not found for recording Phase 6 machine evidence.`,
+        404,
+      );
+    }
+    if (run.storyId && run.storyId !== story.id) {
+      throw new GsrLedgerError(
+        `Production run "${jobRunId}" belongs to story "${run.storyId}", not "${story.id}".`,
+        422,
+      );
+    }
+    if (!VALID_PHASE6_RUN_STAGES.has(run.stage)) {
+      throw new GsrLedgerError(
+        `Production run "${jobRunId}" in stage "${run.stage}" is not eligible for Phase 6 evidence.`,
+        422,
+      );
+    }
+
+    const storyVersion = this.storyVersions.get(story.id) ?? story.version ?? 1;
+    const record = createPhase6MachineEvidence(story, {
+      jobRunId: run.id,
+      productionRunVersion: run.version,
+      storyVersion,
+      recordedByUserId,
+    });
+    const copy: Phase6MachineEvidenceRecord = {
+      ...record,
+      metrics: { ...record.metrics },
+      thresholds: { ...record.thresholds },
+    };
     this.phase6Evidence.push(copy);
-    return { ...copy, metrics: { ...copy.metrics } };
+    return { ...copy, metrics: { ...copy.metrics }, thresholds: { ...copy.thresholds } };
+  }
+
+  /** Test helper ONLY for seeding pre-existing/tampered DB rows to test fail-closed verification. */
+  seedPhase6MachineEvidenceRowForTest(record: Phase6MachineEvidenceRecord): void {
+    this.phase6Evidence.push({
+      ...record,
+      metrics: { ...record.metrics },
+      thresholds: { ...record.thresholds },
+    });
   }
 }
 
@@ -479,6 +755,41 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
     if (error) throwGsrSupabaseError('Failed to revoke profile assignments', error);
   }
 
+  private mapEventAction(row: any): ReviewEventAction {
+    return {
+      id: row.id,
+      targetEventId: row.target_event_id,
+      storyId: row.story_id,
+      phaseId: Number(row.phase_id) as ReviewPhaseId,
+      assignmentId: row.assignment_id,
+      actionKind: row.action_kind,
+      actorUserId: row.actor_user_id,
+      actorRole: row.actor_role,
+      reason: row.reason,
+      replacementEventId: row.replacement_event_id ?? undefined,
+      idempotencyKey: row.idempotency_key ?? undefined,
+      createdAt: row.created_at,
+    };
+  }
+
+  private mapPhase6EvidenceRow(row: any): Phase6MachineEvidenceRecord {
+    return {
+      executionSource: row.execution_source,
+      jobRunId: row.job_run_id,
+      productionRunVersion: Number(row.production_run_version),
+      storyId: row.story_id,
+      storyVersion: Number(row.story_version),
+      contentFingerprint: row.content_fingerprint,
+      rulesetVersion: row.ruleset_version,
+      executedAt: row.executed_at,
+      outputDigest: row.output_digest,
+      passed: Boolean(row.passed),
+      metrics: row.metrics,
+      thresholds: row.thresholds,
+      recordedByUserId: row.recorded_by_user_id ?? undefined,
+    };
+  }
+
   async listEventsForStory(storyId: string): Promise<AppendOnlyReviewEvent[]> {
     try {
       const rows = await withSupabaseBreaker(
@@ -497,6 +808,27 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       return rows.map(r => this.mapEvent(r));
     } catch (err) {
       throwGsrSupabaseError('Failed to load GSR events', err);
+    }
+  }
+
+  async listEventActionsForStory(storyId: string): Promise<ReviewEventAction[]> {
+    try {
+      const rows = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('gsr_review_event_actions')
+            .select(GSR_EVENT_ACTION_COLUMNS)
+            .eq('story_id', storyId)
+            .order('created_at', { ascending: true });
+          if (error) throw error;
+          return data || [];
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+      return rows.map(r => this.mapEventAction(r));
+    } catch (err) {
+      throwGsrSupabaseError('Failed to load GSR event actions', err);
     }
   }
 
@@ -552,94 +884,269 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       .select(GSR_EVENT_COLUMNS)
       .single();
     if (error || !data) {
-      throwGsrSupabaseError('Failed to record GSR review event', error || new Error('unknown'));
+      mapRpcError('Failed to record GSR review event', error || new Error('unknown'));
     }
     return this.mapEvent(data);
   }
 
-  async getLatestPhase6MachineEvidence(
+  async submitAssignmentEvent(params: {
+    event: AppendOnlyReviewEvent & { idempotencyKey?: string };
+    nextAssignmentStatus: ReviewAssignmentStatus;
+    expectedStoryId: string;
+    expectedFingerprint: string;
+  }): Promise<{
+    event: AppendOnlyReviewEvent;
+    idempotent: boolean;
+    assignmentStatus: ReviewAssignmentStatus;
+  }> {
+    const reviewerClient = this.reviewerClient;
+    if (!reviewerClient) {
+      throw new GsrLedgerError(
+        'Authenticated reviewer Supabase session is required to submit a GSR review decision.',
+        401,
+      );
+    }
+
+    const { data, error } = await reviewerClient
+      .schema('newsroom')
+      .rpc('fn_gsr_submit_review_decision', {
+        p_assignment_id: params.event.assignmentId,
+        p_decision: params.event.decision,
+        p_criteria_responses: params.event.criteriaResponses,
+        p_notes: params.event.notes ?? null,
+        p_conflict_of_interest_declared: params.event.conflictOfInterestDeclared,
+        p_idempotency_key: params.event.idempotencyKey ?? null,
+        p_expected_story_id: params.expectedStoryId,
+        p_expected_fingerprint: params.expectedFingerprint,
+      });
+
+    if (error || !data) {
+      mapRpcError('Failed to submit atomic GSR review decision', error || new Error('unknown'));
+    }
+
+    const payload = data as {
+      idempotent?: boolean;
+      event: unknown;
+      assignment_status: ReviewAssignmentStatus;
+    };
+    return {
+      event: this.mapEvent(payload.event),
+      idempotent: Boolean(payload.idempotent),
+      assignmentStatus: payload.assignment_status,
+    };
+  }
+
+  async adjudicateReviewEvent(params: {
+    targetEventId: string;
+    storyId: string;
+    phaseId: ReviewPhaseId;
+    assignmentId: string;
+    actionKind: 'superseded' | 'revoked';
+    actorUserId: string;
+    actorRole: string;
+    reason: string;
+    replacementEventId?: string;
+    idempotencyKey?: string;
+  }): Promise<{ action: ReviewEventAction; idempotent: boolean }> {
+    const reviewerClient = this.reviewerClient;
+    if (!reviewerClient) {
+      throw new GsrLedgerError(
+        'Authenticated managing_editor or owner Supabase session is required to adjudicate a GSR review event.',
+        401,
+      );
+    }
+
+    const { data, error } = await reviewerClient
+      .schema('newsroom')
+      .rpc('fn_gsr_adjudicate_review_event', {
+        p_target_event_id: params.targetEventId,
+        p_action_kind: params.actionKind,
+        p_reason: params.reason,
+        p_replacement_event_id: params.replacementEventId ?? null,
+        p_idempotency_key: params.idempotencyKey ?? null,
+      });
+
+    if (error || !data) {
+      mapRpcError('Failed to record GSR event adjudication action', error || new Error('unknown'));
+    }
+
+    const payload = data as { idempotent?: boolean; action: unknown };
+    return {
+      action: this.mapEventAction(payload.action),
+      idempotent: Boolean(payload.idempotent),
+    };
+  }
+
+  async getPhase6MachineEvidenceBundle(
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
-  ): Promise<Phase6MachineEvidenceRecord | null> {
+  ): Promise<Phase6EvidenceBundle> {
     try {
-      const rows = await withSupabaseBreaker(
+      const evidenceRows = await withSupabaseBreaker(
         async () => {
           const { data, error } = await this.client
             .schema('newsroom')
-            .from('story_production_runs')
-            .select('id, story_id, version, evidence_version, gate_preview, updated_at')
+            .from('gsr_phase6_machine_evidence')
+            .select(GSR_PHASE6_EVIDENCE_COLUMNS)
             .eq('story_id', storyId)
-            .order('updated_at', { ascending: false });
+            .order('executed_at', { ascending: false });
           if (error) throw error;
           return data || [];
         },
         { breaker: supabaseDbCircuitBreaker },
       );
 
-      for (const row of rows as Array<{ gate_preview?: Record<string, unknown> | null }>) {
-        const candidate = row?.gate_preview?.phase6MachineEvidence as Phase6MachineEvidenceRecord | undefined;
-        if (
-          candidate &&
-          candidate.storyId === storyId &&
-          candidate.storyVersion === storyVersion &&
-          candidate.contentFingerprint === contentFingerprint
-        ) {
-          return candidate;
-        }
+      if (evidenceRows.length === 0) {
+        return {
+          evidence: null,
+          productionRun: null,
+          expectedStoryVersion: storyVersion,
+        };
       }
-      // Return latest present machine record even if stale/mismatched so caller
-      // classifies stale/mismatched evidence explicitly rather than hiding it.
-      for (const row of rows as Array<{ gate_preview?: Record<string, unknown> | null }>) {
-        const candidate = row?.gate_preview?.phase6MachineEvidence as Phase6MachineEvidenceRecord | undefined;
-        if (candidate) {
-          return candidate;
-        }
-      }
-      return null;
+
+      const storyDbRow = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('public')
+            .from('stories')
+            .select('id, version')
+            .eq('id', storyId)
+            .maybeSingle();
+          if (error) throw error;
+          return data ?? null;
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+
+      const expectedStoryVersion =
+        storyDbRow && typeof storyDbRow.version === 'number' ? storyDbRow.version : storyVersion;
+
+      const mapped = evidenceRows.map(r => this.mapPhase6EvidenceRow(r));
+      const matched = mapped.find(
+        c =>
+          c.storyId === storyId &&
+          c.storyVersion === expectedStoryVersion &&
+          c.contentFingerprint === contentFingerprint,
+      );
+      const selected = matched ?? mapped[0];
+
+      const runRow = await withSupabaseBreaker(
+        async () => {
+          const { data, error } = await this.client
+            .schema('newsroom')
+            .from('story_production_runs')
+            .select('id, story_id, version, stage, sources_count, claims_count, created_at, updated_at')
+            .eq('id', selected.jobRunId)
+            .maybeSingle();
+          if (error) throw error;
+          return data ?? null;
+        },
+        { breaker: supabaseDbCircuitBreaker },
+      );
+
+      const productionRun: Phase6ProductionRunMetadata | null = runRow
+        ? {
+            id: runRow.id,
+            storyId: runRow.story_id ?? undefined,
+            version: Number(runRow.version),
+            stage: runRow.stage,
+            sourcesCount: typeof runRow.sources_count === 'number' ? runRow.sources_count : undefined,
+            claimsCount: typeof runRow.claims_count === 'number' ? runRow.claims_count : undefined,
+            createdAt: runRow.created_at,
+            updatedAt: runRow.updated_at,
+          }
+        : null;
+
+      return {
+        evidence: selected,
+        productionRun,
+        expectedStoryVersion,
+      };
     } catch (err) {
       throwGsrSupabaseError('Failed to load Phase 6 machine evidence', err);
     }
   }
 
-  async recordPhase6MachineEvidence(
-    record: Phase6MachineEvidenceRecord,
-  ): Promise<Phase6MachineEvidenceRecord> {
+  async recordServerPhase6MachineEvidence(params: {
+    story: Story;
+    jobRunId: string;
+    recordedByUserId: string;
+  }): Promise<Phase6MachineEvidenceRecord> {
+    const { story, jobRunId, recordedByUserId } = params;
     try {
-      const { data: existing, error: fetchError } = await this.client
+      const { data: runRow, error: runErr } = await this.client
         .schema('newsroom')
         .from('story_production_runs')
-        .select('id, gate_preview')
-        .eq('id', record.jobRunId)
-        .eq('story_id', record.storyId)
+        .select('id, story_id, version, stage, sources_count, claims_count, created_at, updated_at')
+        .eq('id', jobRunId)
         .maybeSingle();
 
-      if (fetchError) {
-        throw fetchError;
-      }
-      if (!existing) {
+      if (runErr) throw runErr;
+      if (!runRow) {
         throw new GsrLedgerError(
-          `Production run "${record.jobRunId}" not found for recording Phase 6 machine evidence.`,
+          `Production run "${jobRunId}" not found for recording Phase 6 machine evidence.`,
           404,
         );
       }
+      if (runRow.story_id !== story.id) {
+        throw new GsrLedgerError(
+          `Production run "${jobRunId}" belongs to story "${runRow.story_id}", not "${story.id}".`,
+          422,
+        );
+      }
+      if (!VALID_PHASE6_RUN_STAGES.has(runRow.stage)) {
+        throw new GsrLedgerError(
+          `Production run "${jobRunId}" in stage "${runRow.stage}" is not eligible for Phase 6 machine evidence.`,
+          422,
+        );
+      }
 
-      const prevPreview = (existing.gate_preview as Record<string, unknown> | null) ?? {};
-      const { error: updateError } = await this.client
+      const { data: storyRow, error: storyErr } = await this.client
+        .schema('public')
+        .from('stories')
+        .select('id, version')
+        .eq('id', story.id)
+        .maybeSingle();
+
+      if (storyErr) throw storyErr;
+      if (!storyRow) {
+        throw new GsrLedgerError(`Story "${story.id}" not found for Phase 6 machine evidence.`, 404);
+      }
+
+      const record = createPhase6MachineEvidence(story, {
+        jobRunId: runRow.id,
+        productionRunVersion: Number(runRow.version),
+        storyVersion: Number(storyRow.version),
+        recordedByUserId,
+      });
+
+      const { data: inserted, error: insertErr } = await this.client
         .schema('newsroom')
-        .from('story_production_runs')
-        .update({
-          gate_preview: {
-            ...prevPreview,
-            phase6MachineEvidence: record,
-          },
-          updated_at: new Date().toISOString(),
+        .from('gsr_phase6_machine_evidence')
+        .insert({
+          job_run_id: record.jobRunId,
+          production_run_version: record.productionRunVersion,
+          story_id: record.storyId,
+          story_version: record.storyVersion,
+          content_fingerprint: record.contentFingerprint,
+          ruleset_version: record.rulesetVersion,
+          executed_at: record.executedAt,
+          output_digest: record.outputDigest,
+          passed: record.passed,
+          metrics: record.metrics,
+          thresholds: record.thresholds,
+          execution_source: record.executionSource,
+          recorded_by_user_id: recordedByUserId,
         })
-        .eq('id', record.jobRunId)
-        .eq('story_id', record.storyId);
+        .select(GSR_PHASE6_EVIDENCE_COLUMNS)
+        .single();
 
-      if (updateError) throw updateError;
-      return record;
+      if (insertErr || !inserted) {
+        mapRpcError('Failed to persist Phase 6 machine evidence', insertErr || new Error('unknown'));
+      }
+
+      return this.mapPhase6EvidenceRow(inserted);
     } catch (err) {
       if (err instanceof GsrLedgerError) throw err;
       throwGsrSupabaseError('Failed to persist Phase 6 machine evidence', err);
@@ -878,6 +1385,12 @@ export class GsrLedgerService {
       );
     }
 
+    const nextStatus: ReviewAssignmentStatus = input.conflictOfInterestDeclared
+      ? 'revoked'
+      : input.decision === 'pass' || input.decision === 'fail'
+        ? 'completed'
+        : 'assigned';
+
     const event: AppendOnlyReviewEvent & { idempotencyKey?: string } = {
       id: crypto.randomUUID(),
       assignmentId: assignment.id,
@@ -897,52 +1410,140 @@ export class GsrLedgerService {
       createdAt: new Date().toISOString(),
     };
 
-    const persisted = await this.repo.insertEvent(event);
-    if (event.conflictOfInterestDeclared) {
-      await this.repo.updateAssignmentStatus(assignment.id, 'revoked');
-    } else if (input.decision === 'pass') {
-      await this.repo.updateAssignmentStatus(assignment.id, 'completed');
+    let persisted: AppendOnlyReviewEvent;
+    if (this.repo.submitAssignmentEvent) {
+      const atomic = await this.repo.submitAssignmentEvent({
+        event,
+        nextAssignmentStatus: nextStatus,
+        expectedStoryId: story.id,
+        expectedFingerprint: event.contentFingerprint,
+      });
+      persisted = atomic.event;
+    } else {
+      persisted = await this.repo.insertEvent(event);
+      if (nextStatus !== 'assigned') {
+        await this.repo.updateAssignmentStatus(assignment.id, nextStatus);
+      }
     }
 
     const quorum = await this.evaluateStoryQuorum(story);
     return { event: persisted, quorum };
   }
 
-  async recordPhase6MachineEvidence(
+  async adjudicateReviewEvent(
     actor: Principal | null | undefined,
     story: Story,
-    options?: { jobRunId?: string; evidence?: Phase6MachineEvidenceRecord },
-  ): Promise<Phase6MachineEvidenceRecord> {
-    assertEditorialAuthority(actor);
-    if (!this.repo.recordPhase6MachineEvidence) {
+    input: {
+      targetEventId: string;
+      actionKind: 'superseded' | 'revoked';
+      reason: string;
+      replacementEventId?: string;
+      idempotencyKey?: string;
+    },
+  ): Promise<{ action: ReviewEventAction; quorum: AuthenticatedGsrQuorumResult }> {
+    assertManagingAuthority(actor);
+    if (!this.repo.adjudicateReviewEvent) {
       throw new GsrLedgerError(
-        'Phase 6 machine evidence persistence is not supported by this repository.',
+        'GSR event adjudication persistence is not supported by this repository.',
         503,
       );
     }
-    const record =
-      options?.evidence ??
-      createPhase6MachineEvidence(story, {
-        jobRunId: options?.jobRunId || crypto.randomUUID(),
-      });
-    return this.repo.recordPhase6MachineEvidence(record);
+
+    const reason = (input.reason || '').trim();
+    if (reason.length < 3) {
+      throw new GsrLedgerError('Adjudication reason must be at least 3 characters.', 422);
+    }
+
+    const events = await this.repo.listEventsForStory(story.id);
+    const target = events.find(e => e.id === input.targetEventId);
+    if (!target || target.storyId !== story.id) {
+      throw new GsrLedgerError('Target GSR review event not found for this story.', 404);
+    }
+    if (target.reviewerUserId === actor.userId) {
+      throw new GsrLedgerError('Reviewers cannot supersede or clear their own review event.', 403);
+    }
+
+    if (input.replacementEventId) {
+      const replacement = events.find(e => e.id === input.replacementEventId);
+      if (!replacement) {
+        throw new GsrLedgerError('Replacement review event not found.', 404);
+      }
+      if (
+        replacement.storyId !== target.storyId ||
+        replacement.phaseId !== target.phaseId ||
+        replacement.contentFingerprint !== target.contentFingerprint ||
+        replacement.eventKind !== 'submitted' ||
+        replacement.decision !== 'pass' ||
+        replacement.conflictOfInterestDeclared ||
+        replacement.reviewerUserId === target.reviewerUserId
+      ) {
+        throw new GsrLedgerError(
+          'Replacement event must be a non-conflicted approving review by an independent reviewer for the same phase and fingerprint.',
+          422,
+        );
+      }
+    }
+
+    const { action } = await this.repo.adjudicateReviewEvent({
+      targetEventId: target.id,
+      storyId: target.storyId,
+      phaseId: target.phaseId,
+      assignmentId: target.assignmentId,
+      actionKind: input.actionKind,
+      actorUserId: actor.userId,
+      actorRole: actor.role,
+      reason,
+      replacementEventId: input.replacementEventId,
+      idempotencyKey: input.idempotencyKey,
+    });
+
+    const quorum = await this.evaluateStoryQuorum(story);
+    return { action, quorum };
   }
 
-  async evaluateStoryQuorum(
+  async recordPhase6MachineEvidence(
+    actor: Principal | null | undefined,
     story: Story,
-    phase6MachineEvidence?: Phase6MachineEvidenceRecord | null,
-  ): Promise<AuthenticatedGsrQuorumResult> {
+    options: { jobRunId: string },
+  ): Promise<Phase6MachineEvidenceRecord> {
+    assertEditorialAuthority(actor);
+    const jobRunId = typeof options?.jobRunId === 'string' ? options.jobRunId.trim() : '';
+    if (!jobRunId) {
+      throw new GsrLedgerError(
+        'Phase 6 machine evidence requires a real server-side story_production_runs jobRunId.',
+        422,
+      );
+    }
+    if (!this.repo.recordServerPhase6MachineEvidence) {
+      throw new GsrLedgerError(
+        'Server-side Phase 6 machine evidence persistence is not supported by this repository.',
+        503,
+      );
+    }
+    return this.repo.recordServerPhase6MachineEvidence({
+      story,
+      jobRunId,
+      recordedByUserId: actor.userId,
+    });
+  }
+
+  async evaluateStoryQuorum(story: Story): Promise<AuthenticatedGsrQuorumResult> {
     const fingerprint = computeStoryContentFingerprint(story);
     const storyVersion = story.version || 1;
-    const [profiles, assignments, events, loadedEvidence] = await Promise.all([
+    const [profiles, assignments, events, eventActions, phase6Bundle] = await Promise.all([
       this.repo.listProfiles(),
       this.repo.listAssignmentsForStory(story.id),
       this.repo.listEventsForStory(story.id),
-      phase6MachineEvidence !== undefined
-        ? Promise.resolve(phase6MachineEvidence)
-        : this.repo.getLatestPhase6MachineEvidence
-          ? this.repo.getLatestPhase6MachineEvidence(story.id, fingerprint, storyVersion)
-          : Promise.resolve(null),
+      this.repo.listEventActionsForStory
+        ? this.repo.listEventActionsForStory(story.id)
+        : Promise.resolve([]),
+      this.repo.getPhase6MachineEvidenceBundle
+        ? this.repo.getPhase6MachineEvidenceBundle(story.id, fingerprint, storyVersion)
+        : Promise.resolve({
+            evidence: null,
+            productionRun: null,
+            expectedStoryVersion: storyVersion,
+          }),
     ]);
 
     return evaluateAuthenticatedGsrQuorum({
@@ -950,7 +1551,10 @@ export class GsrLedgerService {
       profiles,
       assignments,
       events,
-      phase6MachineEvidence: loadedEvidence,
+      eventActions,
+      phase6MachineEvidence: phase6Bundle.evidence,
+      phase6ProductionRun: phase6Bundle.productionRun,
+      expectedStoryVersion: phase6Bundle.expectedStoryVersion,
     });
   }
 
@@ -960,24 +1564,10 @@ export class GsrLedgerService {
     projectedAuditRecord: GoldStandardAuditRecord | null;
     violations: string[];
   }> {
-    const fingerprint = computeStoryContentFingerprint(story);
-    const storyVersion = story.version || 1;
-    const [profiles, assignments, events, machineEvidence] = await Promise.all([
+    const [profiles, quorum] = await Promise.all([
       this.repo.listProfiles(),
-      this.repo.listAssignmentsForStory(story.id),
-      this.repo.listEventsForStory(story.id),
-      this.repo.getLatestPhase6MachineEvidence
-        ? this.repo.getLatestPhase6MachineEvidence(story.id, fingerprint, storyVersion)
-        : Promise.resolve(null),
+      this.evaluateStoryQuorum(story),
     ]);
-
-    const quorum = evaluateAuthenticatedGsrQuorum({
-      story,
-      profiles,
-      assignments,
-      events,
-      phase6MachineEvidence: machineEvidence,
-    });
 
     const projectedAuditRecord = projectAuditRecordFromAuthenticatedQuorum(story, quorum, profiles);
     return {

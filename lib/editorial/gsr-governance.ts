@@ -23,8 +23,10 @@
 
 import crypto from 'node:crypto';
 import type { Story } from '@/types/canonical';
-import { countNarrativeWords } from '@/lib/story/narrative-metrics';
+import { countNarrativeWords, getEditorialNarrativeTarget } from '@/lib/story/narrative-metrics';
+import { getSource } from '@/lib/knowledge/source-registry';
 import { computeStoryContentFingerprint } from './content-fingerprint';
+import { EDITORIAL_RELEASE_HOLDS } from './release-holds';
 import {
   PHASE_CONFIG,
   type GoldStandardAuditRecord,
@@ -98,6 +100,23 @@ export interface AppendOnlyReviewEvent {
   supersededEventId?: string;
   createdAt: string;
 }
+
+export interface ReviewEventAction {
+  id: string;
+  targetEventId: string;
+  storyId: string;
+  phaseId: ReviewPhaseId;
+  assignmentId: string;
+  actionKind: 'superseded' | 'revoked';
+  actorUserId: string;
+  actorRole: string;
+  reason: string;
+  replacementEventId?: string;
+  idempotencyKey?: string;
+  createdAt: string;
+}
+
+const ADJUDICATION_AUTHORITY_ROLES = new Set(['managing_editor', 'owner']);
 
 export interface PhaseQuorumStatus {
   phaseId: ReviewPhaseId;
@@ -318,19 +337,54 @@ export function validateConflictOfInterestDeclaration(params: {
   return { valid: true };
 }
 
-export const PHASE6_MACHINE_RULESET_VERSION = 'phase6-density-v1';
+export const PHASE6_MACHINE_RULESET_VERSION = 'phase6-density-v2';
 export const PHASE6_MACHINE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
+export const VALID_PHASE6_RUN_STAGES = new Set([
+  'draft_compiled',
+  'gate_evaluated',
+  'awaiting_human_approval',
+  'publishing',
+  'published',
+  'blocked',
+]);
 
 export interface Phase6MachineMetrics {
+  blocksCount: number;
   claimsCount: number;
   verifiedClaimsCount: number;
+  sourcedClaimsCount: number;
   sourcesCount: number;
   primarySourcesCount: number;
+  retractedSourcesCount: number;
   narrativeWordCount: number;
 }
 
+export interface Phase6ObjectiveThresholds {
+  minBlocks: number;
+  minSources: number;
+  minClaims: number;
+  requireAllClaimsVerified: boolean;
+  maxRetractedSources: number;
+  minNarrativeWords: number | null;
+  requireClaimSourceLinks: boolean;
+  sourceDocumentBasis: string;
+}
+
+export interface Phase6ProductionRunMetadata {
+  id: string;
+  storyId?: string;
+  version: number;
+  stage: string;
+  sourcesCount?: number;
+  claimsCount?: number;
+  createdAt: string;
+  updatedAt: string;
+}
+
 export interface Phase6MachineEvidenceRecord {
+  executionSource: 'server_machine_execution';
   jobRunId: string;
+  productionRunVersion: number;
   storyId: string;
   storyVersion: number;
   contentFingerprint: string;
@@ -339,27 +393,174 @@ export interface Phase6MachineEvidenceRecord {
   outputDigest: string;
   passed: boolean;
   metrics: Phase6MachineMetrics;
+  thresholds: Phase6ObjectiveThresholds;
+  recordedByUserId?: string;
+}
+
+const ENFORCED_LONG_FORM_STORY_TYPES = new Set([
+  'feature',
+  'explainer',
+  'analysis',
+  'investigation_chapter',
+]);
+
+/**
+ * Derives Phase 6 objective thresholds strictly from codified editorial standards:
+ * - `lib/editorial/publication-gate.ts` Gates 5, 6, 7, 7b, 12 (structural & claim verification baseline)
+ * - `lib/story/narrative-metrics.ts` & Gate 16 (minimum narrative word targets for feature/explainer/analysis/investigation_chapter)
+ * Does not invent quantitative thresholds where editorial documents do not define them.
+ */
+export function getPhase6ObjectiveThresholds(story: Story): Phase6ObjectiveThresholds {
+  const isEnforcedFeature = Boolean(
+    (story as { isFeatureStory?: boolean }).isFeatureStory ||
+    ENFORCED_LONG_FORM_STORY_TYPES.has(String(story.storyType || '')) ||
+    Object.prototype.hasOwnProperty.call(EDITORIAL_RELEASE_HOLDS, story.slug || '')
+  );
+
+  return {
+    minBlocks: 1,
+    minSources: 1,
+    minClaims: 1,
+    requireAllClaimsVerified: true,
+    maxRetractedSources: 0,
+    minNarrativeWords: isEnforcedFeature ? getEditorialNarrativeTarget(story) : null,
+    requireClaimSourceLinks: isEnforcedFeature,
+    sourceDocumentBasis: isEnforcedFeature
+      ? 'publication-gate.ts(5,6,7,7b,12,16)+narrative-metrics.ts'
+      : 'publication-gate.ts(5,6,7,7b,12)',
+  };
+}
+
+export function computePhase6MachineMetrics(story: Story): Phase6MachineMetrics {
+  const blocks = Array.isArray(story.blocks) ? story.blocks : [];
+  const claims = Array.isArray(story.claims) ? story.claims : [];
+  const sources = Array.isArray(story.sources) ? story.sources : [];
+
+  const verifiedClaimsCount = claims.filter((c) => {
+    const status = String(
+      (c as { status?: string; verificationStatus?: string }).status ||
+      (c as { verificationStatus?: string }).verificationStatus ||
+      ''
+    ).toLowerCase();
+    return !['unverified', 'unsupported', 'not_supported', 'rejected', 'disputed'].includes(status);
+  }).length;
+
+  const sourcedClaimsCount = claims.filter((c) => {
+    const item = c as { source?: unknown; sourceId?: unknown; sourceUrl?: unknown };
+    return Boolean(item.source || item.sourceId || item.sourceUrl);
+  }).length;
+
+  const primarySourcesCount = sources.filter(
+    (s) => Number((s as { tier?: unknown }).tier) === 1
+  ).length;
+
+  const retractedSourcesCount = sources.filter((s) => {
+    const item = s as { id?: string; status?: string; verificationStatus?: string };
+    if (item.status === 'retracted' || item.verificationStatus === 'retracted') return true;
+    if (item.id) {
+      const canonical = getSource(item.id);
+      if (canonical && canonical.verificationStatus === 'retracted') return true;
+    }
+    return false;
+  }).length;
+
+  const narrativeWordCount = countNarrativeWords(blocks as any);
+
+  return {
+    blocksCount: blocks.length,
+    claimsCount: claims.length,
+    verifiedClaimsCount,
+    sourcedClaimsCount,
+    sourcesCount: sources.length,
+    primarySourcesCount,
+    retractedSourcesCount,
+    narrativeWordCount,
+  };
+}
+
+export function evaluatePhase6ObjectiveThresholds(
+  story: Story,
+  metrics: Phase6MachineMetrics,
+): { passed: boolean; violations: string[]; thresholds: Phase6ObjectiveThresholds } {
+  const thresholds = getPhase6ObjectiveThresholds(story);
+  const violations: string[] = [];
+
+  if (metrics.blocksCount < thresholds.minBlocks) {
+    violations.push(`Phase 6 requires at least ${thresholds.minBlocks} content block(s) (found ${metrics.blocksCount}).`);
+  }
+  if (metrics.sourcesCount < thresholds.minSources) {
+    violations.push(`Phase 6 requires at least ${thresholds.minSources} source(s) (found ${metrics.sourcesCount}).`);
+  }
+  if (metrics.claimsCount < thresholds.minClaims) {
+    violations.push(`Phase 6 requires at least ${thresholds.minClaims} claim(s) (found ${metrics.claimsCount}).`);
+  }
+  if (thresholds.requireAllClaimsVerified && metrics.verifiedClaimsCount !== metrics.claimsCount) {
+    violations.push(
+      `Phase 6 requires all ${metrics.claimsCount} claims to be verified (found ${metrics.verifiedClaimsCount} verified).`
+    );
+  }
+  if (thresholds.requireClaimSourceLinks && metrics.sourcedClaimsCount !== metrics.claimsCount) {
+    violations.push(
+      `Phase 6 requires all ${metrics.claimsCount} feature claims to cite a source link (found ${metrics.sourcedClaimsCount}).`
+    );
+  }
+  if (metrics.retractedSourcesCount > thresholds.maxRetractedSources) {
+    violations.push(`Phase 6 detected ${metrics.retractedSourcesCount} retracted source(s).`);
+  }
+  if (thresholds.minNarrativeWords !== null && metrics.narrativeWordCount < thresholds.minNarrativeWords) {
+    violations.push(
+      `Phase 6 requires at least ${thresholds.minNarrativeWords} narrative words for ${story.storyType || 'feature'} (found ${metrics.narrativeWordCount}).`
+    );
+  }
+
+  return {
+    passed: violations.length === 0,
+    violations,
+    thresholds,
+  };
 }
 
 function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDigest'>): string {
   return JSON.stringify({
+    executionSource: record.executionSource,
     jobRunId: record.jobRunId,
+    productionRunVersion: record.productionRunVersion,
     storyId: record.storyId,
     storyVersion: record.storyVersion,
     contentFingerprint: record.contentFingerprint,
     rulesetVersion: record.rulesetVersion,
     executedAt: record.executedAt,
     passed: record.passed,
+    recordedByUserId: record.recordedByUserId ?? null,
     metrics: {
+      blocksCount: record.metrics.blocksCount,
       claimsCount: record.metrics.claimsCount,
       verifiedClaimsCount: record.metrics.verifiedClaimsCount,
+      sourcedClaimsCount: record.metrics.sourcedClaimsCount,
       sourcesCount: record.metrics.sourcesCount,
       primarySourcesCount: record.metrics.primarySourcesCount,
+      retractedSourcesCount: record.metrics.retractedSourcesCount,
       narrativeWordCount: record.metrics.narrativeWordCount,
+    },
+    thresholds: {
+      minBlocks: record.thresholds.minBlocks,
+      minSources: record.thresholds.minSources,
+      minClaims: record.thresholds.minClaims,
+      requireAllClaimsVerified: record.thresholds.requireAllClaimsVerified,
+      maxRetractedSources: record.thresholds.maxRetractedSources,
+      minNarrativeWords: record.thresholds.minNarrativeWords,
+      requireClaimSourceLinks: record.thresholds.requireClaimSourceLinks,
+      sourceDocumentBasis: record.thresholds.sourceDocumentBasis,
     },
   });
 }
 
+/**
+ * Computes an unkeyed SHA-256 integrity checksum over the Phase 6 record.
+ * Note: A plain SHA-256 digest is NOT a cryptographic signature or proof of origin;
+ * origin authenticity rests on trusted server-side DB persistence bound to
+ * `newsroom.story_production_runs` and `public.stories`.
+ */
 export function computePhase6MachineOutputDigest(
   record: Omit<Phase6MachineEvidenceRecord, 'outputDigest'>,
 ): string {
@@ -367,52 +568,38 @@ export function computePhase6MachineOutputDigest(
 }
 
 /**
- * Evaluates objective Phase 6 machine density/provenance metrics for a story
- * and signs the record digest bound to exact story ID, version, fingerprint, jobRunId,
- * ruleset version, and timestamp. Does NOT replace human editor review in Phase 6.
+ * Computes Phase 6 metrics and objective threshold evaluation for a story, bound to
+ * an authoritative production run row (`jobRunId`, `productionRunVersion`),
+ * database story version, content fingerprint, ruleset version, and timestamp.
+ * Does NOT replace human editor review in Phase 6.
  */
 export function createPhase6MachineEvidence(
   story: Story,
   options: {
     jobRunId: string;
+    productionRunVersion?: number;
+    storyVersion?: number;
     executedAt?: string;
     rulesetVersion?: string;
+    recordedByUserId?: string;
   },
 ): Phase6MachineEvidenceRecord {
-  const claims = Array.isArray(story.claims) ? story.claims : [];
-  const sources = Array.isArray(story.sources) ? story.sources : [];
-  const verifiedClaimsCount = claims.filter((c) => {
-    const status = String((c as { status?: string; verificationStatus?: string }).status ||
-      (c as { verificationStatus?: string }).verificationStatus || '').toLowerCase();
-    return status !== 'unverified' && status !== 'unsupported' && status !== 'rejected' && status !== 'disputed';
-  }).length;
-  const primarySourcesCount = sources.filter((s) => Number((s as { tier?: unknown }).tier) === 1).length;
-  const narrativeWordCount = countNarrativeWords(story.blocks as any);
-
-  const metrics: Phase6MachineMetrics = {
-    claimsCount: claims.length,
-    verifiedClaimsCount,
-    sourcesCount: sources.length,
-    primarySourcesCount,
-    narrativeWordCount,
-  };
-
-  const passed =
-    metrics.claimsCount >= 1 &&
-    metrics.verifiedClaimsCount === metrics.claimsCount &&
-    metrics.sourcesCount >= 1 &&
-    Array.isArray(story.blocks) &&
-    story.blocks.length > 0;
+  const metrics = computePhase6MachineMetrics(story);
+  const evaluation = evaluatePhase6ObjectiveThresholds(story, metrics);
 
   const base: Omit<Phase6MachineEvidenceRecord, 'outputDigest'> = {
+    executionSource: 'server_machine_execution',
     jobRunId: options.jobRunId,
+    productionRunVersion: options.productionRunVersion ?? 1,
     storyId: story.id,
-    storyVersion: story.version || 1,
+    storyVersion: options.storyVersion ?? story.version ?? 1,
     contentFingerprint: computeStoryContentFingerprint(story),
     rulesetVersion: options.rulesetVersion ?? PHASE6_MACHINE_RULESET_VERSION,
     executedAt: options.executedAt ?? new Date().toISOString(),
-    passed,
+    passed: evaluation.passed,
     metrics,
+    thresholds: evaluation.thresholds,
+    ...(options.recordedByUserId ? { recordedByUserId: options.recordedByUserId } : {}),
   };
 
   return {
@@ -424,8 +611,21 @@ export function createPhase6MachineEvidence(
 export function verifyPhase6MachineEvidence(
   story: Story,
   evidence: Phase6MachineEvidenceRecord | null | undefined,
-  now: Date = new Date(),
+  nowOrOptions:
+    | Date
+    | {
+        now?: Date;
+        productionRun?: Phase6ProductionRunMetadata | null;
+        expectedStoryVersion?: number;
+      } = new Date(),
 ): { valid: boolean; violations: string[] } {
+  const now = nowOrOptions instanceof Date ? nowOrOptions : (nowOrOptions.now ?? new Date());
+  const productionRun = nowOrOptions instanceof Date ? undefined : nowOrOptions.productionRun;
+  const expectedVersion =
+    (nowOrOptions instanceof Date ? undefined : nowOrOptions.expectedStoryVersion) ??
+    story.version ??
+    1;
+
   if (!evidence || typeof evidence !== 'object') {
     return {
       valid: false,
@@ -435,10 +635,15 @@ export function verifyPhase6MachineEvidence(
 
   const violations: string[] = [];
   const expectedFingerprint = computeStoryContentFingerprint(story);
-  const expectedVersion = story.version || 1;
 
+  if (evidence.executionSource !== 'server_machine_execution') {
+    violations.push('Phase 6 machine evidence must originate from a trusted server_machine_execution.');
+  }
   if (!evidence.jobRunId || typeof evidence.jobRunId !== 'string' || evidence.jobRunId.trim().length === 0) {
     violations.push('Phase 6 machine evidence is missing a valid jobRunId.');
+  }
+  if (!Number.isInteger(evidence.productionRunVersion) || evidence.productionRunVersion < 1) {
+    violations.push('Phase 6 machine evidence is missing a valid productionRunVersion.');
   }
   if (evidence.storyId !== story.id) {
     violations.push(`Phase 6 machine evidence storyId mismatch (expected "${story.id}", found "${evidence.storyId}").`);
@@ -469,26 +674,115 @@ export function verifyPhase6MachineEvidence(
     }
   }
 
+  // Verify actual production-run row metadata when supplied (mandatory in server/DB checks).
+  if (productionRun !== undefined) {
+    if (!productionRun) {
+      violations.push(
+        `Phase 6 machine evidence references missing or unverifiable production run "${evidence.jobRunId}".`
+      );
+    } else {
+      if (productionRun.id !== evidence.jobRunId) {
+        violations.push(
+          `Phase 6 production run metadata ID mismatch (expected "${evidence.jobRunId}", found "${productionRun.id}").`
+        );
+      }
+      if (productionRun.storyId && productionRun.storyId !== story.id) {
+        violations.push(
+          `Phase 6 production run "${productionRun.id}" belongs to story "${productionRun.storyId}", not "${story.id}".`
+        );
+      }
+      if (productionRun.version !== evidence.productionRunVersion) {
+        violations.push(
+          `Phase 6 production run row version mismatch (expected ${productionRun.version}, recorded ${evidence.productionRunVersion}).`
+        );
+      }
+      if (!VALID_PHASE6_RUN_STAGES.has(productionRun.stage)) {
+        violations.push(
+          `Phase 6 production run stage "${productionRun.stage}" is not eligible for Phase 6 verification.`
+        );
+      }
+      const runCreatedMs = Date.parse(productionRun.createdAt);
+      if (!Number.isNaN(executedMs) && !Number.isNaN(runCreatedMs) && executedMs < runCreatedMs - 1_000) {
+        violations.push('Phase 6 machine evidence executedAt predates the production run creation timestamp.');
+      }
+    }
+  }
+
+  // Independently recompute metrics and thresholds from authoritative story content.
+  const recomputedMetrics = computePhase6MachineMetrics(story);
+  const thresholdEval = evaluatePhase6ObjectiveThresholds(story, recomputedMetrics);
+
+  if (productionRun) {
+    if (
+      typeof productionRun.claimsCount === 'number' &&
+      productionRun.claimsCount > 0 &&
+      productionRun.claimsCount !== recomputedMetrics.claimsCount
+    ) {
+      violations.push(
+        `Phase 6 production run claims_count (${productionRun.claimsCount}) mismatches story claims (${recomputedMetrics.claimsCount}).`
+      );
+    }
+    if (
+      typeof productionRun.sourcesCount === 'number' &&
+      productionRun.sourcesCount > 0 &&
+      productionRun.sourcesCount !== recomputedMetrics.sourcesCount
+    ) {
+      violations.push(
+        `Phase 6 production run sources_count (${productionRun.sourcesCount}) mismatches story sources (${recomputedMetrics.sourcesCount}).`
+      );
+    }
+  }
+
   if (!evidence.metrics || typeof evidence.metrics !== 'object') {
     violations.push('Phase 6 machine evidence is missing density metrics.');
   } else {
-    if (!/^[a-f0-9]{64}$/i.test(evidence.outputDigest || '')) {
-      violations.push('Phase 6 machine evidence outputDigest must be a valid SHA-256 hex digest.');
-    } else {
-      const expectedDigest = computePhase6MachineOutputDigest({
-        jobRunId: evidence.jobRunId,
-        storyId: evidence.storyId,
-        storyVersion: evidence.storyVersion,
-        contentFingerprint: evidence.contentFingerprint,
-        rulesetVersion: evidence.rulesetVersion,
-        executedAt: evidence.executedAt,
-        passed: evidence.passed,
-        metrics: evidence.metrics,
-      });
-      if (evidence.outputDigest.toLowerCase() !== expectedDigest.toLowerCase()) {
-        violations.push('Phase 6 machine evidence outputDigest failed integrity verification.');
+    const metricKeys = Object.keys(recomputedMetrics) as Array<keyof Phase6MachineMetrics>;
+    for (const key of metricKeys) {
+      if (evidence.metrics[key] !== recomputedMetrics[key]) {
+        violations.push(
+          `Phase 6 machine evidence metric "${key}" (${String(evidence.metrics[key])}) contradicts recomputed story value (${recomputedMetrics[key]}).`
+        );
       }
     }
+  }
+
+  if (!evidence.thresholds || typeof evidence.thresholds !== 'object') {
+    violations.push('Phase 6 machine evidence is missing objective threshold definitions.');
+  } else {
+    const thresholdKeys = Object.keys(thresholdEval.thresholds) as Array<keyof Phase6ObjectiveThresholds>;
+    for (const key of thresholdKeys) {
+      if (evidence.thresholds[key] !== thresholdEval.thresholds[key]) {
+        violations.push(
+          `Phase 6 machine evidence threshold "${key}" does not match authoritative editorial standard.`
+        );
+      }
+    }
+  }
+
+  if (!evidence.metrics || !evidence.thresholds || !/^[a-f0-9]{64}$/i.test(evidence.outputDigest || '')) {
+    violations.push('Phase 6 machine evidence outputDigest must be a valid SHA-256 hex checksum.');
+  } else {
+    const expectedDigest = computePhase6MachineOutputDigest({
+      executionSource: evidence.executionSource,
+      jobRunId: evidence.jobRunId,
+      productionRunVersion: evidence.productionRunVersion,
+      storyId: evidence.storyId,
+      storyVersion: evidence.storyVersion,
+      contentFingerprint: evidence.contentFingerprint,
+      rulesetVersion: evidence.rulesetVersion,
+      executedAt: evidence.executedAt,
+      passed: evidence.passed,
+      metrics: evidence.metrics,
+      thresholds: evidence.thresholds,
+      ...(evidence.recordedByUserId ? { recordedByUserId: evidence.recordedByUserId } : {}),
+    });
+    if (evidence.outputDigest.toLowerCase() !== expectedDigest.toLowerCase()) {
+      violations.push('Phase 6 machine evidence outputDigest checksum failed integrity verification.');
+    }
+  }
+
+  if (!thresholdEval.passed) {
+    violations.push(...thresholdEval.violations);
   }
 
   if (evidence.passed !== true) {
@@ -624,13 +918,27 @@ export function evaluateAuthenticatedGsrQuorum(params: {
   profiles: ReviewerProfile[];
   assignments: StoryReviewAssignment[];
   events: AppendOnlyReviewEvent[];
+  eventActions?: ReviewEventAction[];
   phase6MachineEvidence?: Phase6MachineEvidenceRecord | null;
+  phase6ProductionRun?: Phase6ProductionRunMetadata | null;
+  expectedStoryVersion?: number;
   now?: Date;
 }): AuthenticatedGsrQuorumResult {
-  const { story, profiles, assignments, events, phase6MachineEvidence, now = new Date() } = params;
+  const {
+    story,
+    profiles,
+    assignments,
+    events,
+    eventActions = [],
+    phase6MachineEvidence,
+    phase6ProductionRun,
+    expectedStoryVersion,
+    now = new Date(),
+  } = params;
   const currentFingerprint = computeStoryContentFingerprint(story);
   const profileMap = new Map(profiles.map(p => [p.id, p]));
   const assignmentMap = new Map(assignments.map(a => [a.id, a]));
+  const eventById = new Map(events.map(ev => [ev.id, ev]));
 
   const revokedEventIds = new Set<string>();
   const supersededEventIds = new Set<string>();
@@ -640,6 +948,24 @@ export function evaluateAuthenticatedGsrQuorum(params: {
     }
     if (ev.eventKind === 'superseded' && ev.supersededEventId) {
       supersededEventIds.add(ev.supersededEventId);
+    }
+  }
+
+  const sortedActions = [...eventActions].sort(
+    (a, b) => Date.parse(a.createdAt) - Date.parse(b.createdAt)
+  );
+  for (const action of sortedActions) {
+    if (action.storyId !== story.id) continue;
+    const targetEvent = eventById.get(action.targetEventId);
+    if (!targetEvent || targetEvent.storyId !== story.id || targetEvent.phaseId !== action.phaseId) continue;
+    if (!ADJUDICATION_AUTHORITY_ROLES.has(action.actorRole)) continue;
+    if (action.actorUserId === targetEvent.reviewerUserId) continue;
+    if (!action.reason || action.reason.trim().length === 0) continue;
+
+    if (action.actionKind === 'revoked') {
+      revokedEventIds.add(action.targetEventId);
+    } else if (action.actionKind === 'superseded') {
+      supersededEventIds.add(action.targetEventId);
     }
   }
 
@@ -789,7 +1115,11 @@ export function evaluateAuthenticatedGsrQuorum(params: {
         );
       }
     } else if (phaseId === 6) {
-      const machineCheck = verifyPhase6MachineEvidence(story, phase6MachineEvidence, now);
+      const machineCheck = verifyPhase6MachineEvidence(story, phase6MachineEvidence, {
+        now,
+        productionRun: phase6ProductionRun,
+        expectedStoryVersion,
+      });
       if (!machineCheck.valid) {
         reasons.push(...machineCheck.violations);
       }

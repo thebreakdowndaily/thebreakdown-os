@@ -302,7 +302,7 @@ export async function evaluatePublicationContractAsync(
   const publishedAt = targetStory.publishedAt || existingStory?.publishedAt || now.toISOString();
 
   const updatedStory: Story = {
-    ...targetStory,
+    ...effectiveTargetStory,
     status: 'published',
     publicationStatus: 'published',
     publishedAt,
