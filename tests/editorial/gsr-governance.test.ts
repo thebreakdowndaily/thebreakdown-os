@@ -4,13 +4,16 @@ import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerpr
 import { validateGoldStandardAuditRecord } from '@/lib/editorial/gold-standard-review';
 import {
   buildPassingChecklistResponses,
+  canonicalizePhase6UtcTimestamp,
   computePhase6MachineOutputDigest,
   createHistoricalBackfillPhase6Evidence,
   createPhase6MachineEvidence,
   evaluateAuthenticatedGsrQuorum,
   PHASE6_MACHINE_RULESET_VERSION,
   projectAuditRecordFromAuthenticatedQuorum,
+  tryCanonicalizePhase6UtcTimestamp,
   validateReviewerSubmissionEligibility,
+  verifyPhase6MachineEvidence,
   type AppendOnlyReviewEvent,
   type Phase6MachineEvidenceRecord,
   type Phase6ProductionRunMetadata,
@@ -741,5 +744,90 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     });
     expect(backfillQuorum.phases[6].satisfied).toBe(false);
     expect(backfillQuorum.allPhasesSatisfied).toBe(false);
+  });
+
+  it('Seventh Pass Tests A-D: canonicalizes equivalent UTC/offset timestamps, distinguishes 1ms deltas, and fails closed on invalid timestamps', () => {
+    const story = buildStory({ version: 1, contentRevision: 1 });
+    const utcZ = '2026-12-18T10:00:00.123Z';
+    const utcPlus00 = '2026-12-18T10:00:00.123+00:00';
+    const istPlus0530 = '2026-12-18T15:30:00.123+05:30';
+    const pgTextMicros = '2026-12-18 10:00:00.123000+00';
+    const shifted1Ms = '2026-12-18T10:00:00.124Z';
+    const evaluationNow = new Date('2026-12-18T10:05:00.000Z');
+
+    const baseEvidence = createPhase6MachineEvidence(story, {
+      jobRunId: 'run-tz-canon-1',
+      productionRunVersion: 1,
+      storyVersion: 1,
+      storyContentRevision: 1,
+      executedAt: utcZ,
+      recordedByUserId: 'u-editor-tz',
+    });
+
+    // Test A: Equivalent UTC representations produce identical digests & pass verification
+    const digestUtcZ = computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: utcZ });
+    const digestUtcPlus00 = computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: utcPlus00 });
+    const digestPgText = computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: pgTextMicros });
+    expect(digestUtcPlus00).toBe(digestUtcZ);
+    expect(digestPgText).toBe(digestUtcZ);
+    expect(
+      verifyPhase6MachineEvidence(story, { ...baseEvidence, executedAt: utcPlus00 }, evaluationNow).valid,
+    ).toBe(true);
+
+    // Test B: Equivalent non-UTC timezone (+05:30) produces the exact same digest & passes verification
+    const digestIst = computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: istPlus0530 });
+    expect(digestIst).toBe(digestUtcZ);
+    expect(
+      verifyPhase6MachineEvidence(story, { ...baseEvidence, executedAt: istPlus0530 }, evaluationNow).valid,
+    ).toBe(true);
+
+    // Test C: Genuinely different instant (+1ms) changes digest & fails verification
+    const digestShifted = computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: shifted1Ms });
+    expect(digestShifted).not.toBe(digestUtcZ);
+    const tamperedVerify = verifyPhase6MachineEvidence(
+      story,
+      { ...baseEvidence, executedAt: shifted1Ms },
+      evaluationNow,
+    );
+    expect(tamperedVerify.valid).toBe(false);
+    expect(tamperedVerify.violations.some(v => v.includes('outputDigest checksum failed'))).toBe(true);
+
+    // Test D: Invalid / empty / offset-less / calendar-overflow timestamps fail closed everywhere
+    for (const badTs of [
+      '',
+      '   ',
+      'not-a-timestamp',
+      '2026',
+      '2026-12-18',
+      '2026-12-18T10:00:00',
+      '2026-02-30T10:00:00Z',
+    ]) {
+      expect(tryCanonicalizePhase6UtcTimestamp(badTs)).toBeNull();
+      expect(() => canonicalizePhase6UtcTimestamp(badTs)).toThrow(/Invalid Phase 6 executedAt timestamp/);
+      expect(() => computePhase6MachineOutputDigest({ ...baseEvidence, executedAt: badTs })).toThrow();
+      expect(() =>
+        createPhase6MachineEvidence(story, { jobRunId: 'run-tz-bad', executedAt: badTs }),
+      ).toThrow();
+      expect(() =>
+        createHistoricalBackfillPhase6Evidence(story, {
+          jobRunId: 'run-tz-bad',
+          productionRunVersion: 1,
+          runStageAtExecution: 'published',
+          storyVersion: 1,
+          storyContentRevision: 1,
+          actorUserId: 'u-me-bad',
+          backfillReason: 'Invalid timestamp backfill check',
+          executedAt: badTs,
+        }),
+      ).toThrow();
+
+      const invalidVerify = verifyPhase6MachineEvidence(
+        story,
+        { ...baseEvidence, executedAt: badTs },
+        evaluationNow,
+      );
+      expect(invalidVerify.valid).toBe(false);
+      expect(invalidVerify.violations.some(v => v.includes('missing a valid executedAt timestamp'))).toBe(true);
+    }
   });
 });

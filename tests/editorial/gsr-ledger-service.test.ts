@@ -11,6 +11,7 @@ import {
   buildPassingChecklistResponses,
   computePhase6MachineOutputDigest,
   createPhase6MachineEvidence,
+  verifyPhase6MachineEvidence,
 } from '@/lib/editorial/gsr-governance';
 import {
   GsrLedgerError,
@@ -1349,6 +1350,246 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       expect(capturedRpcArgs?.p_expected_story_content_revision).toBe(2);
       expect(sbBackfill.executionSource).toBe('historical_backfill');
       expect(sbBackfill.outputDigest).toBe(computePhase6MachineOutputDigest(sbBackfill));
+    });
+
+    it('Seventh Pass Tests E-G: Supabase PostgREST timezone reformatting (+05:30 and +00:00) verifies cleanly across normal & backfill round trips and rejects 1ms/malformed tamper', async () => {
+      const toOffsetString = (isoUtc: string, offsetMinutes: number, suffix: string): string => {
+        const shifted = new Date(Date.parse(isoUtc) + offsetMinutes * 60_000);
+        return shifted.toISOString().replace('Z', suffix);
+      };
+
+      const story = makeStory({
+        id: 'story-seventh-sb-1',
+        slug: 'seventh-sb-1',
+        status: 'review',
+        version: 2,
+        contentRevision: 2,
+      });
+      const editor = makePrincipal('u-ed-seventh', 'editor');
+      const me = makePrincipal('u-me-seventh', 'managing_editor');
+
+      const normalRun = {
+        id: 'run-seventh-normal-1',
+        story_id: story.id,
+        version: 2,
+        stage: 'awaiting_human_approval',
+        sources_count: story.sources.length,
+        claims_count: story.claims.length,
+        created_at: '2026-12-16T00:00:00.000Z',
+        updated_at: new Date().toISOString(),
+      };
+      const pubRun = {
+        id: 'run-seventh-pub-1',
+        story_id: story.id,
+        version: 5,
+        stage: 'published',
+        sources_count: story.sources.length,
+        claims_count: story.claims.length,
+        created_at: '2026-12-16T00:00:00.000Z',
+        updated_at: new Date().toISOString(),
+      };
+      const storyRow = { id: story.id, version: 2, content_revision: 2 };
+
+      const storedEvidenceRows: any[] = [];
+      let readFormatMode: 'utc_plus00' | 'ist_plus0530' | 'tampered_plus1ms' | 'invalid_ts' = 'utc_plus00';
+
+      const formatPostgrestRow = (row: any) => {
+        const utcIso = row._storedUtcIso as string;
+        let formattedTs = toOffsetString(utcIso, 0, '+00:00');
+        if (readFormatMode === 'ist_plus0530') {
+          formattedTs = toOffsetString(utcIso, 330, '+05:30');
+        } else if (readFormatMode === 'tampered_plus1ms') {
+          const shifted1ms = new Date(Date.parse(utcIso) + 1).toISOString();
+          formattedTs = toOffsetString(shifted1ms, 330, '+05:30');
+        } else if (readFormatMode === 'invalid_ts') {
+          formattedTs = 'not-a-valid-pg-timestamp';
+        }
+        const clone = { ...row, executed_at: formattedTs };
+        delete clone._storedUtcIso;
+        return clone;
+      };
+
+      const realisticSupabase = {
+        schema: (schemaName: string) => ({
+          from: (table: string) => ({
+            select: () => ({
+              eq: (_col: string, val: unknown) => ({
+                order: async () => ({
+                  data:
+                    schemaName === 'newsroom' && table === 'gsr_phase6_machine_evidence'
+                      ? storedEvidenceRows
+                          .filter(r => r.story_id === val)
+                          .map(formatPostgrestRow)
+                      : [],
+                  error: null,
+                }),
+                maybeSingle: async () => {
+                  if (schemaName === 'newsroom' && table === 'story_production_runs') {
+                    const found = val === normalRun.id ? normalRun : val === pubRun.id ? pubRun : null;
+                    return { data: found, error: null };
+                  }
+                  if (schemaName === 'public' && table === 'stories') {
+                    return { data: val === storyRow.id ? storyRow : null, error: null };
+                  }
+                  return { data: null, error: null };
+                },
+              }),
+            }),
+            insert: (payload: any) => ({
+              select: () => ({
+                single: async () => {
+                  // Realistic DB does NOT echo original Z string; returns +05:30 PostgREST TIMESTAMPTZ
+                  const dbRow = {
+                    id: 'ev-sb-norm-1',
+                    ...payload,
+                    _storedUtcIso: payload.executed_at,
+                    executed_at: toOffsetString(payload.executed_at, 330, '+05:30'),
+                    created_at: '2026-12-18T10:00:00+00:00',
+                  };
+                  storedEvidenceRows.push(dbRow);
+                  const clone = { ...dbRow };
+                  delete clone._storedUtcIso;
+                  return { data: clone, error: null };
+                },
+              }),
+            }),
+          }),
+          rpc: async (_fn: string, args: Record<string, unknown>) => {
+            const dbRow = {
+              id: 'ev-sb-bf-1',
+              job_run_id: args.p_job_run_id,
+              production_run_version: args.p_expected_run_version,
+              run_stage_at_execution: args.p_expected_run_stage,
+              story_id: args.p_story_id,
+              story_version: args.p_expected_story_version,
+              story_content_revision: args.p_expected_story_content_revision,
+              content_fingerprint: args.p_content_fingerprint,
+              ruleset_version: args.p_ruleset_version,
+              _storedUtcIso: args.p_executed_at,
+              // DB returns +05:30 text instead of input UTC Z
+              executed_at: toOffsetString(String(args.p_executed_at), 330, '+05:30'),
+              output_digest: args.p_output_digest,
+              passed: args.p_passed,
+              metrics: args.p_metrics,
+              thresholds: args.p_thresholds,
+              execution_source: 'historical_backfill',
+              recorded_by_user_id: args.p_actor_user_id,
+              backfill_reason: args.p_backfill_reason,
+              backfill_actor_user_id: args.p_actor_user_id,
+            };
+            storedEvidenceRows.push(dbRow);
+            const clone = { ...dbRow };
+            delete clone._storedUtcIso;
+            return { data: clone, error: null };
+          },
+        }),
+      };
+
+      const sbRepo = new SupabaseGsrLedgerRepository(realisticSupabase as any);
+
+      // Test E: Normal Supabase round trip (insert returns +05:30, reload returns +00:00 -> verifies!)
+      const createdNormal = await sbRepo.recordServerPhase6MachineEvidence({
+        story,
+        jobRunId: normalRun.id,
+        recordedByUserId: editor.userId,
+      });
+      readFormatMode = 'utc_plus00';
+      const reloadedBundleUtc00 = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        createdNormal.contentFingerprint,
+        2,
+        2,
+      );
+      expect(reloadedBundleUtc00.evidence?.outputDigest).toBe(createdNormal.outputDigest);
+      const checkUtc00 = verifyPhase6MachineEvidence(story, reloadedBundleUtc00.evidence, {
+        productionRun: reloadedBundleUtc00.productionRun,
+        expectedStoryVersion: reloadedBundleUtc00.expectedStoryVersion,
+        expectedContentRevision: reloadedBundleUtc00.expectedContentRevision,
+      });
+      expect(checkUtc00.valid).toBe(true);
+      expect(checkUtc00.violations).toEqual([]);
+
+      // Test E (non-UTC reload): reload returns +05:30 -> still verifies identically
+      readFormatMode = 'ist_plus0530';
+      const reloadedBundleIst = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        createdNormal.contentFingerprint,
+        2,
+        2,
+      );
+      const checkIst = verifyPhase6MachineEvidence(story, reloadedBundleIst.evidence, {
+        productionRun: reloadedBundleIst.productionRun,
+        expectedStoryVersion: reloadedBundleIst.expectedStoryVersion,
+        expectedContentRevision: reloadedBundleIst.expectedContentRevision,
+      });
+      expect(checkIst.valid).toBe(true);
+
+      // Test G (Tamper detection): +1ms DB shift -> verification MUST reject
+      readFormatMode = 'tampered_plus1ms';
+      const tamperedBundle = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        createdNormal.contentFingerprint,
+        2,
+        2,
+      );
+      const tamperedCheck = verifyPhase6MachineEvidence(story, tamperedBundle.evidence, {
+        productionRun: tamperedBundle.productionRun,
+        expectedStoryVersion: tamperedBundle.expectedStoryVersion,
+        expectedContentRevision: tamperedBundle.expectedContentRevision,
+      });
+      expect(tamperedCheck.valid).toBe(false);
+      expect(tamperedCheck.violations.some(v => v.includes('outputDigest checksum failed'))).toBe(true);
+
+      // Test G (Invalid DB timestamp): malformed executed_at -> mapper preserves invalid raw string & verifier rejects without throwing
+      readFormatMode = 'invalid_ts';
+      const invalidTsBundle = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        createdNormal.contentFingerprint,
+        2,
+        2,
+      );
+      expect(invalidTsBundle.evidence?.executedAt).toBe('not-a-valid-pg-timestamp');
+      const invalidTsCheck = verifyPhase6MachineEvidence(story, invalidTsBundle.evidence, {
+        productionRun: invalidTsBundle.productionRun,
+        expectedStoryVersion: invalidTsBundle.expectedStoryVersion,
+        expectedContentRevision: invalidTsBundle.expectedContentRevision,
+      });
+      expect(invalidTsCheck.valid).toBe(false);
+      expect(invalidTsCheck.violations.some(v => v.includes('missing a valid executedAt timestamp'))).toBe(true);
+
+      // Test F: Historical-backfill round trip (RPC returns +05:30, reload returns +00:00)
+      storedEvidenceRows.length = 0;
+      const backfilledSb = await sbRepo.backfillServerPhase6MachineEvidence({
+        story,
+        jobRunId: pubRun.id,
+        actorUserId: me.userId,
+        reason: 'Seventh pass timezone canonicalization backfill check',
+      });
+      expect(backfilledSb.executionSource).toBe('historical_backfill');
+      expect(backfilledSb.productionRunVersion).toBe(5);
+      expect(backfilledSb.runStageAtExecution).toBe('published');
+      expect(backfilledSb.storyVersion).toBe(2);
+      expect(backfilledSb.storyContentRevision).toBe(2);
+      expect(backfilledSb.backfillActorUserId).toBe(me.userId);
+      expect(backfilledSb.outputDigest).toBe(computePhase6MachineOutputDigest(backfilledSb));
+
+      readFormatMode = 'utc_plus00';
+      const bfBundle = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        backfilledSb.contentFingerprint,
+        2,
+        2,
+      );
+      expect(bfBundle.evidence?.outputDigest).toBe(
+        computePhase6MachineOutputDigest(bfBundle.evidence!),
+      );
+      expect(
+        verifyPhase6MachineEvidence(story, bfBundle.evidence, {
+          productionRun: bfBundle.productionRun,
+          expectedStoryVersion: 2,
+          expectedContentRevision: 2,
+        }).valid,
+      ).toBe(false);
     });
   });
 });

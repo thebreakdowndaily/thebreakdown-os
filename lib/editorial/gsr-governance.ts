@@ -529,7 +529,78 @@ export function evaluatePhase6ObjectiveThresholds(
   };
 }
 
+const ISO_OR_POSTGREST_TIMESTAMPTZ_RE =
+  /^(\d{4})-(\d{2})-(\d{2})[T ](\d{2}):(\d{2}):(\d{2})(?:\.(\d+))?(Z|([+-])(\d{2})(?::?(\d{2}))?)$/i;
+
+/**
+ * Parses an explicit ISO-8601 / PostgreSQL TIMESTAMPTZ string (with required timezone offset)
+ * into a canonical millisecond-precision UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`).
+ * Returns `null` for empty, offset-less, calendar-invalid, or unparseable inputs.
+ */
+export function tryCanonicalizePhase6UtcTimestamp(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed) return null;
+
+  const match = ISO_OR_POSTGREST_TIMESTAMPTZ_RE.exec(trimmed);
+  if (!match) return null;
+
+  const year = Number(match[1]);
+  const month = Number(match[2]);
+  const day = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = Number(match[6]);
+  const fractionRaw = match[7] ?? '';
+  const tzToken = match[8];
+  const tzSign = match[9];
+  const tzHour = match[10] ? Number(match[10]) : 0;
+  const tzMinute = match[11] ? Number(match[11]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59 ||
+    tzHour > 23 ||
+    tzMinute > 59
+  ) {
+    return null;
+  }
+
+  const calendarProbe = new Date(Date.UTC(year, month - 1, day));
+  if (
+    calendarProbe.getUTCFullYear() !== year ||
+    calendarProbe.getUTCMonth() !== month - 1 ||
+    calendarProbe.getUTCDate() !== day
+  ) {
+    return null;
+  }
+
+  const millisecond = Number(fractionRaw.slice(0, 3).padEnd(3, '0'));
+  const offsetSign = tzToken.toUpperCase() === 'Z' ? 0 : tzSign === '-' ? -1 : 1;
+  const offsetMs = offsetSign * (tzHour * 60 + tzMinute) * 60_000;
+  const utcMs = Date.UTC(year, month - 1, day, hour, minute, second, millisecond) - offsetMs;
+  if (!Number.isFinite(utcMs)) return null;
+
+  return new Date(utcMs).toISOString();
+}
+
+export function canonicalizePhase6UtcTimestamp(value: string): string {
+  const canonical = tryCanonicalizePhase6UtcTimestamp(value);
+  if (!canonical) {
+    throw new Error(
+      `Invalid Phase 6 executedAt timestamp "${String(value)}": expected an explicit ISO-8601/TIMESTAMPTZ timestamp with timezone offset.`,
+    );
+  }
+  return canonical;
+}
+
 function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDigest'>): string {
+  const canonicalExecutedAt = canonicalizePhase6UtcTimestamp(record.executedAt);
   const payload: Record<string, unknown> = {
     executionSource: record.executionSource,
     jobRunId: record.jobRunId,
@@ -540,7 +611,7 @@ function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDi
     storyContentRevision: record.storyContentRevision ?? null,
     contentFingerprint: record.contentFingerprint,
     rulesetVersion: record.rulesetVersion,
-    executedAt: record.executedAt,
+    executedAt: canonicalExecutedAt,
     passed: record.passed,
     recordedByUserId: record.recordedByUserId ?? null,
     metrics: {
@@ -615,7 +686,7 @@ export function createPhase6MachineEvidence(
     storyContentRevision: options.storyContentRevision ?? story.contentRevision ?? 1,
     contentFingerprint: computeStoryContentFingerprint(story),
     rulesetVersion: options.rulesetVersion ?? PHASE6_MACHINE_RULESET_VERSION,
-    executedAt: options.executedAt ?? new Date().toISOString(),
+    executedAt: canonicalizePhase6UtcTimestamp(options.executedAt ?? new Date().toISOString()),
     passed: evaluation.passed,
     metrics,
     thresholds: evaluation.thresholds,
@@ -660,7 +731,7 @@ export function createHistoricalBackfillPhase6Evidence(
     storyContentRevision: options.storyContentRevision,
     contentFingerprint: computeStoryContentFingerprint(story),
     rulesetVersion: options.rulesetVersion ?? PHASE6_MACHINE_RULESET_VERSION,
-    executedAt: options.executedAt ?? new Date().toISOString(),
+    executedAt: canonicalizePhase6UtcTimestamp(options.executedAt ?? new Date().toISOString()),
     passed: evaluation.passed,
     metrics,
     thresholds: evaluation.thresholds,
@@ -771,8 +842,9 @@ export function verifyPhase6MachineEvidence(
     );
   }
 
-  const executedMs = Date.parse(evidence.executedAt);
-  if (!evidence.executedAt || Number.isNaN(executedMs)) {
+  const canonicalExecutedAt = tryCanonicalizePhase6UtcTimestamp(evidence.executedAt);
+  const executedMs = canonicalExecutedAt ? Date.parse(canonicalExecutedAt) : Number.NaN;
+  if (!canonicalExecutedAt || Number.isNaN(executedMs)) {
     violations.push('Phase 6 machine evidence is missing a valid executedAt timestamp.');
   } else {
     if (executedMs > now.getTime() + 60_000) {
@@ -876,7 +948,7 @@ export function verifyPhase6MachineEvidence(
 
   if (!evidence.metrics || !evidence.thresholds || !/^[a-f0-9]{64}$/i.test(evidence.outputDigest || '')) {
     violations.push('Phase 6 machine evidence outputDigest must be a valid SHA-256 hex checksum.');
-  } else {
+  } else if (canonicalExecutedAt) {
     const expectedDigest = computePhase6MachineOutputDigest({
       executionSource: evidence.executionSource,
       jobRunId: evidence.jobRunId,
@@ -887,11 +959,17 @@ export function verifyPhase6MachineEvidence(
       storyContentRevision: evidence.storyContentRevision,
       contentFingerprint: evidence.contentFingerprint,
       rulesetVersion: evidence.rulesetVersion,
-      executedAt: evidence.executedAt,
+      executedAt: canonicalExecutedAt,
       passed: evidence.passed,
       metrics: evidence.metrics,
       thresholds: evidence.thresholds,
       ...(evidence.recordedByUserId ? { recordedByUserId: evidence.recordedByUserId } : {}),
+      ...(evidence.executionSource === 'historical_backfill'
+        ? {
+            backfillActorUserId: evidence.backfillActorUserId,
+            backfillReason: evidence.backfillReason,
+          }
+        : {}),
     });
     if (evidence.outputDigest.toLowerCase() !== expectedDigest.toLowerCase()) {
       violations.push('Phase 6 machine evidence outputDigest checksum failed integrity verification.');

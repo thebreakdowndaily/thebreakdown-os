@@ -32,6 +32,7 @@ import {
   PHASE6_EVIDENCE_CREATION_STAGES,
   PHASE_REQUIRED_PROFILE_TYPES,
   projectAuditRecordFromAuthenticatedQuorum,
+  tryCanonicalizePhase6UtcTimestamp,
   validateConflictOfInterestDeclaration,
   validatePhaseCriteriaResponses,
   validateReviewerSubmissionEligibility,
@@ -874,6 +875,15 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
   }
 
   private mapPhase6EvidenceRow(row: any): Phase6MachineEvidenceRecord {
+    const rawExecutedAt = row.executed_at;
+    const canonicalExecutedAt =
+      tryCanonicalizePhase6UtcTimestamp(rawExecutedAt) ??
+      (rawExecutedAt instanceof Date && !Number.isNaN(rawExecutedAt.getTime())
+        ? rawExecutedAt.toISOString()
+        : typeof rawExecutedAt === 'string'
+          ? rawExecutedAt
+          : '');
+
     return {
       executionSource: row.execution_source,
       jobRunId: row.job_run_id,
@@ -890,7 +900,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           : Number(row.story_content_revision),
       contentFingerprint: row.content_fingerprint,
       rulesetVersion: row.ruleset_version,
-      executedAt: row.executed_at,
+      executedAt: canonicalExecutedAt,
       outputDigest: row.output_digest,
       passed: Boolean(row.passed),
       metrics: row.metrics,

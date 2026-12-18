@@ -3056,7 +3056,7 @@ async function runDirectDatabaseTests() {
       // Test D (DB Backfill Digest): Run with version=3 & stage='published', story version=2 & content_revision=2
       const dStoryId = 'f6666666-6666-4666-8666-666666666601';
       const dRunId = 'f6666666-6666-4666-8666-666666666602';
-      const dExecutedAt = '2026-12-18T10:00:00.000Z';
+      const dExecutedAt = '2026-12-18T10:00:00.123Z';
       const dMetrics = {
         blocksCount: 4,
         claimsCount: 3,
@@ -3134,7 +3134,11 @@ async function runDirectDatabaseTests() {
         await client.query(
           `SELECT id, execution_source, job_run_id, production_run_version, run_stage_at_execution,
                   story_id, story_version, story_content_revision, content_fingerprint, ruleset_version,
-                  executed_at, output_digest, passed, metrics, thresholds, recorded_by_user_id,
+                  executed_at::text AS pg_raw_executed_at,
+                  to_char(executed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"') AS pg_utc_offset_text,
+                  to_char(executed_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+05:30"') AS pg_ist_offset_text,
+                  to_char((executed_at + interval '1 millisecond') AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+05:30"') AS pg_tampered_ist_text,
+                  output_digest, passed, metrics, thresholds, recorded_by_user_id,
                   backfill_actor_user_id, backfill_reason
              FROM newsroom.gsr_phase6_machine_evidence
             WHERE job_run_id = $1`,
@@ -3142,24 +3146,30 @@ async function runDirectDatabaseTests() {
         )
       ).rows[0];
 
-      const recomputedFromDb = computePhase6MachineOutputDigest({
-        executionSource: persistedBf.execution_source,
-        jobRunId: persistedBf.job_run_id,
-        productionRunVersion: Number(persistedBf.production_run_version),
-        runStageAtExecution: persistedBf.run_stage_at_execution,
-        storyId: persistedBf.story_id,
-        storyVersion: Number(persistedBf.story_version),
-        storyContentRevision: Number(persistedBf.story_content_revision),
-        contentFingerprint: persistedBf.content_fingerprint,
-        rulesetVersion: persistedBf.ruleset_version,
-        executedAt: new Date(persistedBf.executed_at).toISOString(),
-        passed: Boolean(persistedBf.passed),
-        metrics: persistedBf.metrics,
-        thresholds: persistedBf.thresholds,
-        recordedByUserId: persistedBf.recorded_by_user_id,
-        backfillActorUserId: persistedBf.backfill_actor_user_id,
-        backfillReason: persistedBf.backfill_reason,
-      });
+      const makeDigestFromRawTs = (rawExecutedAt: string) =>
+        computePhase6MachineOutputDigest({
+          executionSource: persistedBf.execution_source,
+          jobRunId: persistedBf.job_run_id,
+          productionRunVersion: Number(persistedBf.production_run_version),
+          runStageAtExecution: persistedBf.run_stage_at_execution,
+          storyId: persistedBf.story_id,
+          storyVersion: Number(persistedBf.story_version),
+          storyContentRevision: Number(persistedBf.story_content_revision),
+          contentFingerprint: persistedBf.content_fingerprint,
+          rulesetVersion: persistedBf.ruleset_version,
+          executedAt: rawExecutedAt,
+          passed: Boolean(persistedBf.passed),
+          metrics: persistedBf.metrics,
+          thresholds: persistedBf.thresholds,
+          recordedByUserId: persistedBf.recorded_by_user_id,
+          backfillActorUserId: persistedBf.backfill_actor_user_id,
+          backfillReason: persistedBf.backfill_reason,
+        });
+
+      const recomputedFromUtcPlus00 = makeDigestFromRawTs(persistedBf.pg_utc_offset_text);
+      const recomputedFromIstPlus0530 = makeDigestFromRawTs(persistedBf.pg_ist_offset_text);
+      const recomputedFromPgText = makeDigestFromRawTs(persistedBf.pg_raw_executed_at);
+      const recomputedFromTampered1Ms = makeDigestFromRawTs(persistedBf.pg_tampered_ist_text);
 
       assert(
         persistedBf.execution_source === 'historical_backfill' &&
@@ -3167,8 +3177,11 @@ async function runDirectDatabaseTests() {
           persistedBf.run_stage_at_execution === 'published' &&
           persistedBf.story_version === 2 &&
           persistedBf.story_content_revision === 2 &&
-          persistedBf.output_digest === recomputedFromDb,
-        'Sixth Pass Test D (DB): persisted historical_backfill digest matches recomputed digest over final locked DB fields',
+          persistedBf.output_digest === recomputedFromUtcPlus00 &&
+          persistedBf.output_digest === recomputedFromIstPlus0530 &&
+          persistedBf.output_digest === recomputedFromPgText &&
+          persistedBf.output_digest !== recomputedFromTampered1Ms,
+        'Sixth & Seventh Pass Test D/G (DB): persisted digest matches unmodified Postgres +00:00, +05:30, and ::text formats while rejecting +1ms shift',
       );
 
       // Test E (DB): Append-only UPDATE & DELETE blocked on backfill row
