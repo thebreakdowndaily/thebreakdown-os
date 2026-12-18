@@ -227,6 +227,120 @@ async function main() {
     assert(gsrTables.rows[0]?.cnt === 5, 'Path B (Staging): all 5 GSR tables created with RLS without colliding on 037');
   });
 
+  // Sixth-Pass Test A & E: Legacy Phase 6 records created before 20261218180000 retain unknown (NULL)
+  // provenance after applying 20261218180000 + 20261218210000 and remain strictly append-only.
+  await runClusterTest('legacy-phase6-migration', async (client) => {
+    const preFourthMigrations = forwardMigrations.filter(f => f < '20261218180000');
+    const fourthAndFifthMigrations = forwardMigrations.filter(f => f >= '20261218180000');
+    assert(preFourthMigrations.length >= 4 && fourthAndFifthMigrations.length >= 2, 'Test A: located pre- and post-chronology forward migrations');
+
+    await applyFiles(client, migrationsDir, seq001To035);
+    await applyFiles(client, migrationsDir, preFourthMigrations);
+
+    const legacyPubStoryId = '44444444-4444-4444-8444-444444444401';
+    const legacyAwaitStoryId = '44444444-4444-4444-8444-444444444402';
+    const newStoryId = '44444444-4444-4444-8444-444444444403';
+    const legacyPubRunId = '55555555-5555-4555-8555-555555555501';
+    const legacyAwaitRunId = '55555555-5555-4555-8555-555555555502';
+    const newRunId = '55555555-5555-4555-8555-555555555503';
+
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, published_at)
+       VALUES ($1, 'legacy-p6-pub', 'Legacy P6 Published', 'published', now()),
+              ($2, 'legacy-p6-await', 'Legacy P6 Await', 'review', NULL),
+              ($3, 'new-p6-await', 'New P6 Await', 'review', NULL)`,
+      [legacyPubStoryId, legacyAwaitStoryId, newStoryId],
+    );
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id)
+       VALUES ($1, 'leg-pub', 'Legacy Pub', 'briefing', 'policy', 'u1', 'published', 4, $4),
+              ($2, 'leg-await', 'Legacy Await', 'briefing', 'policy', 'u1', 'awaiting_human_approval', 2, $5),
+              ($3, 'new-await', 'New Await', 'briefing', 'policy', 'u1', 'awaiting_human_approval', 1, $6)`,
+      [legacyPubRunId, legacyAwaitRunId, newRunId, legacyPubStoryId, legacyAwaitStoryId, newStoryId],
+    );
+
+    // Insert legacy Phase 6 rows under pre-20261218180000 permitted stage rules (both published and awaiting_human_approval)
+    const legPubEv = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence
+           (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 4, $2, 1, 'fp-leg-pub', 'phase6-density-v2', now(), repeat('a', 64), true, '{"claimsCount":1}'::jsonb)
+         RETURNING id`,
+        [legacyPubRunId, legacyPubStoryId],
+      )
+    ).rows[0].id as string;
+
+    const legAwaitEv = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence
+           (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 2, $2, 1, 'fp-leg-await', 'phase6-density-v2', now(), repeat('b', 64), true, '{"claimsCount":1}'::jsonb)
+         RETURNING id`,
+        [legacyAwaitRunId, legacyAwaitStoryId],
+      )
+    ).rows[0].id as string;
+
+    // Now apply Fourth + Fifth/Sixth-Pass lifecycle migrations
+    await applyFiles(client, migrationsDir, fourthAndFifthMigrations);
+
+    // Verify neither legacy row was falsely stamped with a trusted creation stage or revision
+    const afterMigr = (
+      await client.query(
+        `SELECT id, run_stage_at_execution, story_content_revision, execution_source
+           FROM newsroom.gsr_phase6_machine_evidence
+          WHERE id IN ($1, $2)
+          ORDER BY id`,
+        [legPubEv, legAwaitEv],
+      )
+    ).rows;
+    assert(
+      afterMigr.length === 2 &&
+        afterMigr.every(
+          r =>
+            r.run_stage_at_execution === null &&
+            r.story_content_revision === null &&
+            r.execution_source === 'server_machine_execution',
+        ),
+      'Test A (Legacy migration): pre-existing published & awaiting_human_approval rows retain NULL (unknown) provenance without fabrication',
+    );
+
+    // Insert a new server_machine_execution row AFTER migration -> trigger binds awaiting_human_approval & content_revision=1
+    const newEv = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence
+           (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 1, $2, 1, 'fp-new-await', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":2}'::jsonb)
+         RETURNING id, run_stage_at_execution, story_content_revision`,
+        [newRunId, newStoryId],
+      )
+    ).rows[0];
+    assert(
+      newEv.run_stage_at_execution === 'awaiting_human_approval' && newEv.story_content_revision === 1,
+      'Test B (Post-migration insert): new server_machine_execution evidence captures waiting provenance and content_revision=1',
+    );
+
+    // Test E: Append-only trigger blocks UPDATE and DELETE on BOTH legacy rows and newly created row
+    for (const [labelName, rowId] of [
+      ['legacy published row', legPubEv],
+      ['legacy awaiting row', legAwaitEv],
+      ['new evidence row', newEv.id as string],
+    ] as const) {
+      let updBlocked = false;
+      let delBlocked = false;
+      try {
+        await client.query(`UPDATE newsroom.gsr_phase6_machine_evidence SET run_stage_at_execution = 'awaiting_human_approval' WHERE id = $1`, [rowId]);
+      } catch {
+        updBlocked = true;
+      }
+      try {
+        await client.query(`DELETE FROM newsroom.gsr_phase6_machine_evidence WHERE id = $1`, [rowId]);
+      } catch {
+        delBlocked = true;
+      }
+      assert(updBlocked && delBlocked, `Test E (Append-only): UPDATE & DELETE rejected on ${labelName}`);
+    }
+  });
+
   console.log(`\nReconciliation Suite Complete: ${passed} passed, ${failed} failed`);
   if (failed > 0) process.exit(1);
 }

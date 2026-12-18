@@ -25,6 +25,7 @@ import type { Story } from '@/types/canonical';
 import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
 import type { GoldStandardAuditRecord, ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
 import {
+  createHistoricalBackfillPhase6Evidence,
   createPhase6MachineEvidence,
   evaluateAuthenticatedGsrQuorum,
   normalizeDisciplinePerspective,
@@ -455,6 +456,11 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
           r.storyContentRevision === effectiveContentRevision,
       )
       .sort((a, b) => {
+        const aTrusted =
+          a.executionSource === 'server_machine_execution' && a.runStageAtExecution === 'awaiting_human_approval';
+        const bTrusted =
+          b.executionSource === 'server_machine_execution' && b.runStageAtExecution === 'awaiting_human_approval';
+        if (aTrusted !== bTrusted) return aTrusted ? -1 : 1;
         if (a.executionSource !== b.executionSource) {
           return a.executionSource === 'server_machine_execution' ? -1 : 1;
         }
@@ -561,20 +567,15 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
         409,
       );
     }
-    const base = createPhase6MachineEvidence(story, {
+    const record = createHistoricalBackfillPhase6Evidence(story, {
       jobRunId: run.id,
       productionRunVersion: run.version,
       runStageAtExecution: run.stage,
       storyVersion,
       storyContentRevision,
-      recordedByUserId: actorUserId,
-    });
-    const record: Phase6MachineEvidenceRecord = {
-      ...base,
-      executionSource: 'historical_backfill',
+      actorUserId,
       backfillReason: cleanReason,
-      backfillActorUserId: actorUserId,
-    };
+    });
     this.phase6Evidence.push(record);
     return {
       ...record,
@@ -877,10 +878,16 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       executionSource: row.execution_source,
       jobRunId: row.job_run_id,
       productionRunVersion: Number(row.production_run_version),
-      runStageAtExecution: row.run_stage_at_execution ?? 'awaiting_human_approval',
+      runStageAtExecution:
+        typeof row.run_stage_at_execution === 'string' && row.run_stage_at_execution.trim().length > 0
+          ? row.run_stage_at_execution
+          : null,
       storyId: row.story_id,
       storyVersion: Number(row.story_version),
-      storyContentRevision: Number(row.story_content_revision ?? 1),
+      storyContentRevision:
+        row.story_content_revision === null || row.story_content_revision === undefined
+          ? null
+          : Number(row.story_content_revision),
       contentFingerprint: row.content_fingerprint,
       rulesetVersion: row.ruleset_version,
       executedAt: row.executed_at,
@@ -1136,6 +1143,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       const matched = mapped.find(
         c =>
           c.executionSource === 'server_machine_execution' &&
+          c.runStageAtExecution === 'awaiting_human_approval' &&
           c.storyId === storyId &&
           c.storyContentRevision === expectedContentRevision &&
           c.contentFingerprint === contentFingerprint,
@@ -1281,10 +1289,60 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       throw new GsrLedgerError('Historical Phase 6 backfill requires an explanatory reason (>= 5 characters).', 422);
     }
     try {
-      const record = createPhase6MachineEvidence(story, {
-        jobRunId,
-        storyVersion: story.version ?? 1,
-        recordedByUserId: actorUserId,
+      const { data: runRow, error: runErr } = await this.client
+        .schema('newsroom')
+        .from('story_production_runs')
+        .select('id, story_id, version, stage')
+        .eq('id', jobRunId)
+        .maybeSingle();
+
+      if (runErr) throw runErr;
+      if (!runRow) {
+        throw new GsrLedgerError(
+          `Production run "${jobRunId}" not found for historical Phase 6 backfill.`,
+          404,
+        );
+      }
+      if (runRow.story_id !== story.id) {
+        throw new GsrLedgerError(
+          `Production run "${jobRunId}" belongs to story "${runRow.story_id}", not "${story.id}".`,
+          422,
+        );
+      }
+      if (!['awaiting_human_approval', 'published', 'blocked'].includes(runRow.stage)) {
+        throw new GsrLedgerError(
+          `Production run "${jobRunId}" in stage "${runRow.stage}" cannot be backfilled.`,
+          422,
+        );
+      }
+
+      const { data: storyRow, error: storyErr } = await this.client
+        .schema('public')
+        .from('stories')
+        .select('id, version, content_revision')
+        .eq('id', story.id)
+        .maybeSingle();
+
+      if (storyErr) throw storyErr;
+      if (!storyRow) {
+        throw new GsrLedgerError(`Story "${story.id}" not found for historical Phase 6 backfill.`, 404);
+      }
+
+      const actualRunVersion = Number(runRow.version);
+      const actualRunStage = String(runRow.stage);
+      const actualStoryVersion = Number(storyRow.version);
+      const actualStoryContentRevision = Number(
+        (storyRow as { content_revision?: unknown }).content_revision ?? 1,
+      );
+
+      const record = createHistoricalBackfillPhase6Evidence(story, {
+        jobRunId: runRow.id,
+        productionRunVersion: actualRunVersion,
+        runStageAtExecution: actualRunStage,
+        storyVersion: actualStoryVersion,
+        storyContentRevision: actualStoryContentRevision,
+        actorUserId,
+        backfillReason: cleanReason,
       });
       const { data, error } = await this.client
         .schema('newsroom')
@@ -1300,6 +1358,10 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           p_thresholds: record.thresholds,
           p_actor_user_id: actorUserId,
           p_backfill_reason: cleanReason,
+          p_expected_run_version: actualRunVersion,
+          p_expected_run_stage: actualRunStage,
+          p_expected_story_version: actualStoryVersion,
+          p_expected_story_content_revision: actualStoryContentRevision,
         });
       if (error || !data) {
         mapRpcError('Failed to backfill Phase 6 machine evidence', error || new Error('unknown'));

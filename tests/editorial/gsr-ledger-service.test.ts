@@ -9,6 +9,7 @@ import { supabaseDbCircuitBreaker } from '@/lib/resilience/db-circuit-breaker';
 import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 import {
   buildPassingChecklistResponses,
+  computePhase6MachineOutputDigest,
   createPhase6MachineEvidence,
 } from '@/lib/editorial/gsr-governance';
 import {
@@ -87,6 +88,7 @@ async function completeFullAuthenticatedQuorum(
   ledger: GsrLedgerService,
   story: Story,
   repo?: InMemoryGsrLedgerRepository,
+  options?: { skipPhase6?: boolean },
 ) {
   const managingEditor = makePrincipal('user-me-1', 'managing_editor');
   const reviewerSpecs = [
@@ -116,11 +118,14 @@ async function completeFullAuthenticatedQuorum(
       updatedAt: new Date().toISOString(),
     });
     activeRepo.setStoryVersion(story.id, story.version ?? 1);
+    activeRepo.setStoryContentRevision(story.id, story.contentRevision ?? 1);
   }
 
-  await ledger.recordPhase6MachineEvidence(managingEditor, story, {
-    jobRunId: 'run-gsr-ledger-001',
-  });
+  if (!options?.skipPhase6) {
+    await ledger.recordPhase6MachineEvidence(managingEditor, story, {
+      jobRunId: 'run-gsr-ledger-001',
+    });
+  }
 
   const createdProfiles = [];
   for (const spec of reviewerSpecs) {
@@ -1158,6 +1163,192 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       expect(
         postEditJson.violations.some((v: string) => v.includes('contentRevision') || v.includes('content revision') || v.includes('contentFingerprint')),
       ).toBe(true);
+    });
+
+    it('Sixth Pass Tests B & D: rejects unknown NULL provenance in both repos and binds historical_backfill digest across memory and Supabase RPC', async () => {
+      // 1. InMemoryGsrLedgerRepository: legacy NULL provenance fails verification & backfill digest binds final fields
+      const repo = new InMemoryGsrLedgerRepository();
+      const ledger = new GsrLedgerService(repo);
+      const story = makeStory({
+        id: 'story-sixth-pass-1',
+        slug: 'sixth-pass-1',
+        status: 'published',
+        version: 3,
+        contentRevision: 2,
+      });
+      const editor = makePrincipal('u-ed-sixth', 'editor');
+      const me = makePrincipal('u-me-sixth', 'managing_editor');
+      repo.setStoryVersion(story.id, 3);
+      repo.setStoryContentRevision(story.id, 2);
+
+      // Complete all human review phases 1-7, leaving only legacy NULL Phase 6 evidence
+      await completeFullAuthenticatedQuorum(ledger, story, repo, { skipPhase6: true });
+      repo.upsertProductionRun({
+        id: 'run-legacy-unknown-1',
+        storyId: story.id,
+        version: 2,
+        stage: 'published',
+        sourcesCount: story.sources.length,
+        claimsCount: story.claims.length,
+        createdAt: '2026-12-16T00:00:00.000Z',
+        updatedAt: '2026-12-17T00:00:00.000Z',
+      });
+      const legacyBase = {
+        ...createPhase6MachineEvidence(story, {
+          jobRunId: 'run-legacy-unknown-1',
+          productionRunVersion: 2,
+          storyVersion: 3,
+          storyContentRevision: 2,
+          recordedByUserId: editor.userId,
+        }),
+        runStageAtExecution: null,
+        storyContentRevision: null,
+      };
+      repo.seedPhase6MachineEvidenceRowForTest({
+        ...legacyBase,
+        outputDigest: computePhase6MachineOutputDigest(legacyBase),
+      });
+
+      const legacyCheck = await ledger.verifyStoryForPublication(story);
+      expect(legacyCheck.verified).toBe(false);
+      expect(legacyCheck.quorum.phases[6].satisfied).toBe(false);
+      expect(
+        legacyCheck.violations.some(v => v.includes('unknown execution-stage provenance')),
+      ).toBe(true);
+
+      // Backfill against a second published run at version=4, stage='published'
+      const pubRunId = 'run-sixth-backfill-pub';
+      repo.upsertProductionRun({
+        id: pubRunId,
+        storyId: story.id,
+        version: 4,
+        stage: 'published',
+        sourcesCount: story.sources.length,
+        claimsCount: story.claims.length,
+      });
+      const backfilled = await ledger.backfillPhase6MachineEvidence(me, story, {
+        jobRunId: pubRunId,
+        reason: 'Reconciling historical published story v3 rev2 archive',
+      });
+      expect(backfilled.executionSource).toBe('historical_backfill');
+      expect(backfilled.productionRunVersion).toBe(4);
+      expect(backfilled.runStageAtExecution).toBe('published');
+      expect(backfilled.storyVersion).toBe(3);
+      expect(backfilled.storyContentRevision).toBe(2);
+      expect(backfilled.backfillActorUserId).toBe(me.userId);
+      expect(backfilled.outputDigest).toBe(computePhase6MachineOutputDigest(backfilled));
+
+      // Still cannot satisfy normal Phase 6 quorum
+      const afterBackfillCheck = await ledger.verifyStoryForPublication(story);
+      expect(afterBackfillCheck.verified).toBe(false);
+      expect(afterBackfillCheck.quorum.phases[6].satisfied).toBe(false);
+
+      // 2. SupabaseGsrLedgerRepository: NULL row mapping must preserve null provenance,
+      // and backfillServerPhase6MachineEvidence must fetch locked run/story metadata & pass expected args
+      let capturedRpcArgs: Record<string, unknown> | null = null;
+      const legacyNullDbRow = {
+        id: 'ev-legacy-null-1',
+        job_run_id: 'run-legacy-db-1',
+        production_run_version: 2,
+        run_stage_at_execution: null,
+        story_id: story.id,
+        story_version: 3,
+        story_content_revision: null,
+        content_fingerprint: 'fp-x',
+        ruleset_version: 'phase6-density-v2',
+        executed_at: '2026-12-16T01:00:00.000Z',
+        output_digest: 'a'.repeat(64),
+        passed: true,
+        metrics: backfilled.metrics,
+        thresholds: backfilled.thresholds,
+        execution_source: 'server_machine_execution',
+        recorded_by_user_id: editor.userId,
+        backfill_reason: null,
+        backfill_actor_user_id: null,
+      };
+      const fakeRunRow = {
+        id: pubRunId,
+        story_id: story.id,
+        version: 4,
+        stage: 'published',
+        sources_count: story.sources.length,
+        claims_count: story.claims.length,
+        created_at: '2026-12-16T00:00:00.000Z',
+        updated_at: '2026-12-17T00:00:00.000Z',
+      };
+      const fakeStoryRow = {
+        id: story.id,
+        version: 3,
+        content_revision: 2,
+      };
+
+      const fakeSupabase = {
+        schema: (schemaName: string) => ({
+          from: (table: string) => ({
+            select: () => ({
+              eq: () => ({
+                order: async () => ({
+                  data: schemaName === 'newsroom' && table === 'gsr_phase6_machine_evidence' ? [legacyNullDbRow] : [],
+                  error: null,
+                }),
+                maybeSingle: async () => {
+                  if (schemaName === 'newsroom' && table === 'story_production_runs') {
+                    return { data: fakeRunRow, error: null };
+                  }
+                  if (schemaName === 'public' && table === 'stories') {
+                    return { data: fakeStoryRow, error: null };
+                  }
+                  return { data: null, error: null };
+                },
+              }),
+            }),
+          }),
+          rpc: async (_fn: string, args: Record<string, unknown>) => {
+            capturedRpcArgs = args;
+            return {
+              data: {
+                id: 'ev-backfill-sb-1',
+                job_run_id: args.p_job_run_id,
+                production_run_version: args.p_expected_run_version,
+                run_stage_at_execution: args.p_expected_run_stage,
+                story_id: args.p_story_id,
+                story_version: args.p_expected_story_version,
+                story_content_revision: args.p_expected_story_content_revision,
+                content_fingerprint: args.p_content_fingerprint,
+                ruleset_version: args.p_ruleset_version,
+                executed_at: args.p_executed_at,
+                output_digest: args.p_output_digest,
+                passed: args.p_passed,
+                metrics: args.p_metrics,
+                thresholds: args.p_thresholds,
+                execution_source: 'historical_backfill',
+                recorded_by_user_id: args.p_actor_user_id,
+                backfill_reason: args.p_backfill_reason,
+                backfill_actor_user_id: args.p_actor_user_id,
+              },
+              error: null,
+            };
+          },
+        }),
+      };
+
+      const sbRepo = new SupabaseGsrLedgerRepository(fakeSupabase as any);
+      const sbBundle = await sbRepo.getPhase6MachineEvidenceBundle(story.id, 'fp-x', 3, 2);
+      expect(sbBundle.evidence?.runStageAtExecution).toBeNull();
+      expect(sbBundle.evidence?.storyContentRevision).toBeNull();
+
+      const sbBackfill = await sbRepo.backfillServerPhase6MachineEvidence({
+        story,
+        jobRunId: pubRunId,
+        actorUserId: me.userId,
+        reason: 'Verified archive backfill for Supabase repo',
+      });
+      expect(capturedRpcArgs?.p_expected_run_version).toBe(4);
+      expect(capturedRpcArgs?.p_expected_run_stage).toBe('published');
+      expect(capturedRpcArgs?.p_expected_story_version).toBe(3);
+      expect(capturedRpcArgs?.p_expected_story_content_revision).toBe(2);
+      expect(sbBackfill.executionSource).toBe('historical_backfill');
+      expect(sbBackfill.outputDigest).toBe(computePhase6MachineOutputDigest(sbBackfill));
     });
   });
 });

@@ -5,6 +5,7 @@ import { validateGoldStandardAuditRecord } from '@/lib/editorial/gold-standard-r
 import {
   buildPassingChecklistResponses,
   computePhase6MachineOutputDigest,
+  createHistoricalBackfillPhase6Evidence,
   createPhase6MachineEvidence,
   evaluateAuthenticatedGsrQuorum,
   PHASE6_MACHINE_RULESET_VERSION,
@@ -656,5 +657,89 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     });
     expect(afterContentEdit.phases[6].satisfied).toBe(false);
     expect(afterContentEdit.allPhasesSatisfied).toBe(false);
+  });
+
+  it('Sixth Pass Tests B & D: rejects null/unknown legacy provenance and binds historical_backfill digest to final backfill fields', () => {
+    const story = buildStory({ version: 2, contentRevision: 2 });
+    const fixture = buildFullQuorumFixture(story);
+
+    // Test B: Unknown legacy execution-stage provenance (runStageAtExecution = null) MUST fail closed
+    const unknownStageBase = {
+      ...fixture.phase6MachineEvidence,
+      executionSource: 'server_machine_execution' as const,
+      runStageAtExecution: null,
+      storyVersion: 2,
+      storyContentRevision: 2,
+    };
+    const unknownStageEvidence: Phase6MachineEvidenceRecord = {
+      ...unknownStageBase,
+      outputDigest: computePhase6MachineOutputDigest(unknownStageBase),
+    };
+    const unknownStageQuorum = evaluateAuthenticatedGsrQuorum({
+      story,
+      ...fixture,
+      phase6MachineEvidence: unknownStageEvidence,
+      expectedStoryVersion: 2,
+      expectedContentRevision: 2,
+    });
+    expect(unknownStageQuorum.phases[6].satisfied).toBe(false);
+    expect(
+      unknownStageQuorum.violations.some(v => v.includes('unknown execution-stage provenance')),
+    ).toBe(true);
+
+    // Legacy null storyContentRevision also fails closed
+    const unknownRevBase = {
+      ...fixture.phase6MachineEvidence,
+      runStageAtExecution: 'awaiting_human_approval',
+      storyVersion: 2,
+      storyContentRevision: null,
+    };
+    const unknownRevEvidence: Phase6MachineEvidenceRecord = {
+      ...unknownRevBase,
+      outputDigest: computePhase6MachineOutputDigest(unknownRevBase),
+    };
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        ...fixture,
+        phase6MachineEvidence: unknownRevEvidence,
+        expectedStoryVersion: 2,
+        expectedContentRevision: 2,
+      }).phases[6].satisfied,
+    ).toBe(false);
+
+    // Test D: Historical backfill digest reflects final persisted historical_backfill metadata & still fails Phase 6 quorum
+    const backfillRecord = createHistoricalBackfillPhase6Evidence(story, {
+      jobRunId: 'run-legacy-pub-3',
+      productionRunVersion: 3,
+      runStageAtExecution: 'published',
+      storyVersion: 2,
+      storyContentRevision: 2,
+      actorUserId: 'me-backfill-1',
+      backfillReason: 'Audit archive reconciliation for pre-fifth-pass story',
+    });
+    expect(backfillRecord.executionSource).toBe('historical_backfill');
+    expect(backfillRecord.productionRunVersion).toBe(3);
+    expect(backfillRecord.runStageAtExecution).toBe('published');
+    expect(backfillRecord.storyVersion).toBe(2);
+    expect(backfillRecord.storyContentRevision).toBe(2);
+    expect(backfillRecord.backfillActorUserId).toBe('me-backfill-1');
+    expect(backfillRecord.outputDigest).toBe(computePhase6MachineOutputDigest(backfillRecord));
+
+    const backfillQuorum = evaluateAuthenticatedGsrQuorum({
+      story,
+      ...fixture,
+      phase6MachineEvidence: backfillRecord,
+      phase6ProductionRun: {
+        ...fixture.phase6ProductionRun,
+        id: 'run-legacy-pub-3',
+        version: 3,
+        stage: 'published',
+      },
+      expectedStoryVersion: 2,
+      expectedContentRevision: 2,
+    });
+    expect(backfillQuorum.phases[6].satisfied).toBe(false);
+    expect(backfillQuorum.allPhasesSatisfied).toBe(false);
   });
 });

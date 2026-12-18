@@ -16,6 +16,7 @@ import * as path from 'path';
 import * as net from 'net';
 import * as os from 'os';
 import type { Client } from 'pg';
+import { computePhase6MachineOutputDigest } from '../../lib/editorial/gsr-governance';
 
 let passed = 0;
 let failed = 0;
@@ -2727,7 +2728,7 @@ async function runDirectDatabaseTests() {
         try {
           await client.query(`SET LOCAL ROLE authenticated`);
           await client.query(
-            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy backfill reason')`,
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy backfill reason', 4, 'published', 1, 1)`,
             [badRunId, gsrStoryId, gsrEditorId],
           );
         } catch {
@@ -2737,24 +2738,37 @@ async function runDirectDatabaseTests() {
         }
         assert(authBackfillDenied, 'Fourth Pass DB Phase 6 Backfill: authenticated caller denied EXECUTE on fn_gsr_backfill_phase6_machine_evidence');
 
+        // Mismatched digest metadata rejected by SQL RPC against locked DB rows
+        let mismatchBackfillBlocked = false;
+        try {
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Mismatched metadata attempt', 99, 'published', 1, 1)`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          mismatchBackfillBlocked = true;
+        }
+        assert(mismatchBackfillBlocked, 'Sixth Pass DB Phase 6 Backfill: mismatched p_expected_run_version rejected (23514)');
+
         // Audited backfill via service_role succeeds and records explicit historical_backfill classification
         const backfillRow = (
           await client.query(
-            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy pre-migration run backfill') AS res`,
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy pre-migration run backfill', 4, 'published', 1, 1) AS res`,
             [badRunId, gsrStoryId, gsrEditorId],
           )
         ).rows[0].res;
         assert(
           backfillRow.execution_source === 'historical_backfill' &&
-            backfillRow.backfill_reason === 'Legacy pre-migration run backfill',
-          'Fourth Pass DB Phase 6 Backfill: audited backfill records explicit historical_backfill classification',
+            backfillRow.backfill_reason === 'Legacy pre-migration run backfill' &&
+            backfillRow.run_stage_at_execution === 'published',
+          'Fourth Pass DB Phase 6 Backfill: audited backfill records explicit historical_backfill classification and stage',
         );
 
         // Duplicate backfill on same run + story_version cannot rewrite or duplicate existing evidence
         let dupBackfillBlocked = false;
         try {
           await client.query(
-            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('d', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Duplicate attempt')`,
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('d', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Duplicate attempt', 4, 'published', 1, 1)`,
             [badRunId, gsrStoryId, gsrEditorId],
           );
         } catch {
@@ -3019,6 +3033,158 @@ async function runDirectDatabaseTests() {
         await concConn1.end().catch(() => {});
         await concConn2.end().catch(() => {});
       }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Sixth-Pass PostgreSQL Tests: Backfill Digest Binding, Legacy Null Constraint & Append-Only
+    // ─────────────────────────────────────────────────────────────────
+    {
+      // Confirm only the single hardened 15-argument backfill RPC signature exists
+      const bfProcs = (
+        await client.query(
+          `SELECT pg_get_function_identity_arguments(p.oid) AS args
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'newsroom' AND p.proname = 'fn_gsr_backfill_phase6_machine_evidence'`,
+        )
+      ).rows;
+      assert(
+        bfProcs.length === 1 && bfProcs[0].args.includes('p_expected_story_content_revision integer'),
+        'Sixth Pass DB RPC Signature: only hardened 15-arg fn_gsr_backfill_phase6_machine_evidence exists',
+      );
+
+      // Test D (DB Backfill Digest): Run with version=3 & stage='published', story version=2 & content_revision=2
+      const dStoryId = 'f6666666-6666-4666-8666-666666666601';
+      const dRunId = 'f6666666-6666-4666-8666-666666666602';
+      const dExecutedAt = '2026-12-18T10:00:00.000Z';
+      const dMetrics = {
+        blocksCount: 4,
+        claimsCount: 3,
+        verifiedClaimsCount: 3,
+        sourcedClaimsCount: 3,
+        sourcesCount: 2,
+        primarySourcesCount: 1,
+        retractedSourcesCount: 0,
+        narrativeWordCount: 650,
+      };
+      const dThresholds = {
+        minBlocks: 1,
+        minSources: 1,
+        minClaims: 1,
+        requireAllClaimsVerified: true,
+        maxRetractedSources: 0,
+        minNarrativeWords: null,
+        requireClaimSourceLinks: false,
+        sourceDocumentBasis: 'docs/editorial/editorial-constitution.md',
+      };
+      const dReason = 'Reconciling historical published story with DB-bound digest';
+      const dExpectedDigest = computePhase6MachineOutputDigest({
+        executionSource: 'historical_backfill',
+        jobRunId: dRunId,
+        productionRunVersion: 3,
+        runStageAtExecution: 'published',
+        storyId: dStoryId,
+        storyVersion: 2,
+        storyContentRevision: 2,
+        contentFingerprint: 'fp-sixth-backfill-rev2',
+        rulesetVersion: 'phase6-density-v2',
+        executedAt: dExecutedAt,
+        passed: true,
+        metrics: dMetrics,
+        thresholds: dThresholds,
+        recordedByUserId: gsrEditorId,
+        backfillActorUserId: gsrEditorId,
+        backfillReason: dReason,
+      });
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, published_at, content_fingerprint)
+         VALUES ($1, 'Sixth Pass Backfill Story', 'sixth-pass-backfill-story', 'Summary', 'published', now(), 'fp-sixth-backfill-rev2')`,
+        [dStoryId],
+      );
+      // Material edit bumps both story version (1 -> 2) and content_revision (1 -> 2)
+      await client.query(
+        `UPDATE public.stories SET title = 'Sixth Pass Backfill Story Edited' WHERE id = $1`,
+        [dStoryId],
+      );
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug, created_at)
+         VALUES ($1, 'sixth-pass-bf-topic', 'Sixth Pass Backfill Topic', 'briefing', 'Policy', 'sixth-pass-tester', 'published', 3, $2, 'sixth-pass-backfill-story', '2026-12-17T00:00:00.000Z')`,
+        [dRunId, dStoryId],
+      );
+
+      // Tampered expected stage fails closed against locked DB row
+      let wrongStageBackfillBlocked = false;
+      try {
+        await client.query(
+          `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'awaiting_human_approval', 2, 2)`,
+          [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
+        );
+      } catch {
+        wrongStageBackfillBlocked = true;
+      }
+      assert(wrongStageBackfillBlocked, 'Sixth Pass Test D (DB): mismatched p_expected_run_stage rejected against locked run row');
+
+      await client.query(
+        `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'published', 2, 2)`,
+        [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
+      );
+
+      const persistedBf = (
+        await client.query(
+          `SELECT id, execution_source, job_run_id, production_run_version, run_stage_at_execution,
+                  story_id, story_version, story_content_revision, content_fingerprint, ruleset_version,
+                  executed_at, output_digest, passed, metrics, thresholds, recorded_by_user_id,
+                  backfill_actor_user_id, backfill_reason
+             FROM newsroom.gsr_phase6_machine_evidence
+            WHERE job_run_id = $1`,
+          [dRunId],
+        )
+      ).rows[0];
+
+      const recomputedFromDb = computePhase6MachineOutputDigest({
+        executionSource: persistedBf.execution_source,
+        jobRunId: persistedBf.job_run_id,
+        productionRunVersion: Number(persistedBf.production_run_version),
+        runStageAtExecution: persistedBf.run_stage_at_execution,
+        storyId: persistedBf.story_id,
+        storyVersion: Number(persistedBf.story_version),
+        storyContentRevision: Number(persistedBf.story_content_revision),
+        contentFingerprint: persistedBf.content_fingerprint,
+        rulesetVersion: persistedBf.ruleset_version,
+        executedAt: new Date(persistedBf.executed_at).toISOString(),
+        passed: Boolean(persistedBf.passed),
+        metrics: persistedBf.metrics,
+        thresholds: persistedBf.thresholds,
+        recordedByUserId: persistedBf.recorded_by_user_id,
+        backfillActorUserId: persistedBf.backfill_actor_user_id,
+        backfillReason: persistedBf.backfill_reason,
+      });
+
+      assert(
+        persistedBf.execution_source === 'historical_backfill' &&
+          persistedBf.production_run_version === 3 &&
+          persistedBf.run_stage_at_execution === 'published' &&
+          persistedBf.story_version === 2 &&
+          persistedBf.story_content_revision === 2 &&
+          persistedBf.output_digest === recomputedFromDb,
+        'Sixth Pass Test D (DB): persisted historical_backfill digest matches recomputed digest over final locked DB fields',
+      );
+
+      // Test E (DB): Append-only UPDATE & DELETE blocked on backfill row
+      let bfUpdBlocked = false;
+      let bfDelBlocked = false;
+      try {
+        await client.query(`UPDATE newsroom.gsr_phase6_machine_evidence SET passed = false WHERE id = $1`, [persistedBf.id]);
+      } catch {
+        bfUpdBlocked = true;
+      }
+      try {
+        await client.query(`DELETE FROM newsroom.gsr_phase6_machine_evidence WHERE id = $1`, [persistedBf.id]);
+      } catch {
+        bfDelBlocked = true;
+      }
+      assert(bfUpdBlocked && bfDelBlocked, 'Sixth Pass Test E (DB): UPDATE & DELETE rejected on persisted Phase 6 backfill row');
     }
 
     // ─────────────────────────────────────────────────────────────────

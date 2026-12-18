@@ -226,5 +226,42 @@ All six findings raised against commit `07087475` were remediated in commit `65f
 
 ### Remaining Unresolved Operational Limitations
 
-1. **Pending remote migrations (6 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, `20261218180000`, and `20261218210000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
+1. **Pending remote migrations (6 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, `20261218180000`, and `20261218210000` (updated in Sixth Pass below) are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
+2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.
+
+---
+
+## 10. Sixth-Pass Remediation — Legacy Provenance Safety & Backfill Digest Integrity
+
+### Findings Addressed
+
+1. **P1 — No fabricated execution-stage provenance on legacy rows (`20261218210000_fifth_pass_phase6_lifecycle_provenance.sql`, `lib/editorial/gsr-governance.ts`, `services/editorial/gsr-ledger.service.ts`):**
+   - `20261218210000` is unapplied on staging and production; updated it so `run_stage_at_execution` (`TEXT`) and `story_content_revision` (`INTEGER CHECK (story_content_revision IS NULL OR story_content_revision >= 1)`) are **nullable with no default**, leaving all pre-existing Phase 6 evidence rows untouched with `NULL` (explicit unknown historical provenance) instead of stamping `'awaiting_human_approval'`.
+   - Changed `gsr_phase6_machine_evidence_stage_source_check` to `CHECK (execution_source <> 'server_machine_execution' OR (run_stage_at_execution = 'awaiting_human_approval' AND story_content_revision IS NOT NULL AND story_content_revision >= 1)) NOT VALID` so existing `NULL`-provenance rows are preserved without violating append-only guarantees while every subsequent `INSERT`/`UPDATE` must satisfy full provenance.
+   - Removed the fallback coercion `row.run_stage_at_execution ?? 'awaiting_human_approval'` and `row.story_content_revision ?? 1` in `SupabaseGsrLedgerRepository.mapPhase6EvidenceRow()`.
+   - Updated `Phase6MachineEvidenceRecord` (`runStageAtExecution: string | null`, `storyContentRevision: number | null`) and `verifyPhase6MachineEvidence()` to fail closed whenever `runStageAtExecution` or `storyContentRevision` is `null` or invalid.
+
+2. **P2 — Authoritative `historical_backfill` `outputDigest` & SQL metadata validation:**
+   - Added `createHistoricalBackfillPhase6Evidence()` in `lib/editorial/gsr-governance.ts` and updated `stableDigestPayload()` so `historical_backfill` records hash `executionSource: 'historical_backfill'`, `jobRunId`, locked `productionRunVersion`, actual recorded `runStageAtExecution`, locked `storyVersion`, locked `storyContentRevision`, `contentFingerprint`, `rulesetVersion`, `executedAt`, `passed`, `recordedByUserId`, `backfillActorUserId`, `backfillReason`, `metrics`, and `thresholds`.
+   - Updated both `InMemoryGsrLedgerRepository.backfillServerPhase6MachineEvidence()` and `SupabaseGsrLedgerRepository.backfillServerPhase6MachineEvidence()` to query actual run and story metadata first, compute the backfill digest from those final backfill fields, and pass expected metadata (`p_expected_run_version`, `p_expected_run_stage`, `p_expected_story_version`, `p_expected_story_content_revision`) to `newsroom.fn_gsr_backfill_phase6_machine_evidence()`.
+   - Dropped the legacy 11-argument overload of `newsroom.fn_gsr_backfill_phase6_machine_evidence` and hardened the canonical 15-argument `SECURITY DEFINER` RPC (executable only by `service_role`) to lock `v_run` and `v_story` `FOR SHARE` and reject missing or mismatched expected digest metadata with SQLSTATE `23514` while preserving duplicate backfill rejection (`23505`).
+
+### Sixth-Pass Verification Results (After Final Code & Test Edits)
+
+| Check | Result | Details |
+|---|---|---|
+| `npm run check:type` | **PASSED** (`exit 0`) | Zero TypeScript errors |
+| `npm run check:lint` | **PASSED** (`exit 0`) | `0` ESLint errors (pre-existing warnings only) |
+| Targeted Vitest (4 suites) | **PASSED** (`62/62`) | `gsr-governance` (`14`), `gsr-ledger-service` (`17`), `topic-autopilot` (`18`), `scheduled-publish-polling-resilience` (`13`) |
+| `npm run test:security` | **PASSED** (`exit 0`) | `43/43` static migrations, auth/redirect, RLS, `api-security`, `intel-auth`, `SEC-003/004` (`78 passed, 0 failed`) |
+| `npm run test:migration` | **PASSED** (`exit 0`) | `43/43` static migrations + `Direct Database Tests Completed: 181 passed, 0 failed` (`embedded-postgres`) |
+| `npx tsx tests/security/migration-reconciliation.test.ts` | **PASSED** (`exit 0`) | `12 passed, 0 failed` across Path A (Prod), Path B (Staging), and legacy pre-chronology Phase 6 migration preserving `NULL` provenance & append-only integrity |
+| `npm run test` | **PASSED** (`exit 0`) | Complete core `npx tsx` test chain |
+| `npm run build:scheduled-worker` | **PASSED** (`exit 0`) | Built `workers/scheduled-publish/dist/index.js` (`23.0kb`) |
+| `npm run build` | **PASSED** (`exit 0`) | Production Next.js build succeeded |
+| `npm run test:vitest` | **160 passed, 5 failed, 1 skipped (166 files); 1,672 passed, 12 failed, 5 skipped (1,689 tests)** | Exact same 12 baseline failures across the same 5 baseline files as `65569205` (`cloudflare-cache-rules-draft` [1], `editorial-remediation-quality` [2], `phase2b1-reconciliation` [4], `story-image-context-gate` [3], `image-contract-regression` [2]); `+2` new passing tests (`1,670 -> 1,672`), `0` new failures |
+
+### Remaining Unresolved Operational Limitations
+
+1. **Pending remote migrations (6 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, `20261218180000`, and `20261218210000` remain verified only in isolated PostgreSQL clusters (`embedded-postgres`) and are not applied to staging or production Supabase.
 2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.

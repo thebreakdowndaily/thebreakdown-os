@@ -388,10 +388,12 @@ export interface Phase6MachineEvidenceRecord {
   executionSource: 'server_machine_execution' | 'historical_backfill';
   jobRunId: string;
   productionRunVersion: number;
-  runStageAtExecution: string;
+  /** Execution stage captured by the DB insert trigger; `null` for legacy pre-migration rows with unknown provenance. */
+  runStageAtExecution: string | null;
   storyId: string;
   storyVersion: number;
-  storyContentRevision: number;
+  /** Story content revision captured by the DB insert trigger; `null` for legacy pre-migration rows. */
+  storyContentRevision: number | null;
   contentFingerprint: string;
   rulesetVersion: string;
   executedAt: string;
@@ -528,14 +530,14 @@ export function evaluatePhase6ObjectiveThresholds(
 }
 
 function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDigest'>): string {
-  return JSON.stringify({
+  const payload: Record<string, unknown> = {
     executionSource: record.executionSource,
     jobRunId: record.jobRunId,
     productionRunVersion: record.productionRunVersion,
-    runStageAtExecution: record.runStageAtExecution,
+    runStageAtExecution: record.runStageAtExecution ?? null,
     storyId: record.storyId,
     storyVersion: record.storyVersion,
-    storyContentRevision: record.storyContentRevision,
+    storyContentRevision: record.storyContentRevision ?? null,
     contentFingerprint: record.contentFingerprint,
     rulesetVersion: record.rulesetVersion,
     executedAt: record.executedAt,
@@ -561,7 +563,12 @@ function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDi
       requireClaimSourceLinks: record.thresholds.requireClaimSourceLinks,
       sourceDocumentBasis: record.thresholds.sourceDocumentBasis,
     },
-  });
+  };
+  if (record.executionSource === 'historical_backfill') {
+    payload.backfillActorUserId = record.backfillActorUserId ?? record.recordedByUserId ?? null;
+    payload.backfillReason = record.backfillReason ?? null;
+  }
+  return JSON.stringify(payload);
 }
 
 /**
@@ -621,6 +628,53 @@ export function createPhase6MachineEvidence(
   };
 }
 
+/**
+ * Constructs an audited historical backfill record whose `outputDigest` binds the
+ * actual locked production-run version/stage, story version/content revision, actor,
+ * reason, metrics, and thresholds under `executionSource: 'historical_backfill'`.
+ */
+export function createHistoricalBackfillPhase6Evidence(
+  story: Story,
+  options: {
+    jobRunId: string;
+    productionRunVersion: number;
+    runStageAtExecution: string;
+    storyVersion: number;
+    storyContentRevision: number;
+    actorUserId: string;
+    backfillReason: string;
+    executedAt?: string;
+    rulesetVersion?: string;
+  },
+): Phase6MachineEvidenceRecord {
+  const metrics = computePhase6MachineMetrics(story);
+  const evaluation = evaluatePhase6ObjectiveThresholds(story, metrics);
+
+  const base: Omit<Phase6MachineEvidenceRecord, 'outputDigest'> = {
+    executionSource: 'historical_backfill',
+    jobRunId: options.jobRunId,
+    productionRunVersion: options.productionRunVersion,
+    runStageAtExecution: options.runStageAtExecution,
+    storyId: story.id,
+    storyVersion: options.storyVersion,
+    storyContentRevision: options.storyContentRevision,
+    contentFingerprint: computeStoryContentFingerprint(story),
+    rulesetVersion: options.rulesetVersion ?? PHASE6_MACHINE_RULESET_VERSION,
+    executedAt: options.executedAt ?? new Date().toISOString(),
+    passed: evaluation.passed,
+    metrics,
+    thresholds: evaluation.thresholds,
+    recordedByUserId: options.actorUserId,
+    backfillActorUserId: options.actorUserId,
+    backfillReason: options.backfillReason.trim(),
+  };
+
+  return {
+    ...base,
+    outputDigest: computePhase6MachineOutputDigest(base),
+  };
+}
+
 export function verifyPhase6MachineEvidence(
   story: Story,
   evidence: Phase6MachineEvidenceRecord | null | undefined,
@@ -657,7 +711,11 @@ export function verifyPhase6MachineEvidence(
   if (evidence.executionSource !== 'server_machine_execution') {
     violations.push('Phase 6 machine evidence must originate from a trusted server_machine_execution.');
   }
-  if (!PHASE6_EVIDENCE_CREATION_STAGES.has(evidence.runStageAtExecution)) {
+  if (!evidence.runStageAtExecution) {
+    violations.push(
+      'Phase 6 machine evidence has unknown execution-stage provenance (runStageAtExecution is null) and cannot satisfy normal Phase 6 verification.',
+    );
+  } else if (!PHASE6_EVIDENCE_CREATION_STAGES.has(evidence.runStageAtExecution)) {
     violations.push(
       `Phase 6 machine evidence was recorded at disallowed run stage "${String(evidence.runStageAtExecution)}"; creation requires "awaiting_human_approval".`,
     );
@@ -671,7 +729,11 @@ export function verifyPhase6MachineEvidence(
   if (!Number.isInteger(evidence.storyVersion) || evidence.storyVersion < 1) {
     violations.push('Phase 6 machine evidence is missing a valid storyVersion.');
   }
-  if (!Number.isInteger(evidence.storyContentRevision) || evidence.storyContentRevision < 1) {
+  if (
+    typeof evidence.storyContentRevision !== 'number' ||
+    !Number.isInteger(evidence.storyContentRevision) ||
+    evidence.storyContentRevision < 1
+  ) {
     violations.push('Phase 6 machine evidence is missing a valid storyContentRevision.');
   }
   if (evidence.storyId !== story.id) {
