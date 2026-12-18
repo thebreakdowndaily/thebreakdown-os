@@ -13,6 +13,7 @@
  * Idempotency: already-published stories are detected and skipped.
  */
 
+import crypto from 'node:crypto';
 import { getServiceClient } from '@/supabase/client';
 import { STORY_DETAIL_COLUMNS } from '@/services/repositories/supabase/story';
 import {
@@ -145,6 +146,16 @@ export async function getEntryByStoryId(
 
 // ─── Validation & Publishing ─────────────────────────────────────────────────
 
+export class ScheduleClaimOwnershipError extends Error {
+  constructor(
+    message: string,
+    public readonly ownershipConfirmed: boolean,
+  ) {
+    super(message);
+    this.name = 'ScheduleClaimOwnershipError';
+  }
+}
+
 export async function recoverStaleScheduleClaims(
   now: Date = new Date(),
   maxAgeMinutes = DEFAULT_STALE_CLAIM_AGE_MINUTES,
@@ -162,7 +173,7 @@ export async function recoverStaleScheduleClaims(
     async () => {
       const { data, error } = await db
         .from('editorial_schedule')
-        .update({ status: 'ready', updated_at: now.toISOString() } as never)
+        .update({ status: 'ready', block_reason: null, updated_at: now.toISOString() } as never)
         .eq('status', 'in_progress')
         .lte('updated_at', cutoffIso)
         .select('id');
@@ -230,8 +241,10 @@ export async function validateAndPublishDueStories(
       break;
     }
 
+    const claimContext: { ownedClaimFence: string | null } = { ownedClaimFence: null };
+
     try {
-      const result = await validateAndPublishEntry(entry, now, options);
+      const result = await validateAndPublishEntry(entry, now, options, claimContext);
       results.push(result);
     } catch (error) {
       const classification = classifySupabaseError(error);
@@ -261,29 +274,44 @@ export async function validateAndPublishDueStories(
         message,
       });
 
-      // Release any acquired claim for a later retry without publishing.
-      const { error: resetError } = await withSupabaseBreaker(
-        async () => {
-          const response = await db
-            .from('editorial_schedule')
-            .update({ status: 'ready', updated_at: now.toISOString() } as never)
-            .eq('id', scheduleId)
-            .eq('status', 'in_progress');
-          if (response.error) {
-            const resetClassification = classifySupabaseError(response.error);
-            if (resetClassification.quotaRestricted) {
-              throw response.error;
+      const ownershipConfirmed =
+        Boolean(claimContext.ownedClaimFence) &&
+        !(error instanceof ScheduleClaimOwnershipError && !error.ownershipConfirmed);
+
+      if (ownershipConfirmed && claimContext.ownedClaimFence) {
+        const ownedFence = claimContext.ownedClaimFence;
+        // Release ONLY the claim whose unique fence token this worker proved it owns.
+        const { error: resetError } = await withSupabaseBreaker(
+          async () => {
+            const response = await db
+              .from('editorial_schedule')
+              .update({ status: 'ready', block_reason: null, updated_at: now.toISOString() } as never)
+              .eq('id', scheduleId)
+              .eq('status', 'in_progress')
+              .eq('block_reason', ownedFence);
+            if (response.error) {
+              const resetClassification = classifySupabaseError(response.error);
+              if (resetClassification.quotaRestricted) {
+                throw response.error;
+              }
             }
-          }
-          return response;
-        },
-        { breaker },
-      );
-      if (resetError) {
-        console.error('[Editorial Gate] Failed to release schedule claim after processing error', {
+            return response;
+          },
+          { breaker },
+        );
+        if (resetError) {
+          console.error('[Editorial Gate] Failed to release owned schedule claim after processing error', {
+            storyId,
+            scheduleId,
+            message: resetError.message,
+          });
+        }
+      } else {
+        // Conservative ambiguous-failure rule: never release an 'in_progress' claim
+        // without proven ownership, so another live worker's active claim cannot be clobbered.
+        console.warn('[Editorial Gate] Leaving schedule entry untouched because claim ownership could not be proven', {
           storyId,
           scheduleId,
-          message: resetError.message,
         });
       }
 
@@ -298,7 +326,9 @@ export async function validateAndPublishDueStories(
         checks: [{
           name: 'publication_workflow_error',
           passed: false,
-          reason: 'The publication workflow failed before a completed gate decision could be recorded. The entry was returned to ready for a later retry.',
+          reason: ownershipConfirmed
+            ? 'The publication workflow failed before a completed gate decision could be recorded. The entry was returned to ready for a later retry.'
+            : 'The publication workflow encountered an unconfirmed claim/ownership failure and left any active claim untouched for lease-expiry recovery.',
         }],
         checkedAt: now.toISOString(),
         triggeredBy: 'cron',
@@ -316,10 +346,48 @@ export async function validateAndPublishDueStories(
  * update and the story update. If another worker already processed this
  * entry, the updates affect 0 rows and we skip.
  */
+async function updateOwnedScheduleRow(
+  db: ReturnType<typeof getServiceClient>,
+  scheduleId: string,
+  ownedFence: string,
+  patch: Record<string, unknown>,
+  contextLabel: string,
+  claimContext: { ownedClaimFence: string | null },
+  breaker: DbCircuitBreaker,
+  signal?: AbortSignal,
+): Promise<void> {
+  const updatedRow = await withSupabaseBreaker(
+    async () => {
+      const { data, error } = await db
+        .from('editorial_schedule')
+        .update(patch as never)
+        .eq('id', scheduleId)
+        .eq('status', 'in_progress')
+        .eq('block_reason', ownedFence)
+        .select('id')
+        .maybeSingle();
+      if (error) {
+        throw error;
+      }
+      return data ?? null;
+    },
+    { breaker, signal },
+  );
+
+  if (!updatedRow) {
+    claimContext.ownedClaimFence = null;
+    throw new ScheduleClaimOwnershipError(
+      `Lost scheduler claim ownership before ${contextLabel} for schedule entry ${scheduleId}`,
+      false,
+    );
+  }
+}
+
 async function validateAndPublishEntry(
   entry: Record<string, unknown>,
   now: Date,
   options: ValidateAndPublishOptions = {},
+  claimContext: { ownedClaimFence: string | null } = { ownedClaimFence: null },
 ): Promise<PublicationGateResult> {
   const db = getServiceClient();
   const storyId = entry.story_id as string;
@@ -336,31 +404,43 @@ async function validateAndPublishEntry(
     signal: options.signal,
   };
 
-  // ── ATOMIC CLAIM: transition the row to 'in_progress'.
-  // Unlike validated → validated, this is a real state change. Only one
-  // worker can win the WHERE status=currentScheduleStatus compare-and-set.
+  // ── ATOMIC FENCED CLAIM: transition to 'in_progress' bound to a unique claim token.
+  // Only one worker can win WHERE status=currentScheduleStatus AND retrieve the exact
+  // fence token back from PostgreSQL. Ambiguous failures leave ownedClaimFence null so
+  // this worker cannot clear or overwrite another worker's active claim.
+  const claimToken = crypto.randomUUID();
+  const claimFence = `__claim:${claimToken}`;
   const claimedEntry = await withBoundedBackoff(async () => {
     const { data, error: claimError } = await db
       .from('editorial_schedule')
-      .update({ status: 'in_progress', updated_at: now.toISOString() } as never)
+      .update({
+        status: 'in_progress',
+        block_reason: claimFence,
+        updated_at: now.toISOString(),
+      } as never)
       .eq('id', scheduleId)
       .eq('status', currentScheduleStatus)  // atomic: only if still in expected state
-      .select('id, status')
+      .select('id, status, block_reason')
       .single();
 
     if (claimError) {
       // PGRST116 (0 rows updated) means another worker won the CAS transition.
-      // Any other error (e.g. HTTP 402, 503, network) must propagate to the breaker.
+      // Any other error (e.g. HTTP 402, 503, network timeout) propagates ambiguously
+      // without setting ownedClaimFence.
       if ((claimError as { code?: string }).code === 'PGRST116') {
         return null;
       }
       throw claimError;
     }
-    return data ?? null;
+    return (data as { id?: string; status?: string; block_reason?: string | null } | null) ?? null;
   }, backoffOptions);
 
-  if (!claimedEntry) {
-    // Another worker already claimed or status changed — skip
+  if (
+    !claimedEntry ||
+    claimedEntry.status !== 'in_progress' ||
+    claimedEntry.block_reason !== claimFence
+  ) {
+    // Another worker already claimed, status changed, or returned row did not prove our fence token.
     return {
       storyId,
       scheduleId,
@@ -374,6 +454,8 @@ async function validateAndPublishEntry(
       triggeredBy: 'cron',
     };
   }
+
+  claimContext.ownedClaimFence = claimFence;
 
   // ── Fetch the story (explicit detail columns + bounded backoff / 402 abort)
   const storyRow = await withBoundedBackoff(async () => {
@@ -405,18 +487,18 @@ async function validateAndPublishEntry(
       triggeredBy: 'cron',
     };
     await logGateResult(result, options);
-    await runBreakerMutation(
-      () =>
-        db
-          .from('editorial_schedule')
-          .update({
-            status: 'blocked',
-            block_reason: 'Story not found in database',
-            blocked_at: now.toISOString(),
-            updated_at: now.toISOString(),
-          } as never)
-          .eq('id', scheduleId)
-          .eq('status', 'in_progress'),
+    await updateOwnedScheduleRow(
+      db,
+      scheduleId,
+      claimFence,
+      {
+        status: 'blocked',
+        block_reason: 'Story not found in database',
+        blocked_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      },
+      'blocking missing story',
+      claimContext,
       breaker,
       options.signal,
     );
@@ -438,14 +520,14 @@ async function validateAndPublishEntry(
       triggeredBy: 'cron',
     };
     await logGateResult(result, options);
-    // Update schedule to 'published' if not already
-    await runBreakerMutation(
-      () =>
-        db
-          .from('editorial_schedule')
-          .update({ status: 'published', published_at: now.toISOString(), updated_at: now.toISOString() } as never)
-          .eq('id', scheduleId)
-          .neq('status', 'published'),
+    // Update schedule to 'published' while proving ownership of the claim fence
+    await updateOwnedScheduleRow(
+      db,
+      scheduleId,
+      claimFence,
+      { status: 'published', block_reason: null, published_at: now.toISOString(), updated_at: now.toISOString() },
+      'marking already-published schedule',
+      claimContext,
       breaker,
       options.signal,
     );
@@ -497,6 +579,18 @@ async function validateAndPublishEntry(
   await logGateResult(result, options);
 
   if (decision.allowed && decision.publicationToken) {
+    // ── FENCE CHECK BEFORE PUBLICATION: prove this worker still owns the claim before touching stories.
+    await updateOwnedScheduleRow(
+      db,
+      scheduleId,
+      claimFence,
+      { updated_at: new Date().toISOString() },
+      'publishing story',
+      claimContext,
+      breaker,
+      options.signal,
+    );
+
     // ── PUBLISH via Story Repository with validated Publication Token
     const repo = RepositoryFactory.getStoryRepository([], { client: db });
     const publishedAt = now.toISOString();
@@ -515,23 +609,26 @@ async function validateAndPublishEntry(
 
       executePostPublicationEffects(decision.updatedStory!, schedulerPrincipal, result);
 
-      // Update schedule entry
-      await runBreakerMutation(
-        () =>
-          db
-            .from('editorial_schedule')
-            .update({
-              status: 'published',
-              published_at: publishedAt,
-              updated_at: publishedAt,
-            } as never)
-            .eq('id', scheduleId),
+      // Update schedule entry using the same ownership fence
+      await updateOwnedScheduleRow(
+        db,
+        scheduleId,
+        claimFence,
+        {
+          status: 'published',
+          block_reason: null,
+          published_at: publishedAt,
+          updated_at: publishedAt,
+        },
+        'finalizing published schedule',
+        claimContext,
         breaker,
         options.signal,
       );
     } catch (publishErr: any) {
       const errClassification = classifySupabaseError(publishErr);
       if (
+        publishErr instanceof ScheduleClaimOwnershipError ||
         errClassification.quotaRestricted ||
         publishErr instanceof CircuitBreakerOpenError ||
         options.signal?.aborted ||
@@ -548,43 +645,45 @@ async function validateAndPublishEntry(
       });
       await logGateResult(result, options);
 
-      await runBreakerMutation(
-        () =>
-          db
-            .from('editorial_schedule')
-            .update({
-              status: 'blocked',
-              block_reason: publishErr?.message || 'Repository rejected publication',
-              blocked_at: now.toISOString(),
-              updated_at: now.toISOString(),
-            } as never)
-            .eq('id', scheduleId),
+      await updateOwnedScheduleRow(
+        db,
+        scheduleId,
+        claimFence,
+        {
+          status: 'blocked',
+          block_reason: publishErr?.message || 'Repository rejected publication',
+          blocked_at: now.toISOString(),
+          updated_at: now.toISOString(),
+        },
+        'blocking failed repository publish',
+        claimContext,
         breaker,
         options.signal,
       );
       return result;
     }
   } else {
-    // ── BLOCK the schedule entry
+    // ── BLOCK the schedule entry (fenced by claim ownership)
     const failedChecks = result.checks.filter(c => !c.passed);
     const blockReason = failedChecks.map(c => c.reason).join('; ') || decision.error || 'Publication gate failed';
 
-    await runBreakerMutation(
-      () =>
-        db
-          .from('editorial_schedule')
-          .update({
-            status: 'blocked',
-            block_reason: blockReason,
-            blocked_at: now.toISOString(),
-            updated_at: now.toISOString(),
-          } as never)
-          .eq('id', scheduleId),
+    await updateOwnedScheduleRow(
+      db,
+      scheduleId,
+      claimFence,
+      {
+        status: 'blocked',
+        block_reason: blockReason,
+        blocked_at: now.toISOString(),
+        updated_at: now.toISOString(),
+      },
+      'blocking failed publication gate',
+      claimContext,
       breaker,
       options.signal,
     );
 
-    // Also block the story (revert to review)
+    // Also block the story (revert to review) only after proving schedule claim ownership
     await runBreakerMutation(
       () =>
         db

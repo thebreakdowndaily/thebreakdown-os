@@ -233,6 +233,63 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       });
       expect(authDenied.allowed).toBe(false);
     });
+
+    it('Finding 5: denies EVERY sensitive fail-closed tier when Postgres hits HTTP 402 even when memory fallback is wired', async () => {
+      const sensitiveTiers = [
+        'auth',
+        'ai',
+        'intelligence',
+        'export',
+        'search',
+        'mutation',
+        'checkout',
+        'standard_api',
+      ] as const;
+
+      const rpcMock = vi.fn(async (): Promise<RateLimitResult> => {
+        const quotaErr = Object.assign(new Error('exceed_egress_quota'), {
+          status: 402,
+          code: 'exceed_egress_quota',
+        });
+        throw Object.assign(
+          new Error('PostgresRateLimitStore error: exceed_egress_quota', { cause: quotaErr }),
+          { status: 402, code: 'exceed_egress_quota' },
+        );
+      });
+
+      const postgresQuotaStore: RateLimitStore = {
+        name: 'postgres',
+        increment: rpcMock,
+        reset: async () => {},
+        isAvailable: async () => false,
+      };
+      const memoryFallback = new MemoryRateLimitStore();
+      const breaker = new DbCircuitBreaker({ quotaCooldownMs: 60_000, cooldownJitterRatio: 0 });
+      const limiter = new DistributedRateLimiter(postgresQuotaStore, memoryFallback, breaker);
+
+      for (const tier of sensitiveTiers) {
+        const res = await limiter.checkLimit({
+          key: `client-${tier}`,
+          tier,
+          endpoint: `/api/${tier}`,
+        });
+        expect(res.allowed).toBe(false);
+        expect(res.remaining).toBe(0);
+        expect(res.retryAfterSeconds).toBeGreaterThan(0);
+      }
+
+      // First 402 opens the circuit breaker; all subsequent 7 tiers hit open breaker with 0 extra RPC calls
+      expect(rpcMock).toHaveBeenCalledTimes(1);
+      expect(breaker.getState().state).toBe('open');
+
+      // Low-risk public_api explicitly preserves graceful degradation
+      const publicRes = await limiter.checkLimit({
+        key: 'reader-ip',
+        tier: 'public_api',
+        endpoint: '/api/stories',
+      });
+      expect(publicRes.allowed).toBe(true);
+    });
   });
 
   describe('API v2 sanitized serverError & narrow column projections', () => {
@@ -449,8 +506,14 @@ describe('Free-Tier Supabase Resilience & Optimization', () => {
       const cookieReq = new NextRequest('https://thebreakdown.in/api/v1/stories', {
         headers: { cookie: 'sb-msky-auth-token=secret' },
       });
+      const arbitraryCookieReq = new NextRequest('https://thebreakdown.in/api/stories', {
+        headers: { cookie: 'custom_session_id=abc123; prefs=compact' },
+      });
+      const blankNamedCookieReq = new NextRequest('https://thebreakdown.in/api/v2/topics', {
+        headers: { cookie: '__Secure-sid=opaque-value' },
+      });
 
-      for (const req of [authReq, apiKeyReq, cookieReq]) {
+      for (const req of [authReq, apiKeyReq, cookieReq, arbitraryCookieReq, blankNamedCookieReq]) {
         expect(requestHasCredentials(req)).toBe(true);
         const res = applyPublicApiCacheHeaders(req, NextResponse.json({ ok: true }));
         expect(res.headers.get('Cache-Control')).toBe(PRIVATE_NO_STORE_HEADER);

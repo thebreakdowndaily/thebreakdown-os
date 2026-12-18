@@ -15,7 +15,14 @@ export class PostgresRateLimitStore implements RateLimitStore {
 
     if (error || !data || data.length === 0) {
       const errDetail = error ? error.message : 'RPC returned empty response';
-      throw new Error(`PostgresRateLimitStore error: ${errDetail}`, error ? { cause: error } : undefined);
+      const wrapped = new Error(`PostgresRateLimitStore error: ${errDetail}`, error ? { cause: error } : undefined);
+      const raw = error as { status?: unknown; statusCode?: unknown; code?: unknown } | null;
+      if (raw && typeof raw === 'object') {
+        if (typeof raw.status === 'number') (wrapped as any).status = raw.status;
+        if (typeof raw.statusCode === 'number') (wrapped as any).statusCode = raw.statusCode;
+        if (typeof raw.code === 'string') (wrapped as any).code = raw.code;
+      }
+      throw wrapped;
     }
 
     const row = data[0];

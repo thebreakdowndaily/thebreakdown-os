@@ -8,6 +8,10 @@ import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publ
 import { supabaseDbCircuitBreaker } from '@/lib/resilience/db-circuit-breaker';
 import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 import {
+  buildPassingChecklistResponses,
+  createPhase6MachineEvidence,
+} from '@/lib/editorial/gsr-governance';
+import {
   GsrLedgerError,
   GsrLedgerService,
   InMemoryGsrLedgerRepository,
@@ -80,8 +84,8 @@ function makeStoryRepo(story: Story): StoryService {
 async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: Story) {
   const managingEditor = makePrincipal('user-me-1', 'managing_editor');
   const reviewerSpecs = [
-    { userId: 'u-exp-1', type: 'external_expert' as const, phase: 1 as ReviewPhaseId },
-    { userId: 'u-exp-2', type: 'external_expert' as const, phase: 1 as ReviewPhaseId },
+    { userId: 'u-exp-1', type: 'external_expert' as const, phase: 1 as ReviewPhaseId, perspective: 'Fiscal Policy Analysis' },
+    { userId: 'u-exp-2', type: 'external_expert' as const, phase: 1 as ReviewPhaseId, perspective: 'Constitutional & Audit Law' },
     { userId: 'u-rdr-1', type: 'upsc_aspirant' as const, phase: 2 as ReviewPhaseId },
     { userId: 'u-rdr-2', type: 'ma_history_student' as const, phase: 2 as ReviewPhaseId },
     { userId: 'u-rdr-3', type: 'journalist' as const, phase: 2 as ReviewPhaseId },
@@ -93,12 +97,17 @@ async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: 
     { userId: 'u-eic-1', type: 'editor_in_chief' as const, phase: 7 as ReviewPhaseId },
   ];
 
+  await ledger.recordPhase6MachineEvidence(managingEditor, story, {
+    jobRunId: 'run-gsr-ledger-001',
+  });
+
   const createdProfiles = [];
   for (const spec of reviewerSpecs) {
     const profile = await ledger.approveOrRegisterProfile(managingEditor, {
       userId: spec.userId,
       displayName: `Reviewer ${spec.userId}`,
       profileType: spec.type,
+      disciplineOrPerspective: spec.perspective,
     });
     createdProfiles.push({ ...spec, profile });
 
@@ -111,7 +120,7 @@ async function completeFullAuthenticatedQuorum(ledger: GsrLedgerService, story: 
     await ledger.submitReviewDecision(reviewerPrincipal, story, {
       assignmentId: assignment.id,
       decision: 'pass',
-      criteriaResponses: [{ id: `${spec.phase}.1`, passed: true }],
+      criteriaResponses: buildPassingChecklistResponses(spec.phase),
       conflictOfInterestDeclared: false,
       idempotencyKey: `idem-${spec.userId}-${spec.phase}`,
     });
@@ -326,6 +335,7 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
           userId: 'u-exp-99',
           displayName: 'Dr. Rao',
           profileType: 'external_expert',
+          disciplineOrPerspective: 'Administrative History',
         }),
       }),
       { ...depsBase, getPrincipal: async () => me }
@@ -357,7 +367,7 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
           storyId: story.id,
           assignmentId: assignment.id,
           decision: 'pass',
-          criteriaResponses: [{ id: '1.1', passed: true }],
+          criteriaResponses: buildPassingChecklistResponses(1),
           conflictOfInterestDeclared: false,
         }),
       }),
@@ -374,13 +384,93 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
           storyId: story.id,
           assignmentId: assignment.id,
           decision: 'pass',
-          criteriaResponses: [{ id: '1.1', passed: true }],
+          criteriaResponses: buildPassingChecklistResponses(1),
           conflictOfInterestDeclared: false,
         }),
       }),
       { ...depsBase, getPrincipal: async () => expert }
     );
     expect(okRes.status).toBe(201);
+  });
+
+  it('rejects incomplete criteria, unexplained negative responses, COI approvals, and missing Phase 6 machine evidence in GsrLedgerService', async () => {
+    const ledger = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    const me = makePrincipal('u-me-crit', 'managing_editor');
+    const story = makeStory();
+
+    // External expert without disciplineOrPerspective is rejected
+    await expect(
+      ledger.approveOrRegisterProfile(me, {
+        userId: 'u-exp-nopersp',
+        displayName: 'Missing Perspective',
+        profileType: 'external_expert',
+      }),
+    ).rejects.toMatchObject({ httpStatus: 422 });
+
+    const expProfile = await ledger.approveOrRegisterProfile(me, {
+      userId: 'u-exp-crit',
+      displayName: 'Dr. Roy',
+      profileType: 'external_expert',
+      disciplineOrPerspective: 'Monetary Economics',
+    });
+    const assignment = await ledger.assignReviewer(me, story, {
+      phaseId: 1,
+      reviewerProfileId: expProfile.id,
+    });
+    const reviewer = makePrincipal('u-exp-crit', 'analyst');
+
+    // Missing required checklist criteria on pass -> 422
+    await expect(
+      ledger.submitReviewDecision(reviewer, story, {
+        assignmentId: assignment.id,
+        decision: 'pass',
+        criteriaResponses: [{ id: '1.1', passed: true }],
+        conflictOfInterestDeclared: false,
+      }),
+    ).rejects.toMatchObject({ httpStatus: 422 });
+
+    // Negative criterion without explanation note -> 422
+    await expect(
+      ledger.submitReviewDecision(reviewer, story, {
+        assignmentId: assignment.id,
+        decision: 'revision_required',
+        criteriaResponses: [{ id: '1.1', passed: false }],
+        conflictOfInterestDeclared: false,
+      }),
+    ).rejects.toMatchObject({ httpStatus: 422 });
+
+    // COI declared with decision='pass' -> 422
+    await expect(
+      ledger.submitReviewDecision(reviewer, story, {
+        assignmentId: assignment.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: true,
+        notes: 'Advisory board tie',
+      }),
+    ).rejects.toMatchObject({ httpStatus: 422 });
+
+    // COI declared with escalation decision='revision_required' + notes revokes assignment & blocks quorum
+    const coiSubmission = await ledger.submitReviewDecision(reviewer, story, {
+      assignmentId: assignment.id,
+      decision: 'revision_required',
+      criteriaResponses: buildPassingChecklistResponses(1).map((c, idx) =>
+        idx === 0 ? { id: c.id, passed: false, notes: 'Recused due to COI' } : c,
+      ),
+      conflictOfInterestDeclared: true,
+      notes: 'Reviewer disclosed advisory conflict and recused.',
+    });
+    expect(coiSubmission.quorum.phases[1].satisfied).toBe(false);
+    expect(coiSubmission.quorum.violations.some(v => v.includes('conflict-of-interest'))).toBe(true);
+
+    // Mismatched Phase 6 machine evidence fails quorum even when human quorum completed
+    const ledgerFull = new GsrLedgerService(new InMemoryGsrLedgerRepository());
+    await completeFullAuthenticatedQuorum(ledgerFull, story);
+    const mismatchEvidence = createPhase6MachineEvidence(story, { jobRunId: 'run-bad' });
+    mismatchEvidence.storyVersion = 999;
+    const staleEval = await ledgerFull.evaluateStoryQuorum(story, mismatchEvidence);
+    expect(staleEval.allPhasesSatisfied).toBe(false);
+    expect(staleEval.phases[6].satisfied).toBe(false);
   });
 
   describe('Production Governance Fail-Closed Policy', () => {

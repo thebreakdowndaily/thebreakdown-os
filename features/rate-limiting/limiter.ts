@@ -80,12 +80,20 @@ export class DistributedRateLimiter {
   async checkLimit(options: CheckLimitOptions): Promise<RateLimitResult> {
     const policy = RATE_LIMIT_POLICIES[options.tier];
 
-    // Enforce production security boundary: refuse memory store silently serving production traffic
-    if (process.env.NODE_ENV === 'production' && this.primaryStore.name === 'memory') {
+    const isDistributedRuntime =
+      process.env.NODE_ENV === 'production' ||
+      process.env.DATA_PROVIDER === 'supabase' ||
+      process.env.VERCEL_ENV === 'production' ||
+      process.env.VERCEL_ENV === 'preview' ||
+      process.env.APP_ENV === 'production' ||
+      process.env.APP_ENV === 'staging';
+
+    // Enforce security boundary: refuse per-instance memory store silently serving fail-closed traffic
+    if (isDistributedRuntime && this.primaryStore.name === 'memory') {
       logSecurityEvent({
         type: 'rate_limit.store_error',
         endpoint: options.endpoint,
-        reason: 'Distributed rate limiting store is unconfigured in production environment',
+        reason: 'Distributed rate limiting store is unconfigured in production/distributed environment',
       });
       if (policy.failClosed) {
         return {
@@ -112,7 +120,11 @@ export class DistributedRateLimiter {
     const bucketKey = `${options.tier}:${options.key}`;
 
     const executeFallbackOrFail = async (): Promise<RateLimitResult> => {
-      if (this.fallbackStore !== this.primaryStore) {
+      const canUseFallbackStore =
+        this.fallbackStore !== this.primaryStore &&
+        (!policy.failClosed || this.fallbackStore.name !== 'memory');
+
+      if (canUseFallbackStore) {
         try {
           const fallbackResult = await this.fallbackStore.increment(
             bucketKey,
@@ -122,12 +134,18 @@ export class DistributedRateLimiter {
           logSecurityEvent({
             type: 'rate_limit.store_fallback',
             endpoint: options.endpoint,
-            metadata: { fallbackStore: this.fallbackStore.name },
+            metadata: { fallbackStore: this.fallbackStore.name, tier: options.tier },
           });
           return fallbackResult;
         } catch {
           // Fall through to failClosed / graceful degradation handling
         }
+      } else if (policy.failClosed && this.fallbackStore.name === 'memory') {
+        logSecurityEvent({
+          type: 'rate_limit.store_error',
+          endpoint: options.endpoint,
+          reason: `Refusing per-instance memory fallback for fail-closed tier "${options.tier}"`,
+        });
       }
 
       if (policy.failClosed) {

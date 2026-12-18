@@ -40,21 +40,21 @@ export const AUTHENTICATED_HEADER_POLICY: HeaderMap = {
   ...SECURITY_HEADERS,
 };
 
-const SENSITIVE_COOKIE_PREFIX_RE = /^(?:sb-|next-auth|__Host-next-auth|tb_|session|auth|token)/i;
-
 /**
  * Returns true if the incoming request carries credentials (`Authorization`,
- * `x-api-key`, or auth/session cookies) that must never share a public CDN cache entry.
+ * `x-api-key`, or ANY `Cookie` header) that must never share a public CDN cache entry.
  */
 export function requestHasCredentials(request: Request): boolean {
-  if (request.headers.get('authorization') || request.headers.get('x-api-key')) {
+  const authHeader = request.headers.get('authorization');
+  if (authHeader && authHeader.trim().length > 0) {
+    return true;
+  }
+  const apiKeyHeader = request.headers.get('x-api-key');
+  if (apiKeyHeader && apiKeyHeader.trim().length > 0) {
     return true;
   }
   const cookieHeader = request.headers.get('cookie');
-  if (!cookieHeader) return false;
-  return cookieHeader
-    .split(';')
-    .some((part) => SENSITIVE_COOKIE_PREFIX_RE.test(part.trim().split('=')[0] || ''));
+  return Boolean(cookieHeader && cookieHeader.trim().length > 0);
 }
 
 /**

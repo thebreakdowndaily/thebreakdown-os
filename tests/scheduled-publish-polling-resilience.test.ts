@@ -378,7 +378,14 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
                 // Concurrent worker already claimed this entry
                 return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
               }
-              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+              return {
+                data: {
+                  id: filters.id,
+                  status: 'in_progress',
+                  block_reason: updatePayload.block_reason,
+                },
+                error: null,
+              };
             }
             if (table === 'stories') {
               if (filters.id === 'story-pub') {
@@ -418,6 +425,10 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
             }
             return { data: null, error: null };
           },
+          maybeSingle: async () => ({
+            data: table === 'editorial_schedule' ? { id: filters.id } : null,
+            error: null,
+          }),
         };
         return chain;
       },
@@ -477,7 +488,14 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
               claimedIds.push(String(filters.id));
               // Simulate shutdown signal arriving while sched-a is claimed
               controller.abort('worker_shutdown');
-              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+              return {
+                data: {
+                  id: filters.id,
+                  status: 'in_progress',
+                  block_reason: updatePayload.block_reason,
+                },
+                error: null,
+              };
             }
             if (table === 'stories') {
               return {
@@ -557,7 +575,14 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
           single: async () => {
             if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
               ops.push(`claim:${filters.id}`);
-              return { data: { id: filters.id, status: 'in_progress' }, error: null };
+              return {
+                data: {
+                  id: filters.id,
+                  status: 'in_progress',
+                  block_reason: updatePayload.block_reason,
+                },
+                error: null,
+              };
             }
             if (table === 'stories') {
               ops.push(`fetch_story:${filters.id}`);
@@ -672,7 +697,14 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
               if (!matched) return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
               claimedIds.push(matched.id);
               Object.assign(matched, updatePayload);
-              return { data: { id: matched.id, status: matched.status }, error: null };
+              return {
+                data: {
+                  id: matched.id,
+                  status: matched.status,
+                  block_reason: matched.block_reason,
+                },
+                error: null,
+              };
             }
             if (table === 'stories') {
               const storyRow = {
@@ -686,6 +718,20 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
               return { data: storyRow, error: null };
             }
             return { data: null, error: null };
+          },
+          maybeSingle: async () => {
+            expectSingle = true;
+            if (table !== 'editorial_schedule') {
+              return { data: null, error: null };
+            }
+            const matched = scheduleRows.find(predicate);
+            if (!matched) {
+              return { data: null, error: null };
+            }
+            if (updatePayload) {
+              Object.assign(matched, updatePayload);
+            }
+            return { data: { id: matched.id }, error: null };
           },
           then: (resolve: (val: unknown) => void) => {
             if (expectSingle || table !== 'editorial_schedule') {
@@ -739,6 +785,194 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
     ).rejects.toMatchObject({ status: 402 });
     expect(dueQueried).toBe(false);
     expect(sleep).not.toHaveBeenCalled();
+  });
+
+  it('Finding 4: does not release another worker claim when a worker claim attempt fails ambiguously, and prevents stolen-claim completion', async () => {
+    const now = new Date('2026-12-18T05:00:00Z');
+    const sharedSchedule = [
+      {
+        id: 'sched-two-worker',
+        story_id: 'story-two-worker',
+        status: 'ready',
+        slot_date: '2026-12-18',
+        slot_position: 1,
+        priority: 10,
+        category: 'economy',
+        block_reason: null as string | null,
+        published_at: null as string | null,
+        created_at: '2026-12-18T04:50:00Z',
+        updated_at: '2026-12-18T04:50:00Z',
+      },
+    ];
+    let resetCallsAfterAmbiguousError = 0;
+
+    // Worker B already wins ownership while Worker A's claim HTTP response fails ambiguously (503 timeout)
+    const workerB = {
+      claimFence: '__claim:worker-b-token',
+    };
+    setServiceClient({
+      from: (table: string) => {
+        let predicate = (_row: any) => true;
+        let updatePayload: Record<string, unknown> | null = null;
+        let filters: Record<string, unknown> = {};
+        let isClaimAttempt = false;
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: unknown) => {
+            filters[col] = val;
+            const prev = predicate;
+            predicate = (row) => prev(row) && row[col] === val;
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && vals.includes(row[col]);
+            return chain;
+          },
+          lte: () => chain,
+          order: () => chain,
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            if (payload.status === 'in_progress') {
+              isClaimAttempt = true;
+            }
+            if (payload.status === 'ready' && filters.status === 'in_progress') {
+              resetCallsAfterAmbiguousError += 1;
+            }
+            return chain;
+          },
+          single: async () => {
+            if (table === 'editorial_schedule' && isClaimAttempt) {
+              // Simulate race: Worker B commits ownership just before Worker A's response fails ambiguously with 503
+              sharedSchedule[0].status = 'in_progress';
+              sharedSchedule[0].block_reason = workerB.claimFence;
+              sharedSchedule[0].updated_at = now.toISOString();
+              return {
+                data: null,
+                error: Object.assign(new Error('Upstream gateway timeout after claim attempt'), { status: 503 }),
+              };
+            }
+            return { data: null, error: null };
+          },
+          maybeSingle: async () => {
+            const matched = sharedSchedule.find(predicate);
+            if (!matched) return { data: null, error: null };
+            if (updatePayload) Object.assign(matched, updatePayload);
+            return { data: { id: matched.id }, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (table === 'editorial_schedule' && updatePayload?.status === 'ready' && filters.id) {
+              resetCallsAfterAmbiguousError += 1;
+            }
+            return resolve({ data: [{ ...sharedSchedule[0] }], error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const workerAResults = await validateAndPublishDueStories(now, { maxAttempts: 1 });
+    expect(workerAResults).toHaveLength(1);
+    expect(workerAResults[0].passed).toBe(false);
+    // Critical: Worker A MUST NOT reset Worker B's 'in_progress' claim!
+    expect(sharedSchedule[0].status).toBe('in_progress');
+    expect(sharedSchedule[0].block_reason).toBe(workerB.claimFence);
+    expect(resetCallsAfterAmbiguousError).toBe(0);
+
+    // Part 2: Prove stale worker A loses fence check if Worker B takes ownership before finalization
+    sharedSchedule[0].status = 'ready';
+    sharedSchedule[0].block_reason = null;
+    let workerBHasPreempted = false;
+    let storyWritesCount = 0;
+
+    setServiceClient({
+      from: (table: string) => {
+        let predicate = (_row: any) => true;
+        let updatePayload: Record<string, unknown> | null = null;
+        let expectSingle = false;
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: unknown) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && row[col] === val;
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && vals.includes(row[col]);
+            return chain;
+          },
+          lte: (col: string, val: string) => {
+            const prev = predicate;
+            predicate = (row) => prev(row) && String(row[col] || '') <= val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => chain,
+          insert: async () => ({ error: null }),
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            if (table === 'stories') storyWritesCount += 1;
+            return chain;
+          },
+          single: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              const matched = sharedSchedule.find(predicate);
+              if (!matched) return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+              Object.assign(matched, updatePayload);
+              return {
+                data: {
+                  id: matched.id,
+                  status: matched.status,
+                  block_reason: matched.block_reason,
+                },
+                error: null,
+              };
+            }
+            if (table === 'stories') {
+              // Simulate Worker B taking over the claim fence mid-flight while Worker A stalled
+              if (!workerBHasPreempted) {
+                workerBHasPreempted = true;
+                sharedSchedule[0].block_reason = workerB.claimFence;
+              }
+              return {
+                data: { id: 'story-two-worker', slug: 'tw', title: 'Published', status: 'published', created_at: '2026-12-18', updated_at: '2026-12-18' },
+                error: null,
+              };
+            }
+            return { data: null, error: null };
+          },
+          maybeSingle: async () => {
+            expectSingle = true;
+            const matched = sharedSchedule.find(predicate);
+            if (!matched) return { data: null, error: null };
+            if (updatePayload) Object.assign(matched, updatePayload);
+            return { data: { id: matched.id }, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (expectSingle || table !== 'editorial_schedule') {
+              return resolve({ data: null, error: null });
+            }
+            if (updatePayload?.status === 'ready' && sharedSchedule[0].updated_at <= now.toISOString()) {
+              return resolve({ data: [], error: null });
+            }
+            return resolve({ data: sharedSchedule.filter(predicate).map(r => ({ ...r })), error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+
+    const preemptedRes = await validateAndPublishDueStories(now);
+    expect(preemptedRes).toHaveLength(1);
+    expect(preemptedRes[0].passed).toBe(false);
+    // Worker A failed the fence check, left Worker B's claim untouched, and wrote zero story mutations
+    expect(sharedSchedule[0].status).toBe('in_progress');
+    expect(sharedSchedule[0].block_reason).toBe(workerB.claimFence);
+    expect(storyWritesCount).toBe(0);
   });
 
   it('stops repository list/taxonomy Supabase queries immediately after HTTP 402 opens the shared circuit breaker', async () => {
