@@ -341,12 +341,7 @@ export function validateConflictOfInterestDeclaration(params: {
 export const PHASE6_MACHINE_RULESET_VERSION = 'phase6-density-v2';
 export const PHASE6_MACHINE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
 export const VALID_PHASE6_RUN_STAGES = new Set([
-  'draft_compiled',
-  'gate_evaluated',
   'awaiting_human_approval',
-  'publishing',
-  'published',
-  'blocked',
 ]);
 
 export interface Phase6MachineMetrics {
@@ -383,7 +378,7 @@ export interface Phase6ProductionRunMetadata {
 }
 
 export interface Phase6MachineEvidenceRecord {
-  executionSource: 'server_machine_execution';
+  executionSource: 'server_machine_execution' | 'historical_backfill';
   jobRunId: string;
   productionRunVersion: number;
   storyId: string;
@@ -396,6 +391,8 @@ export interface Phase6MachineEvidenceRecord {
   metrics: Phase6MachineMetrics;
   thresholds: Phase6ObjectiveThresholds;
   recordedByUserId?: string;
+  backfillReason?: string;
+  backfillActorUserId?: string;
 }
 
 const ENFORCED_LONG_FORM_STORY_TYPES = new Set([

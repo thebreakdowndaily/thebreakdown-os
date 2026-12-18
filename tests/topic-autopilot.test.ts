@@ -11,6 +11,7 @@ import {
   SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
   cancelAutopilotRun,
+  createTopicAutopilotStore,
   dispatchDurableOutboxEffects,
   recoverPendingAutopilotOutbox,
   runTopicAutopilot,
@@ -2000,6 +2001,85 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       } finally {
         if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
         else process.env.DATA_PROVIDER = prevProvider;
+      }
+    });
+  });
+
+  describe('Fourth-Pass Production Backend Enforcement', () => {
+    it('rejects memory and file autopilot stores when NODE_ENV=production and refuses to publish without SupabaseTopicAutopilotStore.publishFencedStory()', async () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevProvider = process.env.AUTOPILOT_STATE_PROVIDER;
+      try {
+        // 1. Setup a ready story + run under test mode first
+        const memStore = new InMemoryTopicAutopilotStore();
+        const filePath = path.join(os.tmpdir(), `tbos-prod-enforce-${Date.now()}.json`);
+        const fileStore = new FileTopicAutopilotStore(filePath);
+        const storyRepo = new MemoryStoryService();
+        ResearchIntelligenceCore.resetInstance();
+        const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+        const run = await runTopicAutopilot({
+          topic: 'Production Backend Enforcement Check',
+          storyType: 'briefing',
+          category: 'economy',
+          requestedBy: 'reporter-prod-chk',
+          heroImage: '/images/stories/india-us-steel.webp',
+          heroImageAlt: 'Cargo containers',
+          adapters: [new FixtureAdapter()],
+          researchCore: core,
+          storyRepo,
+          store: memStore,
+        });
+
+        // 2. Flip NODE_ENV to 'production' and verify all non-Supabase stores fail closed
+        (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+        process.env.AUTOPILOT_STATE_PROVIDER = 'memory';
+        expect(() => createTopicAutopilotStore()).toThrow(AutopilotPersistenceError);
+        process.env.AUTOPILOT_STATE_PROVIDER = 'file';
+        expect(() => createTopicAutopilotStore()).toThrow(AutopilotPersistenceError);
+        expect(() => createTopicAutopilotStore({ provider: 'memory' })).toThrow(AutopilotPersistenceError);
+        expect(() => createTopicAutopilotStore({ provider: 'file', filePath })).toThrow(AutopilotPersistenceError);
+
+        await expect(
+          runTopicAutopilot({
+            topic: 'Should Not Start In Prod With Memory',
+            storyType: 'briefing',
+            category: 'economy',
+            requestedBy: 'reporter-prod-chk',
+            adapters: [new FixtureAdapter()],
+            storyRepo,
+            store: memStore,
+          }),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        // 3. Prove approveAndPublishAutopilotRun refuses memory, file, and custom stores lacking publishFencedStory()
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, memStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, fileStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        const partialSupaStore = Object.assign(
+          Object.create(SupabaseTopicAutopilotStore.prototype),
+          {
+            getById: memStore.getById.bind(memStore),
+            transitionRun: memStore.transitionRun.bind(memStore),
+            publishFencedStory: undefined,
+          },
+        ) as TopicAutopilotStore;
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, partialSupaStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        // Story remains unpublished
+        expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
+        expect((await memStore.getById(run.id))?.stage).toBe('awaiting_human_approval');
+
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } finally {
+        (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+        if (prevProvider === undefined) delete process.env.AUTOPILOT_STATE_PROVIDER;
+        else process.env.AUTOPILOT_STATE_PROVIDER = prevProvider;
       }
     });
   });

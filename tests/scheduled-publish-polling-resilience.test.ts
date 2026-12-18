@@ -1086,7 +1086,7 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
       id: 'run-fence-001',
       storyId: storyObj.id,
       version: 2,
-      stage: 'gate_evaluated',
+      stage: 'awaiting_human_approval',
       sourcesCount: storyObj.sources.length,
       claimsCount: storyObj.claims.length,
       createdAt: '2026-12-18T06:00:00.000Z',

@@ -133,7 +133,7 @@ function buildFullQuorumFixture(story: Story) {
     id: 'run-gov-001',
     storyId: story.id,
     version: 2,
-    stage: 'gate_evaluated',
+    stage: 'awaiting_human_approval',
     sourcesCount: story.sources.length,
     claimsCount: story.claims.length,
     createdAt: '2026-12-13T00:00:00.000Z',

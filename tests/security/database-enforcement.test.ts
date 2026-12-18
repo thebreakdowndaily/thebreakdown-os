@@ -1936,6 +1936,17 @@ async function runDirectDatabaseTests() {
     }
     assert(imposterBlocked, 'Issue #181 DB RLS: imposter cannot insert event for another reviewer assignment');
 
+    const phase1PassCriteria = JSON.stringify([
+      { id: '1.1', passed: true },
+      { id: '1.2', passed: true },
+      { id: '1.3', passed: true },
+      { id: '1.4', passed: true },
+      { id: '1.5', passed: true },
+      { id: '1.6', passed: true },
+      { id: '1.7', passed: true },
+      { id: '1.8', passed: true },
+    ]);
+
     // Assigned reviewer submits event; trigger overrides any spoofed fingerprint/user
     let reviewerEventId = '';
     await client.query('BEGIN');
@@ -1944,10 +1955,10 @@ async function runDirectDatabaseTests() {
       JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
     ]);
     const evRes = await client.query(
-      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, conflict_of_interest_declared)
-       VALUES ($1, $2, 1, $3, $4, 'external_expert', 'spoofed-fp', 99, 'pass', false)
+      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, conflict_of_interest_declared)
+       VALUES ($1, $2, 1, $3, $4, 'external_expert', 'spoofed-fp', 99, 'pass', $5::jsonb, false)
        RETURNING id, content_fingerprint, reviewed_version, reviewer_user_id`,
-      [gsrAssignId, gsrStoryId, gsrImposterId, gsrProfileId]
+      [gsrAssignId, gsrStoryId, gsrImposterId, gsrProfileId, phase1PassCriteria]
     );
     await client.query('COMMIT');
     reviewerEventId = evRes.rows[0].id;
@@ -1994,9 +2005,9 @@ async function runDirectDatabaseTests() {
         JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
       ]);
       await client.query(
-        `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, conflict_of_interest_declared)
-         VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-v1-sha256', 1, 'pass', false)`,
-        [gsrAssignId, gsrStoryId, gsrReviewerId, gsrProfileId],
+        `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, conflict_of_interest_declared)
+         VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-v1-sha256', 1, 'pass', $5::jsonb, false)`,
+        [gsrAssignId, gsrStoryId, gsrReviewerId, gsrProfileId, phase1PassCriteria],
       );
     } catch {
       secondDirectInsertBlocked = true;
@@ -2031,8 +2042,8 @@ async function runDirectDatabaseTests() {
             JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
           ]);
           const res = await conn.query(
-            `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', '[{"id":"1.1","passed":true}]'::jsonb, 'Concurrent check', false, $2, $3::uuid, 'fp-conc-sha256') AS result`,
-            [concAssign, idemKey, gsrStoryId],
+            `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $4::jsonb, 'Concurrent check', false, $2, $3::uuid, 'fp-conc-sha256') AS result`,
+            [concAssign, idemKey, gsrStoryId, phase1PassCriteria],
           );
           await conn.query('COMMIT');
           return res.rows[0].result;
@@ -2208,8 +2219,8 @@ async function runDirectDatabaseTests() {
     ]);
     const repEventOut = (
       await client.query(
-        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', '[{"id":"1.1","passed":true}]'::jsonb, 'Independent review complete', false, 'idem-rep-coi-ok', $2::uuid, 'fp-coi-sha256') AS res`,
-        [repAssignId, gsrStoryId],
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $3::jsonb, 'Independent review complete', false, 'idem-rep-coi-ok', $2::uuid, 'fp-coi-sha256') AS res`,
+        [repAssignId, gsrStoryId, phase1PassCriteria],
       )
     ).rows[0].res;
     await client.query('COMMIT');
@@ -2246,7 +2257,7 @@ async function runDirectDatabaseTests() {
     const phase6RunId = 'ffffffff-6666-4666-8666-666666666666';
     await client.query(
       `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count, created_at, updated_at)
-       VALUES ($1, 'p6-db-test', 'P6 Topic', 'briefing', 'economy', 'user-1', 'gate_evaluated', 2, $2, 1, 1, now() - interval '10 minutes', now())`,
+       VALUES ($1, 'p6-db-test', 'P6 Topic', 'briefing', 'economy', 'user-1', 'awaiting_human_approval', 2, $2, 1, 1, now() - interval '10 minutes', now())`,
       [phase6RunId, gsrStoryId],
     );
 
@@ -2572,6 +2583,186 @@ async function runDirectDatabaseTests() {
         afterProfileEditRow.discipline_or_perspective === 'Public Law',
       'Issue #181 DB Perspective History: gsr_review_events.discipline_or_perspective stays immutable after profile edit',
     );
+
+    // ─────────────────────────────────────────────────────────────────
+    // Fourth-Pass PostgreSQL Enforcement Tests (Checklist & Phase 6 Chronology)
+    // ─────────────────────────────────────────────────────────────────
+
+    // 1. DB-enforced canonical checklist validation on BOTH RPC and Direct PostgREST INSERTs
+    const chkAssignId = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-chk-sha256', 1, 'assigned')
+         RETURNING id`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    const assertRpcChecklistRejected = async (
+      label: string,
+      decision: string,
+      criteriaJson: string,
+      coi = false,
+      notes: string | null = 'Notes',
+    ) => {
+      let rejected = false;
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+          JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+        ]);
+        await client.query(
+          `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, $2, $3::jsonb, $4, $5, NULL, $6::uuid, 'fp-chk-sha256')`,
+          [chkAssignId, decision, criteriaJson, notes, coi, gsrStoryId],
+        );
+      } catch {
+        rejected = true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+      const st = (await client.query(`SELECT status FROM newsroom.gsr_review_assignments WHERE id = $1`, [chkAssignId])).rows[0].status;
+      assert(rejected && st === 'assigned', `Fourth Pass DB RPC Checklist: ${label} rejected & assignment remains assigned`);
+    };
+
+    const assertDirectChecklistRejected = async (
+      label: string,
+      decision: string,
+      criteriaJson: string,
+      coi = false,
+      notes: string | null = 'Notes',
+    ) => {
+      let rejected = false;
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+          JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+        ]);
+        await client.query(
+          `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, notes, conflict_of_interest_declared)
+           VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-chk-sha256', 1, $5, $6::jsonb, $7, $8)`,
+          [chkAssignId, gsrStoryId, gsrReviewerId, gsrProfileId, decision, criteriaJson, notes, coi],
+        );
+      } catch {
+        rejected = true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+      const st = (await client.query(`SELECT status FROM newsroom.gsr_review_assignments WHERE id = $1`, [chkAssignId])).rows[0].status;
+      assert(rejected && st === 'assigned', `Fourth Pass DB Direct INSERT Checklist: ${label} rejected & assignment remains assigned`);
+    };
+
+    const incompleteCriteria = JSON.stringify([{ id: '1.1', passed: true }]);
+    const unknownCriteria = JSON.stringify([
+      ...JSON.parse(phase1PassCriteria).slice(0, 7),
+      { id: '1.99', passed: true },
+    ]);
+    const duplicateCriteria = JSON.stringify([
+      ...JSON.parse(phase1PassCriteria).slice(0, 7),
+      { id: '1.1', passed: true },
+    ]);
+    const negativeWithoutNote = JSON.stringify([{ id: '1.1', passed: false }]);
+    const passWithFailed = JSON.stringify([
+      { id: '1.1', passed: false, notes: 'Failed check' },
+      ...JSON.parse(phase1PassCriteria).slice(1),
+    ]);
+
+    await assertRpcChecklistRejected('missing mandatory criteria on pass', 'pass', incompleteCriteria);
+    await assertRpcChecklistRejected('unknown criterion ID', 'pass', unknownCriteria);
+    await assertRpcChecklistRejected('duplicate criterion ID', 'pass', duplicateCriteria);
+    await assertRpcChecklistRejected('negative response without notes', 'fail', negativeWithoutNote);
+    await assertRpcChecklistRejected('pass containing failed criterion', 'pass', passWithFailed);
+    await assertRpcChecklistRejected('COI with pass decision', 'pass', phase1PassCriteria, true, 'COI');
+
+    await assertDirectChecklistRejected('missing mandatory criteria on pass', 'pass', incompleteCriteria);
+    await assertDirectChecklistRejected('unknown criterion ID', 'pass', unknownCriteria);
+    await assertDirectChecklistRejected('duplicate criterion ID', 'pass', duplicateCriteria);
+    await assertDirectChecklistRejected('negative response without notes', 'fail', negativeWithoutNote);
+    await assertDirectChecklistRejected('pass containing failed criterion', 'pass', passWithFailed);
+    await assertDirectChecklistRejected('COI with pass decision', 'pass', phase1PassCriteria, true, 'COI');
+
+    // Valid complete submission on the unconsumed assignment succeeds
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+    ]);
+    const chkValidRes = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $3::jsonb, 'All 8 criteria checked', false, 'idem-chk-valid-ok', $2::uuid, 'fp-chk-sha256') AS res`,
+        [chkAssignId, gsrStoryId, phase1PassCriteria],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    assert(chkValidRes.assignment_status === 'completed', 'Fourth Pass DB Checklist: valid complete submission completes assignment');
+
+    // 2. Phase 6 evidence chronology & separate audited backfill in PostgreSQL
+    for (const badStage of ['published', 'publishing', 'blocked', 'failed', 'gate_evaluated', 'draft_compiled']) {
+      const badRunId = (
+        await client.query(
+          `INSERT INTO newsroom.story_production_runs (idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count, created_at, updated_at)
+           VALUES ($1, 'Chronology Test', 'briefing', 'economy', 'user-1', $2, 4, $3, 1, 1, now() - interval '5 minutes', now())
+           RETURNING id`,
+          [`p6-chron-${badStage}`, badStage, gsrStoryId],
+        )
+      ).rows[0].id as string;
+
+      let stageBlocked = false;
+      try {
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+           VALUES ($1, 4, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('b', 64), true, '{"claimsCount":1}'::jsonb)`,
+          [badRunId, gsrStoryId],
+        );
+      } catch {
+        stageBlocked = true;
+      }
+      assert(stageBlocked, `Fourth Pass DB Phase 6 Chronology: normal evidence blocked for stage="${badStage}"`);
+
+      if (badStage === 'published') {
+        // Authenticated caller denied backfill RPC
+        let authBackfillDenied = false;
+        await client.query('BEGIN');
+        try {
+          await client.query(`SET LOCAL ROLE authenticated`);
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy backfill reason')`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          authBackfillDenied = true;
+        } finally {
+          await client.query('ROLLBACK');
+        }
+        assert(authBackfillDenied, 'Fourth Pass DB Phase 6 Backfill: authenticated caller denied EXECUTE on fn_gsr_backfill_phase6_machine_evidence');
+
+        // Audited backfill via service_role succeeds and records explicit historical_backfill classification
+        const backfillRow = (
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy pre-migration run backfill') AS res`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          )
+        ).rows[0].res;
+        assert(
+          backfillRow.execution_source === 'historical_backfill' &&
+            backfillRow.backfill_reason === 'Legacy pre-migration run backfill',
+          'Fourth Pass DB Phase 6 Backfill: audited backfill records explicit historical_backfill classification',
+        );
+
+        // Duplicate backfill on same run + story_version cannot rewrite or duplicate existing evidence
+        let dupBackfillBlocked = false;
+        try {
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('d', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Duplicate attempt')`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          dupBackfillBlocked = true;
+        }
+        assert(dupBackfillBlocked, 'Fourth Pass DB Phase 6 Backfill: duplicate/overwrite backfill rejected (23505)');
+      }
+    }
 
     // ─────────────────────────────────────────────────────────────────
     // Summary

@@ -109,7 +109,7 @@ async function completeFullAuthenticatedQuorum(
       id: 'run-gsr-ledger-001',
       storyId: story.id,
       version: 2,
-      stage: 'gate_evaluated',
+      stage: 'awaiting_human_approval',
       sourcesCount: story.sources.length,
       claimsCount: story.claims.length,
       createdAt: '2026-12-16T00:00:00.000Z',
@@ -499,7 +499,7 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       id: 'run-gsr-ledger-001',
       storyId: story.id,
       version: 99,
-      stage: 'gate_evaluated',
+      stage: 'awaiting_human_approval',
       createdAt: '2026-12-16T00:00:00.000Z',
       updatedAt: new Date().toISOString(),
     });
@@ -512,7 +512,7 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       id: 'run-gsr-ledger-001',
       storyId: story.id,
       version: 2,
-      stage: 'gate_evaluated',
+      stage: 'awaiting_human_approval',
       createdAt: '2026-12-16T00:00:00.000Z',
       updatedAt: new Date().toISOString(),
     });
@@ -993,6 +993,64 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       expect(serverP6Json.evidence.executionSource).toBe('server_machine_execution');
       expect(serverP6Json.evidence.jobRunId).toBe('run-p6-api-1');
       expect(serverP6Json.evidence.productionRunVersion).toBe(4);
+    });
+
+    it('Fourth Pass Finding 3: restricts normal Phase 6 evidence production strictly to awaiting_human_approval and isolates historical backfill', async () => {
+      const repo = new InMemoryGsrLedgerRepository();
+      const ledger = new GsrLedgerService(repo);
+      const story = makeStory({ id: 'story-p6-chron-1', slug: 'p6-chron-1', version: 1 });
+      const editor = makePrincipal('u-ed-p6-chron', 'editor');
+      const me = makePrincipal('u-me-p6-chron', 'managing_editor');
+      repo.setStoryVersion(story.id, 1);
+
+      for (const disallowedStage of ['draft_compiled', 'gate_evaluated', 'publishing', 'published', 'blocked', 'failed'] as const) {
+        const runId = `run-chron-${disallowedStage}`;
+        repo.upsertProductionRun({
+          id: runId,
+          storyId: story.id,
+          version: 4,
+          stage: disallowedStage,
+          sourcesCount: story.sources.length,
+          claimsCount: story.claims.length,
+        });
+        await expect(
+          ledger.recordPhase6MachineEvidence(editor, story, { jobRunId: runId }),
+        ).rejects.toMatchObject({ httpStatus: 422 });
+
+        const apiRes = await handleGsrPhase6Post(
+          new NextRequest('http://localhost/api/editorial/gsr/phase6', {
+            method: 'POST',
+            body: JSON.stringify({ storyId: story.id, jobRunId: runId }),
+          }),
+          {
+            getPrincipal: async () => editor,
+            getLedger: () => ledger,
+            getStoryRepo: async () => makeStoryRepo(story),
+          },
+        );
+        expect(apiRes.status).toBe(422);
+      }
+
+      // Separate audited backfill works ONLY on eligible legacy runs, stamps executionSource='historical_backfill',
+      // and refuses to overwrite/duplicate existing Phase 6 evidence
+      const backfilled = await ledger.backfillPhase6MachineEvidence(me, story, {
+        jobRunId: 'run-chron-published',
+        reason: 'Legacy pre-migration run backfill with verified archive',
+      });
+      expect(backfilled.executionSource).toBe('historical_backfill');
+      expect(backfilled.backfillReason).toBe('Legacy pre-migration run backfill with verified archive');
+      expect(backfilled.backfillActorUserId).toBe(me.userId);
+
+      await expect(
+        ledger.backfillPhase6MachineEvidence(me, story, {
+          jobRunId: 'run-chron-published',
+          reason: 'Attempting duplicate backfill overwrite',
+        }),
+      ).rejects.toMatchObject({ httpStatus: 409 });
+
+      // Normal quorum verification rejects historical_backfill masquerading as live machine execution
+      const quorumEval = await ledger.evaluateStoryQuorum(story);
+      expect(quorumEval.phases[6].satisfied).toBe(false);
     });
   });
 });

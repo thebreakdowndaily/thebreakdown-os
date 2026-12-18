@@ -1499,10 +1499,17 @@ export function createTopicAutopilotStore(options?: {
   provider?: 'supabase' | 'memory' | 'file';
   filePath?: string;
 }): TopicAutopilotStore {
+  const isProduction = process.env.NODE_ENV === 'production';
   const provider =
     options?.provider ??
     (process.env.AUTOPILOT_STATE_PROVIDER as 'supabase' | 'memory' | 'file' | undefined) ??
-    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory');
+    (isProduction ? 'supabase' : 'memory');
+
+  if (isProduction && provider !== 'supabase') {
+    throw new AutopilotPersistenceError(
+      `Production autopilot requires AUTOPILOT_STATE_PROVIDER='supabase'; '${provider}' backend is prohibited in production.`,
+    );
+  }
 
   if (provider === 'supabase') return new SupabaseTopicAutopilotStore();
   if (provider === 'file') {
@@ -1560,6 +1567,12 @@ function slugifyTopic(topic: string): string {
 export async function runTopicAutopilot(
   input: RunTopicAutopilotInput,
 ): Promise<StoryProductionRun> {
+  if (process.env.NODE_ENV === 'production' && !(input.store instanceof SupabaseTopicAutopilotStore)) {
+    throw new AutopilotPersistenceError(
+      'Production autopilot requires SupabaseTopicAutopilotStore; non-Supabase stores are prohibited in production.',
+    );
+  }
+
   const topic = input.topic.trim();
   if (!topic) {
     throw new Error('Topic is required for autopilot run.');
@@ -2144,6 +2157,15 @@ export async function approveAndPublishAutopilotRun(
   store: TopicAutopilotStore,
   options: AutopilotApproveOptions = {},
 ): Promise<{ run: StoryProductionRun; decision: CanonicalPublicationDecision }> {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    (!(store instanceof SupabaseTopicAutopilotStore) || typeof store.publishFencedStory !== 'function')
+  ) {
+    throw new AutopilotPersistenceError(
+      'Production autopilot publication requires SupabaseTopicAutopilotStore with atomic publishFencedStory(); memory/file fallback is prohibited in production.',
+    );
+  }
+
   const run = await store.getById(runId);
   if (!run) {
     throw new Error(`Autopilot run '${runId}' not found.`);
@@ -2412,7 +2434,13 @@ export async function approveAndPublishAutopilotRun(
       version: fencedResult.storyVersion,
     };
   } else {
-    // Fail-closed revalidation for non-SQL fallback stores before publishing & finalizing.
+    if (process.env.NODE_ENV === 'production') {
+      throw new AutopilotPersistenceError(
+        'Production autopilot publication prohibits non-atomic fallback; SupabaseTopicAutopilotStore.publishFencedStory() is required.',
+      );
+    }
+
+    // Fail-closed revalidation for non-SQL local/test fallback stores before publishing & finalizing.
     const latestBeforeSave = await store.getById(claimedRun.id);
     if (
       !latestBeforeSave ||

@@ -97,6 +97,12 @@ export interface GsrLedgerRepository {
     jobRunId: string;
     recordedByUserId: string;
   }): Promise<Phase6MachineEvidenceRecord>;
+  backfillServerPhase6MachineEvidence?(params: {
+    story: Story;
+    jobRunId: string;
+    actorUserId: string;
+    reason: string;
+  }): Promise<Phase6MachineEvidenceRecord>;
 }
 
 export class GsrLedgerError extends Error {
@@ -130,7 +136,7 @@ export const GSR_EVENT_ACTION_COLUMNS =
   'id, target_event_id, story_id, phase_id, assignment_id, action_kind, actor_user_id, actor_role, reason, replacement_event_id, idempotency_key, created_at';
 
 export const GSR_PHASE6_EVIDENCE_COLUMNS =
-  'id, job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, thresholds, execution_source, recorded_by_user_id, created_at';
+  'id, job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, thresholds, execution_source, recorded_by_user_id, backfill_reason, backfill_actor_user_id, created_at';
 
 function mapRpcError(prefix: string, err: unknown): never {
   if (err instanceof GsrLedgerError || err instanceof CircuitBreakerOpenError) {
@@ -501,6 +507,54 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     };
     this.phase6Evidence.push(copy);
     return { ...copy, metrics: { ...copy.metrics }, thresholds: { ...copy.thresholds } };
+  }
+
+  async backfillServerPhase6MachineEvidence(params: {
+    story: Story;
+    jobRunId: string;
+    actorUserId: string;
+    reason: string;
+  }): Promise<Phase6MachineEvidenceRecord> {
+    const { story, jobRunId, actorUserId, reason } = params;
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 5) {
+      throw new GsrLedgerError('Historical Phase 6 backfill requires an explanatory reason (>= 5 characters).', 422);
+    }
+    const run = this.productionRuns.get(jobRunId);
+    if (!run) {
+      throw new GsrLedgerError(`Production run "${jobRunId}" not found for historical Phase 6 backfill.`, 404);
+    }
+    if (run.storyId && run.storyId !== story.id) {
+      throw new GsrLedgerError(`Production run "${jobRunId}" belongs to story "${run.storyId}", not "${story.id}".`, 422);
+    }
+    if (!['awaiting_human_approval', 'published', 'blocked'].includes(run.stage)) {
+      throw new GsrLedgerError(`Production run "${jobRunId}" in stage "${run.stage}" cannot be backfilled.`, 422);
+    }
+    const storyVersion = this.storyVersions.get(story.id) ?? story.version ?? 1;
+    if (this.phase6Evidence.some(e => e.jobRunId === jobRunId && e.storyVersion === storyVersion)) {
+      throw new GsrLedgerError(
+        `Historical Phase 6 backfill cannot overwrite or duplicate existing evidence for run "${jobRunId}" story version ${storyVersion}.`,
+        409,
+      );
+    }
+    const base = createPhase6MachineEvidence(story, {
+      jobRunId: run.id,
+      productionRunVersion: run.version,
+      storyVersion,
+      recordedByUserId: actorUserId,
+    });
+    const record: Phase6MachineEvidenceRecord = {
+      ...base,
+      executionSource: 'historical_backfill',
+      backfillReason: cleanReason,
+      backfillActorUserId: actorUserId,
+    };
+    this.phase6Evidence.push(record);
+    return {
+      ...record,
+      metrics: { ...record.metrics },
+      thresholds: { ...record.thresholds },
+    };
   }
 
   /** Test helper ONLY for seeding pre-existing/tampered DB rows to test fail-closed verification. */
@@ -1172,6 +1226,48 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       throwGsrSupabaseError('Failed to persist Phase 6 machine evidence', err);
     }
   }
+
+  async backfillServerPhase6MachineEvidence(params: {
+    story: Story;
+    jobRunId: string;
+    actorUserId: string;
+    reason: string;
+  }): Promise<Phase6MachineEvidenceRecord> {
+    const { story, jobRunId, actorUserId, reason } = params;
+    const cleanReason = reason.trim();
+    if (cleanReason.length < 5) {
+      throw new GsrLedgerError('Historical Phase 6 backfill requires an explanatory reason (>= 5 characters).', 422);
+    }
+    try {
+      const record = createPhase6MachineEvidence(story, {
+        jobRunId,
+        storyVersion: story.version ?? 1,
+        recordedByUserId: actorUserId,
+      });
+      const { data, error } = await this.client
+        .schema('newsroom')
+        .rpc('fn_gsr_backfill_phase6_machine_evidence', {
+          p_job_run_id: jobRunId,
+          p_story_id: story.id,
+          p_content_fingerprint: record.contentFingerprint,
+          p_ruleset_version: record.rulesetVersion,
+          p_executed_at: record.executedAt,
+          p_output_digest: record.outputDigest,
+          p_passed: record.passed,
+          p_metrics: record.metrics,
+          p_thresholds: record.thresholds,
+          p_actor_user_id: actorUserId,
+          p_backfill_reason: cleanReason,
+        });
+      if (error || !data) {
+        mapRpcError('Failed to backfill Phase 6 machine evidence', error || new Error('unknown'));
+      }
+      return this.mapPhase6EvidenceRow(data);
+    } catch (err) {
+      if (err instanceof GsrLedgerError) throw err;
+      throwGsrSupabaseError('Failed to backfill Phase 6 machine evidence', err);
+    }
+  }
 }
 
 function assertManagingAuthority(principal: Principal | null | undefined): asserts principal is Principal {
@@ -1545,6 +1641,39 @@ export class GsrLedgerService {
       story,
       jobRunId,
       recordedByUserId: actor.userId,
+    });
+  }
+
+  /**
+   * Separate audited historical backfill operation for legacy/pre-migration runs.
+   * Explicitly classifies records as `historical_backfill`, requires managing_editor/owner,
+   * and refuses to overwrite or duplicate existing Phase 6 evidence.
+   */
+  async backfillPhase6MachineEvidence(
+    actor: Principal | null | undefined,
+    story: Story,
+    options: { jobRunId: string; reason: string },
+  ): Promise<Phase6MachineEvidenceRecord> {
+    assertManagingAuthority(actor);
+    const jobRunId = typeof options?.jobRunId === 'string' ? options.jobRunId.trim() : '';
+    const reason = typeof options?.reason === 'string' ? options.reason.trim() : '';
+    if (!jobRunId) {
+      throw new GsrLedgerError('Historical Phase 6 backfill requires a real story_production_runs jobRunId.', 422);
+    }
+    if (reason.length < 5) {
+      throw new GsrLedgerError('Historical Phase 6 backfill requires an explanatory reason (>= 5 characters).', 422);
+    }
+    if (!this.repo.backfillServerPhase6MachineEvidence) {
+      throw new GsrLedgerError(
+        'Historical Phase 6 backfill persistence is not supported by this repository.',
+        503,
+      );
+    }
+    return this.repo.backfillServerPhase6MachineEvidence({
+      story,
+      jobRunId,
+      actorUserId: actor.userId,
+      reason,
     });
   }
 

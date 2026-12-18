@@ -157,3 +157,38 @@ All six findings raised against commit `07087475` were remediated in commit `65f
 
 1. **Remote forward migrations (4 pending files):** `20261216161710`, `20261216161804`, `20261218090000`, and `20261218140000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on remote staging and production Supabase until explicit human release execution.
 2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.
+
+---
+
+## 8. Fourth-Pass Remediation (`REQUEST CHANGES` on Commit `3937fba5`)
+
+### Changed / Added Files (Fourth Pass)
+
+| File | Finding | Scope |
+|---|---|---|
+| `services/editorial/topic-autopilot.ts` | 1 | Enforces `SupabaseTopicAutopilotStore` + `publishFencedStory()` when `NODE_ENV === 'production'` inside `createTopicAutopilotStore()`, `runTopicAutopilot()`, and `approveAndPublishAutopilotRun()` (including an explicit fail-closed guard on the non-SQL fallback branch), rejecting `'memory'` / `'file'` / non-atomic stores with `AutopilotPersistenceError` while retaining memory/file stores for local tests only |
+| `supabase/migrations/20261218180000_fourth_pass_checklist_phase6_chronology.sql` | 2, 3 | Adds immutable `newsroom.fn_gsr_validate_criteria_responses()` enforcing all canonical 7-phase criteria IDs (`1.1`–`7.10`), unknown/duplicate rejection, mandatory notes on `passed = false`, no failed items on `'pass'`, and calls it in both `newsroom.fn_gsr_bind_review_event()` (direct PostgREST `INSERT`s) and `newsroom.fn_gsr_submit_review_decision()` (RPC) before assignment completion; restricts normal `server_machine_execution` Phase 6 evidence insertion inside `newsroom.fn_gsr_phase6_bind_and_validate()` strictly to pre-publication `awaiting_human_approval`; adds audited `newsroom.fn_gsr_backfill_phase6_machine_evidence()` (`service_role` only, `execution_source = 'historical_backfill'`, non-empty `backfill_reason`, refuses to overwrite/duplicate existing evidence) |
+| `lib/editorial/gsr-governance.ts` & `services/editorial/gsr-ledger.service.ts` | 3 | Restricts `VALID_PHASE6_RUN_STAGES` in TypeScript strictly to `new Set(['awaiting_human_approval'])` matching the database trigger, adds `backfillReason` / `backfillActorUserId` / `'historical_backfill'` typing on `Phase6MachineEvidenceRecord`, and implements audited `GsrLedgerService.backfillPhase6MachineEvidence()` across `InMemoryGsrLedgerRepository` and `SupabaseGsrLedgerRepository` |
+| `tests/topic-autopilot.test.ts` | 1 | Adds production-mode tests proving `createTopicAutopilotStore()`, `runTopicAutopilot()`, and `approveAndPublishAutopilotRun()` reject `memory`, `file`, and partial stores without `publishFencedStory()` when `NODE_ENV === 'production'` and leave the story unpublished |
+| `tests/editorial/gsr-ledger-service.test.ts`, `tests/editorial/gsr-governance.test.ts`, `tests/scheduled-publish-polling-resilience.test.ts` | 3 | Aligns test fixtures to `awaiting_human_approval` and adds tests proving editors cannot record ordinary Phase 6 evidence in `draft_compiled`, `gate_evaluated`, `publishing`, `published`, `blocked`, or `failed` stages (`422`), while audited `backfillPhase6MachineEvidence()` records `historical_backfill` without overwriting existing evidence (`409`) |
+| `tests/security/database-enforcement.test.ts` | 2, 3 | Updates Phase 1 `'pass'` fixtures to complete 8-criterion checklists and adds real PostgreSQL tests for both `fn_gsr_submit_review_decision()` and direct PostgREST `INSERT INTO newsroom.gsr_review_events` (incomplete, unknown, duplicate, unnoted negative, failed-on-pass, COI-pass rejections leaving assignment `'assigned'`), plus `trg_gsr_phase6_bind_and_validate` rejection across all non-`awaiting_human_approval` stages and `fn_gsr_backfill_phase6_machine_evidence()` RBAC & non-overwrite enforcement |
+
+### Fourth-Pass Verification Results (After Final Code & Test Edits)
+
+| Check | Result | Details |
+|---|---|---|
+| `npm run check:type` | **PASSED** (`exit 0`) | Zero TypeScript errors |
+| `npm run check:lint` | **PASSED** (`exit 0`) | `0` errors (`514` pre-existing warnings) |
+| Targeted Vitest (4 suites) | **PASSED** (`58/58`) | `topic-autopilot` (`18`), `gsr-governance` (`12`), `gsr-ledger-service` (`15`), `scheduled-publish-polling-resilience` (`13`) |
+| `npm run test:security` | **PASSED** (`exit 0`) | `42/42` migrations verified, auth/redirect, `75` RLS checks, `api-security`, `intel-auth`, `78` SEC-003/004 checks |
+| `npm run test:migration` | **PASSED** (`exit 0`) | `42/42` static migrations + `Direct Database Tests Completed: 168 passed, 0 failed` (`embedded-postgres`) |
+| `npx tsx tests/security/migration-reconciliation.test.ts` | **PASSED** (`exit 0`) | `6 passed, 0 failed` across Path A (Prod) and Path B (Staging) with all 5 forward migrations |
+| `npm run test` | **PASSED** (`exit 0`) | Complete core `npx tsx` test chain |
+| `npm run build:scheduled-worker` | **PASSED** (`exit 0`) | Built `workers/scheduled-publish/dist/index.js` (`23.0kb`) |
+| `npm run build` | **PASSED** (`exit 0`) | Production Next.js `15.5.31` build & `1,106` static routes succeeded |
+| `npm run test:vitest` | **160 passed, 5 failed, 1 skipped (166 files); 1,668 passed, 12 failed, 5 skipped (1,685 tests)** | Exact same 12 baseline failures across the same 5 baseline files as `3937fba5` / `60a2159d` (`cloudflare-cache-rules-draft` [1], `editorial-remediation-quality` [2], `phase2b1-reconciliation` [4], `story-image-context-gate` [3], `image-contract-regression` [2]); `+2` new passing tests (`1,666 -> 1,668`), `0` new failures |
+
+### Remaining Unresolved Operational Limitations
+
+1. **Pending remote migrations (5 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, and `20261218180000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
+2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.
