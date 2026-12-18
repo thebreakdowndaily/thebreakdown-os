@@ -13,7 +13,13 @@ import {
 } from '@/services/editorial/schedule';
 import { publishDueStories, resetSchedulerCircuitBreaker } from '@/services/editorial/schedule-cf';
 import { GET as publishDueRoute } from '@/app/api/editorial/publish-due/route';
-import { STORY_DETAIL_COLUMNS, STORY_SUMMARY_COLUMNS, SupabaseStoryRepository } from '@/services/repositories/supabase/story';
+import {
+  ConcurrentStoryModificationError,
+  STORY_DETAIL_COLUMNS,
+  STORY_SUMMARY_COLUMNS,
+  SupabaseStoryRepository,
+} from '@/services/repositories/supabase/story';
+import { issuePublicationToken } from '@/lib/editorial/publication-token';
 import { TOPIC_COLUMNS, SupabaseTopicRepository } from '@/services/repositories/supabase/topic';
 import { FIX_COLUMNS, SupabaseFixRepository } from '@/services/repositories/supabase/fix';
 import { ENTITY_DETAIL_COLUMNS } from '@/services/repositories/supabase/entity';
@@ -1208,6 +1214,7 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
           return { data: null, error: new Error(`Unexpected RPC ${fnName}`) };
         }
         const fence = String(args.p_claim_fence || '');
+        expect(args.p_expected_story_version).toBe(1);
         if (
           scheduleRow.id !== args.p_schedule_id ||
           scheduleRow.story_id !== args.p_story_id ||
@@ -1359,5 +1366,305 @@ describe('Scheduled Publishing Polling, HTTP 402 & Recovery Resilience', () => {
       { fence: workerAFence!, published: false, reason: 'claim_ownership_lost' },
       { fence: workerBFence!, published: true },
     ]);
+  });
+
+  it('rejects scheduled publication on story_version_mismatch and rejects manual saveStory when DB version changed', async () => {
+    const t0 = new Date('2026-12-18T11:00:00.000Z');
+    const storyObj: Story & { authorId?: string } = {
+      id: 'story-version-mismatch-1',
+      slug: 'version-mismatch-regression',
+      title: 'Scheduler Story Version Binding',
+      headline: 'Scheduler Story Version Binding',
+      summary: 'Verified evidence story for version mismatch regression testing.',
+      heroImage: '/images/test.jpg',
+      author: 'Staff Reporter',
+      authorId: 'u-author-ver',
+      category: 'economy',
+      status: 'scheduled',
+      publicationStatus: 'scheduled',
+      storyType: 'briefing',
+      evidenceScore: 95,
+      readingTime: 2,
+      version: 1,
+      publishedAt: '2026-12-18T09:00:00.000Z',
+      createdAt: '2026-12-18T08:00:00.000Z',
+      updatedAt: '2026-12-18T09:00:00.000Z',
+      tags: ['economy'],
+      blocks: [{ id: 'b1', type: 'paragraph', content: 'Verified primary-source analysis.' }],
+      sources: [{ id: 'src-1', title: 'CAG Audit', url: 'https://cag.gov.in/1', tier: 1 }],
+      claims: [
+        {
+          id: 'clm-1',
+          claim: 'Verified statutory finding.',
+          source: 'CAG Audit',
+          sourceId: 'src-1',
+          sourceUrl: 'https://cag.gov.in/1',
+          archiveId: 'arch-ver-1',
+          status: 'verified',
+          tier: 1,
+          confidence: 95,
+        } as any,
+      ],
+      timeline: [],
+      faq: [],
+      charts: [],
+      relatedStoryIds: [],
+      relatedEntityIds: [],
+      relatedTopicIds: [],
+    };
+    storyObj.contentFingerprint = computeStoryContentFingerprint(storyObj);
+
+    const gsrRepo = new InMemoryGsrLedgerRepository();
+    const gsrLedger = new GsrLedgerService(gsrRepo);
+    const mePrincipal = {
+      userId: 'u-me-ver',
+      email: 'me@thebreakdown.in',
+      name: 'Managing Editor',
+      role: 'managing_editor' as const,
+      isSuperAdmin: false,
+      status: 'active' as const,
+      organizationId: null,
+    };
+    gsrRepo.upsertProductionRun({
+      id: 'run-ver-001',
+      storyId: storyObj.id,
+      version: 2,
+      stage: 'awaiting_human_approval',
+      sourcesCount: storyObj.sources.length,
+      claimsCount: storyObj.claims.length,
+      createdAt: '2026-12-18T06:00:00.000Z',
+      updatedAt: '2026-12-18T06:30:00.000Z',
+    });
+    gsrRepo.setStoryVersion(storyObj.id, 1);
+    await gsrLedger.recordPhase6MachineEvidence(mePrincipal, storyObj, {
+      jobRunId: 'run-ver-001',
+    });
+
+    const specs: Array<{ userId: string; type: ReviewerProfileType; phase: ReviewPhaseId; perspective?: string }> = [
+      { userId: 'u-v-exp1', type: 'external_expert', phase: 1, perspective: 'Macroeconomics' },
+      { userId: 'u-v-exp2', type: 'external_expert', phase: 1, perspective: 'Constitutional Law' },
+      { userId: 'u-v-r1', type: 'upsc_aspirant', phase: 2 },
+      { userId: 'u-v-r2', type: 'ma_history_student', phase: 2 },
+      { userId: 'u-v-r3', type: 'journalist', phase: 2 },
+      { userId: 'u-v-r4', type: 'curious_layperson', phase: 2 },
+      { userId: 'u-v-fc', type: 'fact_checker', phase: 3 },
+      { userId: 'u-v-bias', type: 'editor', phase: 4 },
+      { userId: 'u-v-vis', type: 'visual_reviewer', phase: 5 },
+      { userId: 'u-v-den', type: 'editor', phase: 6 },
+      { userId: 'u-v-eic', type: 'editor_in_chief', phase: 7 },
+    ];
+    for (const s of specs) {
+      const profile = await gsrLedger.approveOrRegisterProfile(mePrincipal, {
+        userId: s.userId,
+        displayName: `Rev ${s.userId}`,
+        profileType: s.type,
+        disciplineOrPerspective: s.perspective,
+      });
+      const assign = await gsrLedger.assignReviewer(mePrincipal, storyObj, {
+        phaseId: s.phase,
+        reviewerProfileId: profile.id,
+      });
+      await gsrLedger.submitReviewDecision(
+        {
+          userId: s.userId,
+          email: `${s.userId}@thebreakdown.in`,
+          name: `Rev ${s.userId}`,
+          role: s.type === 'fact_checker' ? 'fact_checker' : 'editor',
+          isSuperAdmin: false,
+          status: 'active',
+          organizationId: null,
+        },
+        storyObj,
+        {
+          assignmentId: assign.id,
+          decision: 'pass',
+          criteriaResponses: buildPassingChecklistResponses(s.phase),
+          conflictOfInterestDeclared: false,
+          idempotencyKey: `ver-idem-${s.userId}-${s.phase}`,
+        },
+      );
+    }
+
+    const mockVault: EvidenceVaultService = {
+      verifyCryptographicIntegrity: async () => true,
+      getArtifactMetadata: async () => ({ preservationState: 'preserved', retentionState: 'verified', byteLength: 2048 }),
+    } as any;
+
+    // 1. Scheduler receives story_version_mismatch when another transaction edited the story mid-flight
+    let versionMismatchRejected = false;
+    const scheduleRow: Record<string, unknown> = {
+      id: 'sched-ver-1',
+      story_id: storyObj.id,
+      status: 'ready',
+      slot_date: '2026-12-18',
+      slot_position: 1,
+      priority: 10,
+      category: 'economy',
+      block_reason: null,
+      published_at: null,
+      created_at: '2026-12-18T08:00:00.000Z',
+      updated_at: '2026-12-18T10:59:00.000Z',
+    };
+    const storyRow: Record<string, unknown> = {
+      id: storyObj.id,
+      slug: storyObj.slug,
+      title: storyObj.title,
+      headline: storyObj.headline,
+      summary: storyObj.summary,
+      hero_image: storyObj.heroImage,
+      author: storyObj.author,
+      category: storyObj.category,
+      status: 'scheduled',
+      evidence_score: 95,
+      reading_time: 2,
+      version: 1,
+      published_at: storyObj.publishedAt,
+      created_at: storyObj.createdAt,
+      updated_at: storyObj.updatedAt,
+      tags: storyObj.tags,
+      blocks: storyObj.blocks,
+      sources: storyObj.sources,
+      claims: storyObj.claims,
+      timeline: [],
+      faq: [],
+      charts: [],
+      related_story_ids: [],
+      related_entity_ids: [],
+      related_topic_ids: [],
+      content_fingerprint: storyObj.contentFingerprint,
+    };
+    setServiceClient({
+      rpc: async (fnName: string, args: Record<string, unknown>) => {
+        expect(fnName).toBe('fn_publish_scheduled_story_fenced');
+        expect(args.p_expected_story_version).toBe(storyObj.version ?? 1);
+        versionMismatchRejected = true;
+        return {
+          data: {
+            published: false,
+            reason: 'story_version_mismatch',
+            expected_version: 1,
+            actual_version: 2,
+          },
+          error: null,
+        };
+      },
+      from: (table: string) => {
+        let predicate = (_row: any) => true;
+        let updatePayload: Record<string, unknown> | null = null;
+        let expectSingle = false;
+        const chain: any = {
+          select: () => chain,
+          eq: (col: string, val: unknown) => {
+            const prev = predicate;
+            predicate = row => prev(row) && row[col] === val;
+            return chain;
+          },
+          in: (col: string, vals: unknown[]) => {
+            const prev = predicate;
+            predicate = row => prev(row) && vals.includes(row[col]);
+            return chain;
+          },
+          lte: (col: string, val: string) => {
+            const prev = predicate;
+            predicate = row => prev(row) && String(row[col] || '') <= val;
+            return chain;
+          },
+          neq: () => chain,
+          order: () => chain,
+          update: (payload: Record<string, unknown>) => {
+            updatePayload = payload;
+            return chain;
+          },
+          insert: async () => ({ error: null }),
+          single: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && updatePayload?.status === 'in_progress') {
+              if (!predicate(scheduleRow)) {
+                return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+              }
+              Object.assign(scheduleRow, updatePayload);
+              return {
+                data: {
+                  id: scheduleRow.id,
+                  status: scheduleRow.status,
+                  block_reason: scheduleRow.block_reason,
+                },
+                error: null,
+              };
+            }
+            if (table === 'stories' && predicate(storyRow)) return { data: { ...storyRow }, error: null };
+            return { data: null, error: { code: 'PGRST116', message: '0 rows' } };
+          },
+          maybeSingle: async () => {
+            expectSingle = true;
+            if (table === 'editorial_schedule' && predicate(scheduleRow)) {
+              if (updatePayload) Object.assign(scheduleRow, updatePayload);
+              return { data: { id: scheduleRow.id }, error: null };
+            }
+            return { data: null, error: null };
+          },
+          then: (resolve: (val: unknown) => void) => {
+            if (expectSingle || table !== 'editorial_schedule') {
+              return resolve({ data: null, error: null });
+            }
+            const matched = predicate(scheduleRow) ? [scheduleRow] : [];
+            if (updatePayload) {
+              for (const row of matched) Object.assign(row, updatePayload);
+            }
+            return resolve({ data: matched.map(r => ({ ...r })), error: null });
+          },
+        };
+        return chain;
+      },
+    } as any);
+    vi.spyOn(console, 'error').mockImplementation(() => {});
+    vi.spyOn(console, 'warn').mockImplementation(() => {});
+
+    const schedResults = await validateAndPublishDueStories(t0, { vault: mockVault, gsrLedger });
+    expect(versionMismatchRejected).toBe(true);
+    expect(schedResults).toHaveLength(1);
+    expect(schedResults[0].passed).toBe(false);
+    expect(schedResults[0].checks.filter(c => !c.passed).map(c => c.reason)).toEqual([
+      expect.stringContaining('story_version_mismatch'),
+    ]);
+
+    // 2. Manual/API/CMS publication path (SupabaseStoryRepository.saveStory + publicationToken):
+    // must use version-fenced UPDATE and throw ConcurrentStoryModificationError (409) on concurrent bump.
+    let updatedVersionFilter: number | null = null;
+    const conflictMockClient = {
+      from: () => ({
+        update: () => ({
+          eq: () => ({
+            eq: (col: string, val: unknown) => {
+              if (col === 'version') updatedVersionFilter = Number(val);
+              return {
+                or: () => ({
+                  select: () => ({
+                    maybeSingle: async () => ({ data: null, error: null }),
+                  }),
+                }),
+              };
+            },
+          }),
+        }),
+      }),
+    };
+    const supaStoryRepo = new SupabaseStoryRepository(conflictMockClient as any);
+    const boundToken = issuePublicationToken(storyObj.id, {
+      expectedVersion: 1,
+      expectedContentFingerprint: storyObj.contentFingerprint,
+    });
+    await expect(
+      supaStoryRepo.saveStory(
+        {
+          ...storyObj,
+          status: 'published',
+          publicationStatus: 'published',
+          updatedBy: mePrincipal.userId,
+        },
+        { publicationToken: boundToken },
+      ),
+    ).rejects.toThrow(ConcurrentStoryModificationError);
+    expect(updatedVersionFilter).toBe(1);
   });
 });

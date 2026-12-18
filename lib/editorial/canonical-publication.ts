@@ -327,7 +327,10 @@ export async function evaluatePublicationContractAsync(
     options.notes || `Published via Canonical Publication Contract by ${principal.name}`
   );
 
-  const publicationToken = issuePublicationToken(targetStory.id);
+  const publicationToken = issuePublicationToken(targetStory.id, {
+    expectedVersion: existingStory?.version,
+    expectedContentFingerprint: updatedStory.contentFingerprint,
+  });
 
   return {
     allowed: true,

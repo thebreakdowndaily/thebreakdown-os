@@ -24,7 +24,9 @@ import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
 import { createResearchStateRepository } from '@/services/intelligence/research/persistence';
-import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
+import { createValidGoldStandardAudit, type ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
+import { buildPassingChecklistResponses, type ReviewerProfileType } from '@/lib/editorial/gsr-governance';
+import { GsrLedgerService, InMemoryGsrLedgerRepository } from '@/services/editorial/gsr-ledger.service';
 import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publication';
 import type { Principal } from '@/features/auth/principal';
 
@@ -901,13 +903,14 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         getByIdempotencyKey: baseStoreA.getByIdempotencyKey.bind(baseStoreA),
         getAuditEvents: baseStoreA.getAuditEvents.bind(baseStoreA),
         claimOrCreateRun: baseStoreA.claimOrCreateRun.bind(baseStoreA),
+        claimPublishRun: baseStoreA.claimPublishRun.bind(baseStoreA),
         getOutboxEffects: baseStoreA.getOutboxEffects.bind(baseStoreA),
         claimOutboxEffects: baseStoreA.claimOutboxEffects.bind(baseStoreA),
         completeOutboxEffect: baseStoreA.completeOutboxEffect.bind(baseStoreA),
         failOutboxEffect: baseStoreA.failOutboxEffect.bind(baseStoreA),
-        transitionRun: async (id, ver, patch, ev, outbox) => {
+        transitionRun: async (id, ver, patch, ev, outbox, opts) => {
           if (patch.stage === 'failed') throw new Error('HARD_PROCESS_EXIT');
-          return baseStoreA.transitionRun(id, ver, patch, ev, outbox);
+          return baseStoreA.transitionRun(id, ver, patch, ev, outbox, opts);
         },
       };
       await expect(
@@ -919,8 +922,14 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       expect(stuckA?.stage).toBe('publishing');
       expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
 
+      // Active unexpired 'publishing' lease must reject immediate competing takeover
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, { vault: mockVault }),
+      ).rejects.toThrow(ConcurrentAutopilotTransitionError);
+
       let effectsA = 0;
       const recoveredA = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, {
+        now: new Date(Date.now() + 65_000),
         vault: mockVault,
         dispatchEffect: () => { effectsA++; },
       });
@@ -947,9 +956,9 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         claimOutboxEffects: baseStoreB.claimOutboxEffects.bind(baseStoreB),
         completeOutboxEffect: baseStoreB.completeOutboxEffect.bind(baseStoreB),
         failOutboxEffect: baseStoreB.failOutboxEffect.bind(baseStoreB),
-        transitionRun: async (id, ver, patch, ev, outbox) => {
+        transitionRun: async (id, ver, patch, ev, outbox, opts) => {
           if (patch.stage === 'published') throw new Error('HARD_KILL_AFTER_SAVE_STORY');
-          return baseStoreB.transitionRun(id, ver, patch, ev, outbox);
+          return baseStoreB.transitionRun(id, ver, patch, ev, outbox, opts);
         },
       };
       await expect(
@@ -1685,6 +1694,313 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
           },
         }),
       ).rejects.toThrow('completion rejected due to stale or expired lease');
+    });
+  });
+
+  describe('Third-Pass Fencing & End-to-End Phase 6 Pipeline', () => {
+    it('prevents stale paused worker from overwriting story or run after lease expiry takeover', async () => {
+      const store = new InMemoryTopicAutopilotStore();
+      const storyRepo = new MemoryStoryService();
+      ResearchIntelligenceCore.resetInstance();
+      const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+      const t0 = new Date('2026-12-18T10:00:00.000Z');
+
+      const run = await runTopicAutopilot({
+        topic: 'Reserve Bank Liquidity Framework Review',
+        storyType: 'briefing',
+        category: 'economy',
+        requestedBy: 'reporter-fence-1',
+        heroImage: '/images/stories/rbi-liquidity.webp',
+        heroImageAlt: 'Reserve Bank liquidity chart',
+        adapters: [new FixtureAdapter()],
+        researchCore: core,
+        storyRepo,
+        store,
+        now: t0,
+      });
+
+      const story = (await storyRepo.getStory(run.storyId!))!;
+      const readyStory = {
+        ...story,
+        summary: 'Verified Reserve Bank liquidity framework briefing.',
+        heroImage: '/images/stories/rbi-liquidity.webp',
+        heroImageAlt: 'Reserve Bank liquidity chart',
+        author: 'reporter-fence-1',
+        readingTime: 2,
+        blocks: [{ id: 'b1', type: 'paragraph' as const, data: { text: 'Verified briefing narrative.' } }],
+        sources: [
+          {
+            id: 's1',
+            title: 'RBI Official Circular',
+            url: 'https://rbi.org.in/circular',
+            accessedAt: t0.toISOString(),
+            tier: 1 as const,
+            publisher: 'RBI',
+            sourceType: 'official' as const,
+          },
+        ],
+        claims: [
+          {
+            id: 'c1',
+            claim: 'Repo facility remains unchanged.',
+            data: '6.50% repo rate',
+            source: 'RBI',
+            sourceUrl: 'https://rbi.org.in/circular',
+            archiveId: 'arch-fence-1',
+            isLegacy: false,
+            tier: 1 as const,
+            confidence: 95,
+            status: 'verified' as const,
+            sourceId: 's1',
+          },
+        ],
+      };
+      const readyAudit = createValidGoldStandardAudit(readyStory);
+      await storyRepo.saveStory({
+        ...readyStory,
+        goldStandardAudit: readyAudit,
+        contentFingerprint: readyAudit.contentFingerprint,
+      });
+
+      const mockVault = {
+        getArtifactMetadata: async (id: string) => ({
+          id,
+          byteLength: 1024,
+          preservationState: 'preserved' as const,
+          retentionState: 'verified' as const,
+        }),
+        verifyCryptographicIntegrity: async () => true,
+      } as never;
+
+      let signalWorkerAPaused!: () => void;
+      const workerAPaused = new Promise<void>((r) => { signalWorkerAPaused = r; });
+      let releaseWorkerA!: () => void;
+      const allowWorkerAResume = new Promise<void>((r) => { releaseWorkerA = r; });
+
+      let workerASaveAttempts = 0;
+      const pausingRepo = {
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async (...args: Parameters<MemoryStoryService['saveStory']>) => {
+          workerASaveAttempts += 1;
+          signalWorkerAPaused();
+          await allowWorkerAResume;
+          return storyRepo.saveStory(...args);
+        },
+      } as unknown as MemoryStoryService;
+
+      // Worker A acquires claim with 30s lease and pauses right before saveStory()
+      const workerAPromise = approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, pausingRepo, store, {
+        now: t0,
+        leaseSeconds: 30,
+        vault: mockVault,
+      });
+      await workerAPaused;
+
+      // Worker B arriving while lease is still active (t0 + 10s) MUST be rejected
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+          now: new Date(t0.getTime() + 10_000),
+          leaseSeconds: 60,
+          vault: mockVault,
+        }),
+      ).rejects.toThrow(ConcurrentAutopilotTransitionError);
+
+      // After lease expiry (t0 + 45s), Worker B takes over and publishes cleanly
+      const workerBResult = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+        now: new Date(t0.getTime() + 45_000),
+        leaseSeconds: 60,
+        vault: mockVault,
+        dispatchEffect: () => {},
+      });
+      expect(workerBResult.decision.allowed).toBe(true);
+      expect(workerBResult.run.stage).toBe('published');
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
+
+      // Now release stalled Worker A -> must reject cleanly without corrupting published run or story
+      releaseWorkerA();
+      await expect(workerAPromise).rejects.toThrow(ConcurrentAutopilotTransitionError);
+      expect(workerASaveAttempts).toBe(1);
+      expect((await store.getById(run.id))?.stage).toBe('published');
+      expect((await store.getById(run.id))?.publishedAt).toBe(workerBResult.run.publishedAt);
+    });
+
+    it('runs end-to-end autopilot -> automatic Phase 6 evidence -> human GSR quorum -> verification -> publication', async () => {
+      const prevProvider = process.env.DATA_PROVIDER;
+      try {
+        const store = new InMemoryTopicAutopilotStore();
+        const storyRepo = new MemoryStoryService();
+        const gsrRepo = new InMemoryGsrLedgerRepository();
+        const gsrLedger = new GsrLedgerService(gsrRepo);
+        ResearchIntelligenceCore.resetInstance();
+        const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+
+        const run = await runTopicAutopilot({
+          topic: 'India-US trade tariffs',
+          storyType: 'briefing',
+          category: 'economy',
+          requestedBy: 'reporter-e2e',
+          heroImage: '/images/stories/india-us-trade.webp',
+          heroImageAlt: 'India US trade briefing chart',
+          adapters: [new FixtureAdapter()],
+          researchCore: core,
+          storyRepo,
+          store,
+          gsrRepo,
+          gsrActorUserId: 'editor-phase6-runner',
+        });
+
+        expect(run.stage).toBe('awaiting_human_approval');
+        expect(run.version).toBe(4);
+        const compiledStory = (await storyRepo.getStory(run.storyId!))!;
+        expect(compiledStory.sources.length).toBe(run.sourcesCount);
+        expect(compiledStory.claims.length).toBe(run.claimsCount);
+
+        // Verify automatic server-side Phase 6 evidence was recorded cleanly against run v4 + story v1
+        const autoP6Bundle = await gsrRepo.getPhase6MachineEvidenceBundle(
+          compiledStory.id,
+          '',
+          compiledStory.version ?? 1,
+        );
+        expect(autoP6Bundle.evidence?.jobRunId).toBe(run.id);
+        expect(autoP6Bundle.evidence?.productionRunVersion).toBe(4);
+        expect(autoP6Bundle.evidence?.executionSource).toBe('server_machine_execution');
+
+        // Curate compiled claims to verified archival references and re-run Phase 6 producer
+        const vaultBackedStory = {
+          ...compiledStory,
+          sources: compiledStory.sources.map((s) => ({
+            ...s,
+            tier: 1 as const,
+            sourceType: 'official' as const,
+          })),
+          claims: compiledStory.claims.map((c, idx) => ({
+            ...c,
+            status: 'verified' as const,
+            archiveId: `arch-e2e-${idx}`,
+            isLegacy: false,
+            data: c.claim,
+          })),
+        };
+        const savedStory = await storyRepo.saveStory(vaultBackedStory);
+        gsrRepo.setStoryVersion(savedStory.id, savedStory.version ?? 1);
+
+        const gsrAdminPrincipal: Principal = {
+          userId: 'me-admin-e2e-1',
+          email: 'managing-editor@thebreakdown.in',
+          name: 'Managing Editor Admin',
+          role: 'managing_editor',
+          isSuperAdmin: false,
+          status: 'active',
+          organizationId: null,
+        };
+        const mePrincipal: Principal = {
+          userId: 'eic-e2e-1',
+          email: 'eic@thebreakdown.in',
+          name: 'Editor in Chief',
+          role: 'owner',
+          isSuperAdmin: true,
+          status: 'active',
+          organizationId: null,
+        };
+        const p6Evidence = await gsrLedger.recordPhase6MachineEvidence(mePrincipal, savedStory, {
+          jobRunId: run.id,
+        });
+        expect(p6Evidence.passed).toBe(true);
+        expect(p6Evidence.productionRunVersion).toBe(4);
+
+        // Attempting publication BEFORE human GSR approvals fails closed under DATA_PROVIDER=supabase
+        process.env.DATA_PROVIDER = 'supabase';
+        const mockVault = {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 1024,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never;
+
+        const preApprovalAttempt = await approveAndPublishAutopilotRun(run.id, mePrincipal, storyRepo, store, {
+          vault: mockVault,
+          gsrLedger,
+        });
+        expect(preApprovalAttempt.decision.allowed).toBe(false);
+        expect(preApprovalAttempt.run.stage).toBe('blocked');
+
+        // Complete all 7 authenticated human GSR review phases
+        const roster: Array<[ReviewPhaseId, string, ReviewerProfileType, string?]> = [
+          [1, 'exp-e2e-1', 'external_expert', 'Public Finance'],
+          [1, 'exp-e2e-2', 'external_expert', 'Constitutional Law'],
+          [2, 'rdr-e2e-1', 'upsc_aspirant'],
+          [2, 'rdr-e2e-2', 'ma_history_student'],
+          [2, 'rdr-e2e-3', 'journalist'],
+          [2, 'rdr-e2e-4', 'curious_layperson'],
+          [3, 'fc-e2e-1', 'fact_checker'],
+          [4, 'ed-e2e-1', 'editor'],
+          [5, 'vis-e2e-1', 'visual_reviewer'],
+          [6, 'ed-e2e-1', 'editor'],
+          [7, 'eic-e2e-1', 'editor_in_chief'],
+        ];
+        const profileCache = new Map<string, string>();
+        for (const [phaseId, uid, pType, perspective] of roster) {
+          const cacheKey = `${uid}:${pType}`;
+          let profileId = profileCache.get(cacheKey);
+          if (!profileId) {
+            const prof = await gsrLedger.approveOrRegisterProfile(gsrAdminPrincipal, {
+              userId: uid,
+              displayName: uid,
+              profileType: pType,
+              disciplineOrPerspective: perspective,
+            });
+            profileId = prof.id;
+            profileCache.set(cacheKey, profileId);
+          }
+          const assign = await gsrLedger.assignReviewer(gsrAdminPrincipal, savedStory, {
+            phaseId,
+            reviewerProfileId: profileId,
+          });
+          await gsrLedger.submitReviewDecision(
+            {
+              userId: uid,
+              email: `${uid}@thebreakdown.in`,
+              name: uid,
+              role: pType === 'editor_in_chief' ? 'owner' : 'editor',
+              isSuperAdmin: pType === 'editor_in_chief',
+              status: 'active',
+              organizationId: null,
+            },
+            savedStory,
+            {
+              assignmentId: assign.id,
+              decision: 'pass',
+              criteriaResponses: buildPassingChecklistResponses(phaseId),
+              conflictOfInterestDeclared: false,
+            },
+          );
+        }
+
+        const quorumVerification = await gsrLedger.verifyStoryForPublication(savedStory);
+        expect(quorumVerification.violations).toEqual([]);
+        expect(quorumVerification.verified).toBe(true);
+
+        const publishedResult = await approveAndPublishAutopilotRun(
+          preApprovalAttempt.run.id,
+          mePrincipal,
+          storyRepo,
+          store,
+          {
+            vault: mockVault,
+            gsrLedger,
+            dispatchEffect: () => {},
+          },
+        );
+        expect(publishedResult.decision.allowed).toBe(true);
+        expect(publishedResult.run.stage).toBe('published');
+        expect((await storyRepo.getStory(savedStory.id))?.status).toBe('published');
+      } finally {
+        if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
+        else process.env.DATA_PROVIDER = prevProvider;
+      }
     });
   });
 });

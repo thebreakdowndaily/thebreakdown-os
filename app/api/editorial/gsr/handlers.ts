@@ -81,6 +81,13 @@ const AdjudicateEventSchema = z.object({
   idempotencyKey: z.string().max(200).optional(),
 });
 
+const RecordPhase6EvidenceSchema = z
+  .object({
+    storyId: z.string().min(1),
+    jobRunId: z.string().min(1),
+  })
+  .strict();
+
 function handleGsrError(err: unknown): NextResponse {
   if (err instanceof GsrLedgerError) {
     return NextResponse.json({ error: err.message }, { status: err.httpStatus });
@@ -253,6 +260,41 @@ export async function handleGsrEventAdjudicatePost(req: NextRequest, deps: GsrRo
       idempotencyKey: parsed.data.idempotencyKey,
     });
     return NextResponse.json(result, { status: 201 });
+  } catch (err) {
+    return handleGsrError(err);
+  }
+}
+
+/**
+ * Server-side Phase 6 machine knowledge-density producer endpoint.
+ * Strictly accepts only `{ storyId, jobRunId }`, recomputes all Phase 6
+ * metrics from the authoritative stored story, and binds the evidence row
+ * to the persisted `story_production_runs` row and story version.
+ */
+export async function handleGsrPhase6Post(req: NextRequest, deps: GsrRouteDeps = {}): Promise<NextResponse> {
+  try {
+    const { principal, ledger } = await resolveDeps(deps);
+    const body = await req.json();
+    const parsed = RecordPhase6EvidenceSchema.safeParse(body);
+    if (!parsed.success) {
+      return NextResponse.json(
+        {
+          error: 'Invalid Phase 6 evidence request: only { storyId, jobRunId } may be supplied',
+          details: parsed.error.flatten(),
+        },
+        { status: 400 },
+      );
+    }
+
+    const storyRepo = deps.getStoryRepo ? await deps.getStoryRepo() : (await bootstrapServices()).stories;
+    const story = await storyRepo.getStory(parsed.data.storyId);
+    if (!story) return NextResponse.json({ error: 'Story not found.' }, { status: 404 });
+
+    const evidence = await ledger.recordPhase6MachineEvidence(principal, story, {
+      jobRunId: parsed.data.jobRunId,
+    });
+    const quorum = await ledger.evaluateStoryQuorum(story);
+    return NextResponse.json({ evidence, quorum }, { status: 201 });
   } catch (err) {
     return handleGsrError(err);
   }

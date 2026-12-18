@@ -21,6 +21,7 @@ import {
   handleGsrAssignmentsPost,
   handleGsrEventAdjudicatePost,
   handleGsrEventsPost,
+  handleGsrPhase6Post,
   handleGsrProfilesPost,
   handleGsrStatusGet,
 } from '@/app/api/editorial/gsr/handlers';
@@ -842,6 +843,156 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       });
       expect(queryCalls).toBe(1);
       expect(supabaseDbCircuitBreaker.getState().state).toBe('open');
+    });
+
+    it('Third Pass Finding 3, 4 & 5: enforces 5-field adjudication idempotency, server-only Phase 6 API, and immutable perspective history', async () => {
+      const repo = new InMemoryGsrLedgerRepository();
+      const ledger = new GsrLedgerService(repo);
+      const story = makeStory();
+      const me = makePrincipal('user-me-tp', 'managing_editor');
+      await completeFullAuthenticatedQuorum(ledger, story, repo);
+
+      // Finding 5: Mutating expert 2 profile perspective after review submission does not change event snapshot
+      const profiles = await repo.listProfiles();
+      const exp2 = profiles.find(p => p.userId === 'u-exp-2')!;
+      await repo.upsertProfile({ ...exp2, disciplineOrPerspective: 'Institutional Economics' });
+      const quorumAfterProfileEdit = await ledger.evaluateStoryQuorum(story);
+      expect(quorumAfterProfileEdit.phases[1].satisfied).toBe(true);
+
+      // Also verify two reviewers with identical snapped perspective stay blocked even if profile changes afterwards
+      const story2 = makeStory({ id: 'story-persp-2', slug: 'persp-2', version: 1 });
+      const p1 = await ledger.approveOrRegisterProfile(me, {
+        userId: 'u-p-a',
+        displayName: 'Expert A',
+        profileType: 'external_expert',
+        disciplineOrPerspective: 'Fiscal Policy',
+      });
+      const p2 = await ledger.approveOrRegisterProfile(me, {
+        userId: 'u-p-b',
+        displayName: 'Expert B',
+        profileType: 'external_expert',
+        disciplineOrPerspective: 'Fiscal Policy',
+      });
+      const a1 = await ledger.assignReviewer(me, story2, { phaseId: 1, reviewerProfileId: p1.id });
+      const a2 = await ledger.assignReviewer(me, story2, { phaseId: 1, reviewerProfileId: p2.id });
+      await ledger.submitReviewDecision(makePrincipal('u-p-a', 'analyst'), story2, {
+        assignmentId: a1.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: false,
+      });
+      await ledger.submitReviewDecision(makePrincipal('u-p-b', 'analyst'), story2, {
+        assignmentId: a2.id,
+        decision: 'pass',
+        criteriaResponses: buildPassingChecklistResponses(1),
+        conflictOfInterestDeclared: false,
+      });
+      await repo.upsertProfile({ ...p2, disciplineOrPerspective: 'Environmental Law' });
+      const qSameSnap = await ledger.evaluateStoryQuorum(story2);
+      expect(qSameSnap.phases[1].satisfied).toBe(false);
+
+      // Finding 4: Adjudication idempotency checks all 5 fields
+      const evA = (await repo.listEventsForStory(story2.id))[0];
+      const firstAdj = await repo.adjudicateReviewEvent({
+        targetEventId: evA.id,
+        storyId: story2.id,
+        phaseId: 1,
+        assignmentId: evA.assignmentId,
+        actionKind: 'revoked',
+        actorUserId: me.userId,
+        actorRole: me.role,
+        reason: 'Initial revocation reason',
+        idempotencyKey: 'idem-adj-5f',
+      });
+      expect(firstAdj.idempotent).toBe(false);
+
+      const exactRetry = await repo.adjudicateReviewEvent({
+        targetEventId: evA.id,
+        storyId: story2.id,
+        phaseId: 1,
+        assignmentId: evA.assignmentId,
+        actionKind: 'revoked',
+        actorUserId: me.userId,
+        actorRole: me.role,
+        reason: 'Initial revocation reason',
+        idempotencyKey: 'idem-adj-5f',
+      });
+      expect(exactRetry.idempotent).toBe(true);
+      expect(exactRetry.action.id).toBe(firstAdj.action.id);
+
+      await expect(
+        repo.adjudicateReviewEvent({
+          targetEventId: evA.id,
+          storyId: story2.id,
+          phaseId: 1,
+          assignmentId: evA.assignmentId,
+          actionKind: 'superseded',
+          actorUserId: me.userId,
+          actorRole: me.role,
+          reason: 'Initial revocation reason',
+          idempotencyKey: 'idem-adj-5f',
+        }),
+      ).rejects.toMatchObject({ httpStatus: 409 });
+
+      await expect(
+        repo.adjudicateReviewEvent({
+          targetEventId: evA.id,
+          storyId: story2.id,
+          phaseId: 1,
+          assignmentId: evA.assignmentId,
+          actionKind: 'revoked',
+          actorUserId: me.userId,
+          actorRole: me.role,
+          reason: 'Changed reason text',
+          idempotencyKey: 'idem-adj-5f',
+        }),
+      ).rejects.toMatchObject({ httpStatus: 409 });
+
+      // Finding 3: POST /api/editorial/gsr/phase6 rejects caller-supplied booleans/metrics and computes server evidence
+      const forgedRes = await handleGsrPhase6Post(
+        new NextRequest('http://localhost/api/editorial/gsr/phase6', {
+          method: 'POST',
+          body: JSON.stringify({
+            storyId: story2.id,
+            jobRunId: 'run-p6-api-1',
+            passed: true,
+            metrics: { claimsCount: 99 },
+          }),
+        }),
+        {
+          getPrincipal: async () => me,
+          getLedger: () => ledger,
+          getStoryRepo: async () => makeStoryRepo(story2),
+        },
+      );
+      expect(forgedRes.status).toBe(400);
+
+      repo.upsertProductionRun({
+        id: 'run-p6-api-1',
+        storyId: story2.id,
+        version: 4,
+        stage: 'awaiting_human_approval',
+        sourcesCount: story2.sources.length,
+        claimsCount: story2.claims.length,
+      });
+      repo.setStoryVersion(story2.id, story2.version ?? 1);
+
+      const serverP6Res = await handleGsrPhase6Post(
+        new NextRequest('http://localhost/api/editorial/gsr/phase6', {
+          method: 'POST',
+          body: JSON.stringify({ storyId: story2.id, jobRunId: 'run-p6-api-1' }),
+        }),
+        {
+          getPrincipal: async () => me,
+          getLedger: () => ledger,
+          getStoryRepo: async () => makeStoryRepo(story2),
+        },
+      );
+      expect(serverP6Res.status).toBe(201);
+      const serverP6Json = await serverP6Res.json();
+      expect(serverP6Json.evidence.executionSource).toBe('server_machine_execution');
+      expect(serverP6Json.evidence.jobRunId).toBe('run-p6-api-1');
+      expect(serverP6Json.evidence.productionRunVersion).toBe(4);
     });
   });
 });

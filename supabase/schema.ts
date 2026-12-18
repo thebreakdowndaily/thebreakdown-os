@@ -49,6 +49,7 @@ export interface Database {
           p_schedule_id: string;
           p_story_id: string;
           p_claim_fence: string;
+          p_expected_story_version: number;
           p_published_at?: string;
           p_updated_by?: string | null;
           p_gold_standard_audit?: unknown;
@@ -57,10 +58,15 @@ export interface Database {
         Returns: {
           published: boolean;
           reason?: string;
+          detail?: string;
           schedule_id?: string;
           story_id?: string;
           published_at?: string;
           current_status?: string;
+          story_status?: string;
+          story_version?: number;
+          expected_version?: number;
+          actual_version?: number;
         };
       };
     };

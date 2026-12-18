@@ -597,6 +597,11 @@ async function validateAndPublishEntry(
     }
 
     const publishedAt = now.toISOString();
+    const expectedStoryVersion = typeof story.version === 'number' && story.version >= 1 ? story.version : 1;
+    const approvedFingerprint =
+      decision.updatedStory?.contentFingerprint ??
+      story.contentFingerprint ??
+      null;
 
     try {
       const rpcResult = await withSupabaseBreaker(
@@ -605,10 +610,11 @@ async function validateAndPublishEntry(
             p_schedule_id: scheduleId,
             p_story_id: storyId,
             p_claim_fence: claimFence,
+            p_expected_story_version: expectedStoryVersion,
             p_published_at: publishedAt,
             p_updated_by: null,
             p_gold_standard_audit: decision.updatedStory?.goldStandardAudit ?? null,
-            p_content_fingerprint: decision.updatedStory?.contentFingerprint ?? null,
+            p_content_fingerprint: approvedFingerprint,
           });
           if (error) {
             throw error;

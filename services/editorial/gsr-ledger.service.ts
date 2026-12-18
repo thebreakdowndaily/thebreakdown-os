@@ -124,7 +124,7 @@ export const GSR_ASSIGNMENT_COLUMNS =
   'id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status, assigned_at, expires_at';
 
 export const GSR_EVENT_COLUMNS =
-  'id, assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, notes, conflict_of_interest_declared, superseded_event_id, created_at';
+  'id, assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, discipline_or_perspective, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, notes, conflict_of_interest_declared, superseded_event_id, created_at';
 
 export const GSR_EVENT_ACTION_COLUMNS =
   'id, target_event_id, story_id, phase_id, assignment_id, action_kind, actor_user_id, actor_role, reason, replacement_event_id, idempotency_key, created_at';
@@ -275,8 +275,13 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
       const existing = this.events.find(e => e.idempotencyKey === event.idempotencyKey);
       if (existing) return { ...existing };
     }
-    this.events.push({ ...event });
-    return { ...event };
+    const profile = this.profiles.get(event.reviewerProfileId);
+    const persisted: AppendOnlyReviewEvent & { idempotencyKey?: string } = {
+      ...event,
+      disciplineOrPerspective: event.disciplineOrPerspective ?? profile?.disciplineOrPerspective,
+    };
+    this.events.push(persisted);
+    return { ...persisted };
   }
 
   async submitAssignmentEvent(params: {
@@ -338,7 +343,11 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
       throw new GsrLedgerError('Assignment already has a terminal review event.', 409);
     }
 
-    const persisted = { ...event };
+    const profile = this.profiles.get(assignment.reviewerProfileId);
+    const persisted: AppendOnlyReviewEvent & { idempotencyKey?: string } = {
+      ...event,
+      disciplineOrPerspective: event.disciplineOrPerspective ?? profile?.disciplineOrPerspective,
+    };
     this.events.push(persisted);
     if (nextAssignmentStatus !== assignment.status) {
       this.assignments.set(assignment.id, { ...assignment, status: nextAssignmentStatus });
@@ -372,8 +381,18 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     if (params.idempotencyKey) {
       const existing = this.eventActions.find(a => a.idempotencyKey === params.idempotencyKey);
       if (existing) {
-        if (existing.targetEventId !== params.targetEventId || existing.actorUserId !== params.actorUserId) {
-          throw new GsrLedgerError('Idempotency key already used for another adjudication target or actor.', 409);
+        const cleanReason = params.reason.trim();
+        if (
+          existing.targetEventId !== params.targetEventId ||
+          existing.actorUserId !== params.actorUserId ||
+          existing.actionKind !== params.actionKind ||
+          existing.reason.trim() !== cleanReason ||
+          (existing.replacementEventId ?? undefined) !== (params.replacementEventId ?? undefined)
+        ) {
+          throw new GsrLedgerError(
+            'Idempotency key already used for a different adjudication payload.',
+            409,
+          );
         }
         return { action: { ...existing }, idempotent: true };
       }
@@ -568,6 +587,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       reviewerUserId: row.reviewer_user_id,
       reviewerProfileId: row.reviewer_profile_id,
       profileType: row.profile_type,
+      disciplineOrPerspective: row.discipline_or_perspective ?? undefined,
       contentFingerprint: row.content_fingerprint,
       reviewedVersion: Number(row.reviewed_version),
       decision: row.decision,
@@ -1399,6 +1419,7 @@ export class GsrLedgerService {
       reviewerUserId: actor.userId,
       reviewerProfileId: profile.id,
       profileType: profile.profileType,
+      disciplineOrPerspective: profile.disciplineOrPerspective,
       contentFingerprint: computeStoryContentFingerprint(story),
       reviewedVersion: assignment.reviewedVersion,
       decision: input.decision,

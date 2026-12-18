@@ -4,7 +4,7 @@ import type { StoryService } from '../../interfaces/story';
 import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/publication';
 
 import { validateStoryEvidenceCompleteness, PublicationBlockedError, DirectPublicationForbiddenError } from '@/lib/story/evidence-guard';
-import { consumePublicationToken } from '@/lib/editorial/publication-token';
+import { consumePublicationTokenWithContext } from '@/lib/editorial/publication-token';
 import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 import { getServiceClient, type TypedDatabase } from '@/supabase/client';
 import {
@@ -30,6 +30,15 @@ export const STORY_TIMELINE_COLUMNS = `${STORY_SUMMARY_COLUMNS}, timeline`;
 
 export const STORY_DETAIL_COLUMNS =
   `${STORY_SUMMARY_COLUMNS}, blocks, sources, claims, timeline, faq, charts, related_story_ids, related_entity_ids, scheduled_at, notes, block_reason, blocked_at, gold_standard_audit, content_fingerprint, version`;
+
+export class ConcurrentStoryModificationError extends Error {
+  public readonly status = 409;
+  public readonly code = 'CONCURRENT_STORY_MODIFICATION';
+  constructor(message: string) {
+    super(message);
+    this.name = 'ConcurrentStoryModificationError';
+  }
+}
 
 export function normalizePagination(params?: APIListParams): { page: number; pageSize: number } {
   const page = Math.max(1, params?.page ?? 1);
@@ -135,21 +144,57 @@ export class SupabaseStoryRepository implements StoryService {
     return this.getStoryBySlug(slug, options);
   }
 
-  async saveStory(story: Story, options?: { publicationToken?: string; client?: any }) {
+  async saveStory(
+    story: Story,
+    options?: { publicationToken?: string; client?: any; expectedVersion?: number; expectedContentFingerprint?: string },
+  ) {
+    let expectedVersion = options?.expectedVersion;
+    let expectedContentFingerprint = options?.expectedContentFingerprint;
+
     // Repository Publication Guard: Direct saves to 'published' must present a valid server-side publication token
     if (story.status === 'published' || story.publicationStatus === 'published') {
       const token = options?.publicationToken || (story as any)._publicationToken;
-      if (!token || !consumePublicationToken(token, story.id)) {
+      const consumed = token ? consumePublicationTokenWithContext(token, story.id) : { valid: false };
+      if (!consumed.valid) {
         throw new DirectPublicationForbiddenError(
           `Direct saveStory with status='published' is prohibited for story ${story.id}. Publication must proceed via canonical publication contract or publishStory().`
         );
       }
+      expectedVersion = expectedVersion ?? consumed.expectedVersion;
+      expectedContentFingerprint = expectedContentFingerprint ?? consumed.expectedContentFingerprint;
     }
 
     const client = options?.client || this.clientOverride || (typeof window === 'undefined' ? getServiceClient() : db());
-    const { data, error } = await client.from('stories').upsert(rowFromStory(story)).select().single();
-    if (error) throw error;
-    const saved = rowToStory(data);
+    let savedRow: TypedDatabase['public']['Tables']['stories']['Row'];
+
+    if (
+      (story.status === 'published' || story.publicationStatus === 'published') &&
+      typeof expectedVersion === 'number'
+    ) {
+      let query = client
+        .from('stories')
+        .update(rowFromStory(story))
+        .eq('id', story.id)
+        .eq('version', expectedVersion);
+      if (expectedContentFingerprint) {
+        query = query.or(
+          `content_fingerprint.is.null,content_fingerprint.eq.${expectedContentFingerprint}`,
+        );
+      }
+      const { data, error } = await query.select().maybeSingle();
+      if (error) throw error;
+      if (!data) {
+        throw new ConcurrentStoryModificationError(
+          `Publication aborted for story ${story.id}: story version ${expectedVersion} or content fingerprint changed prior to commit.`
+        );
+      }
+      savedRow = data;
+    } else {
+      const { data, error } = await client.from('stories').upsert(rowFromStory(story)).select().single();
+      if (error) throw error;
+      savedRow = data;
+    }
+    const saved = rowToStory(savedRow);
 
     // Injected clients are isolated (tests, migrations, and specialized callers).
     // Only normal server-side repository writes invalidate the production public cache.
@@ -206,7 +251,10 @@ export class SupabaseStoryRepository implements StoryService {
 
     // Mint server-side single-use publication token for the transition
     const { issuePublicationToken } = await import('@/lib/editorial/publication-token');
-    const token = issuePublicationToken(story.id);
+    const token = issuePublicationToken(story.id, {
+      expectedVersion: story.version,
+      expectedContentFingerprint: story.contentFingerprint,
+    });
 
     const updated = {
       ...story,

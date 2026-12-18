@@ -94,6 +94,7 @@ function makeEvent(
     reviewerUserId: profile.userId,
     reviewerProfileId: profile.id,
     profileType: profile.profileType,
+    disciplineOrPerspective: profile.disciplineOrPerspective,
     contentFingerprint: assignment.contentFingerprint,
     reviewedVersion: assignment.reviewedVersion,
     decision,
@@ -331,10 +332,14 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
   it('Finding 2: enforces Phase 1 expert diversity (rejects missing perspectives, duplicate perspectives, and duplicate users)', () => {
     const story = buildStory();
 
-    // Missing perspective
+    // Missing perspective at submission time
     const missingFixture = buildFullQuorumFixture(story);
     missingFixture.profiles[1] = {
       ...missingFixture.profiles[1],
+      disciplineOrPerspective: '   ',
+    };
+    missingFixture.events[1] = {
+      ...missingFixture.events[1],
       disciplineOrPerspective: '   ',
     };
     const missingRes = evaluateAuthenticatedGsrQuorum({ story, ...missingFixture });
@@ -345,6 +350,10 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     const dupPerspFixture = buildFullQuorumFixture(story);
     dupPerspFixture.profiles[1] = {
       ...dupPerspFixture.profiles[1],
+      disciplineOrPerspective: '  institutional   economics ',
+    };
+    dupPerspFixture.events[1] = {
+      ...dupPerspFixture.events[1],
       disciplineOrPerspective: '  institutional   economics ',
     };
     const dupPerspRes = evaluateAuthenticatedGsrQuorum({ story, ...dupPerspFixture });
@@ -554,5 +563,31 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     expect(afterAdj.phases[4].satisfied).toBe(true);
     expect(afterAdj.allPhasesSatisfied).toBe(true);
     expect(afterAdj.phases[4].acceptedReviewerUserIds).toEqual(['u-bias-rep']);
+  });
+
+  it('Third Pass Finding 5: evaluates Phase 1 diversity from immutable event snapshot rather than later mutable profile edits', () => {
+    const story = buildStory();
+    const fixture = buildFullQuorumFixture(story);
+
+    // Both Phase 1 external_expert submissions snapped 'Institutional Economics' at submission time
+    fixture.events[0] = { ...fixture.events[0], disciplineOrPerspective: 'Institutional Economics' };
+    fixture.events[1] = { ...fixture.events[1], disciplineOrPerspective: 'Institutional Economics' };
+
+    // Later mutating expert 2's profile to a different perspective MUST NOT alter historical review diversity
+    fixture.profiles[1] = {
+      ...fixture.profiles[1],
+      disciplineOrPerspective: 'Constitutional History',
+    };
+
+    const afterProfileMutation = evaluateAuthenticatedGsrQuorum({ story, ...fixture });
+    expect(afterProfileMutation.phases[1].satisfied).toBe(false);
+    expect(afterProfileMutation.allPhasesSatisfied).toBe(false);
+    expect(afterProfileMutation.violations.some(v => v.includes('distinct verified disciplinary'))).toBe(true);
+
+    // Submitting with missing perspective at submission time also cannot be fixed retroactively by editing profile
+    fixture.events[1] = { ...fixture.events[1], disciplineOrPerspective: undefined };
+    const afterMissingAtSubmit = evaluateAuthenticatedGsrQuorum({ story, ...fixture });
+    expect(afterMissingAtSubmit.phases[1].satisfied).toBe(false);
+    expect(afterMissingAtSubmit.violations.some(v => v.includes('missing verified disciplineOrPerspective'))).toBe(true);
   });
 });

@@ -90,6 +90,7 @@ export interface AppendOnlyReviewEvent {
   reviewerUserId: string;
   reviewerProfileId: string;
   profileType: ReviewerProfileType;
+  disciplineOrPerspective?: string;
   contentFingerprint: string;
   reviewedVersion: number;
   decision: ReviewDecision;
@@ -1065,8 +1066,7 @@ export function evaluateAuthenticatedGsrQuorum(params: {
       const missingPerspectiveReviewers: string[] = [];
 
       for (const ev of expertPassing) {
-        const prof = profileMap.get(ev.reviewerProfileId);
-        const normPerspective = normalizeDisciplinePerspective(prof?.disciplineOrPerspective);
+        const normPerspective = normalizeDisciplinePerspective(ev.disciplineOrPerspective);
         if (!normPerspective) {
           missingPerspectiveReviewers.push(ev.reviewerUserId);
         } else {

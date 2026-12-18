@@ -2307,7 +2307,7 @@ async function runDirectDatabaseTests() {
       try {
         await client.query(`SET LOCAL ROLE authenticated`);
         await client.query(
-          `SELECT public.fn_publish_scheduled_story_fenced('00000000-0000-4000-8000-000000000001'::uuid, $1::uuid, '__claim:none')`,
+          `SELECT public.fn_publish_scheduled_story_fenced('00000000-0000-4000-8000-000000000001'::uuid, $1::uuid, '__claim:none', 1)`,
           [gsrStoryId],
         );
         return false;
@@ -2335,7 +2335,7 @@ async function runDirectDatabaseTests() {
 
     const staleAttempt = (
       await client.query(
-        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-a', now()) AS res`,
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-a', 1, now()) AS res`,
         [fenceSchedId, fenceStoryId],
       )
     ).rows[0].res;
@@ -2349,7 +2349,7 @@ async function runDirectDatabaseTests() {
 
     const validAttempt = (
       await client.query(
-        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-b', now()) AS res`,
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-b', 1, now()) AS res`,
         [fenceSchedId, fenceStoryId],
       )
     ).rows[0].res;
@@ -2361,6 +2361,216 @@ async function runDirectDatabaseTests() {
         afterValidSched.rows[0]?.status === 'published' &&
         afterValidSched.rows[0]?.block_reason === null,
       'Scheduler RPC: active Worker B claim atomically publishes story and finalizes schedule entry',
+    );
+
+    // ─────────────────────────────────────────────────────────────────
+    // Third-Pass Hardening PostgreSQL Concurrency & History Tests
+    // ─────────────────────────────────────────────────────────────────
+
+    // 1. Scheduler story-version concurrency race across two real PG connections:
+    // Worker A evaluates story at version 1 and pauses -> Transaction B edits story (version bumps to 2) -> Worker A resumes & MUST be rejected
+    const verStoryId = '77777777-7777-4777-8777-777777777778';
+    const verSchedId = '88888888-8888-4888-8888-888888888889';
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status, claims, content_fingerprint)
+       VALUES ($1, 'Original Evaluated Title', 'sched-ver-race-story', 'Original summary', 'scheduled', '[{"id":"c1","claim":"Verified","archiveId":"arch-ver-1"}]'::jsonb, 'fp-v1-original')`,
+      [verStoryId],
+    );
+    await client.query(
+      `INSERT INTO public.editorial_schedule (id, story_id, slot_date, slot_position, status, block_reason)
+       VALUES ($1, $2, '2026-12-18', 2, 'in_progress', '__claim:worker-a-ver')`,
+      [verSchedId, verStoryId],
+    );
+
+    const conn2 = pg.getPgClient();
+    await conn2.connect();
+    try {
+      await conn2.query(
+        `UPDATE public.stories SET title = 'Edited Mid-Flight Title', content_fingerprint = 'fp-v2-edited' WHERE id = $1`,
+        [verStoryId],
+      );
+    } finally {
+      await conn2.end().catch(() => {});
+    }
+    const postEditRow = (
+      await client.query(`SELECT version, status, gold_standard_audit, content_fingerprint FROM public.stories WHERE id = $1`, [verStoryId])
+    ).rows[0];
+    assert(postEditRow.version === 2, 'Scheduler Version Race: bump_story_version incremented stories.version to 2');
+
+    const staleVersionPublish = (
+      await client.query(
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:worker-a-ver', 1, now(), NULL, '{"contentFingerprint":"fp-v1-original"}'::jsonb, 'fp-v1-original') AS res`,
+        [verSchedId, verStoryId],
+      )
+    ).rows[0].res;
+    const afterStaleVerStory = (
+      await client.query(`SELECT version, status, gold_standard_audit, content_fingerprint FROM public.stories WHERE id = $1`, [verStoryId])
+    ).rows[0];
+    assert(
+      staleVersionPublish.published === false &&
+        staleVersionPublish.reason === 'story_version_mismatch' &&
+        staleVersionPublish.expected_version === 1 &&
+        staleVersionPublish.actual_version === 2 &&
+        afterStaleVerStory.status === 'scheduled' &&
+        afterStaleVerStory.gold_standard_audit === null &&
+        afterStaleVerStory.content_fingerprint === 'fp-v2-edited',
+      'Scheduler Version Race: stale Worker A decision rejected (story_version_mismatch) without publishing or copying old audit onto edited story',
+    );
+
+    // 2. Autopilot SQL publication fencing (fn_autopilot_claim_publish_run & fn_autopilot_publish_story_fenced)
+    const apFenceStoryId = '77777777-7777-4777-8777-777777777779';
+    const apFenceRunId = '99999999-9999-4999-8999-999999999991';
+    const apAuthDenied = await (async () => {
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid)`,
+          [apFenceRunId],
+        );
+        return false;
+      } catch {
+        return true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    })();
+    assert(apAuthDenied, 'Autopilot Publish RPC: authenticated caller denied EXECUTE on fn_autopilot_claim_publish_run');
+
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status, claims, content_fingerprint)
+       VALUES ($1, 'Autopilot Fenced PG Story', 'autopilot-fenced-pg-story', 'Summary', 'review', '[{"id":"c1","claim":"Verified","archiveId":"arch-ap-1"}]'::jsonb, 'fp-ap-v1')`,
+      [apFenceStoryId],
+    );
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count)
+       VALUES ($1, 'ap-fence-pg-key', 'Autopilot PG Topic', 'briefing', 'economy', $2, 'awaiting_human_approval', 4, $3, 1, 1)`,
+      [apFenceRunId, gsrEditorId, apFenceStoryId],
+    );
+
+    const claimT0 = '2026-12-18T10:00:00.000Z';
+    const apClaimA = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 4, NULL, 30, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, claimT0],
+      )
+    ).rows[0].res;
+    assert(apClaimA.claimed === true && Boolean(apClaimA.claim_token), 'Autopilot Publish RPC: Worker A claimed publish lease');
+
+    // Concurrent Worker B before lease expiry is blocked
+    const apClaimBActive = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, NULL, NULL, 60, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, '2026-12-18T10:00:10.000Z'],
+      )
+    ).rows[0].res;
+    assert(apClaimBActive.claimed === false && apClaimBActive.reason === 'active_publish_claim_held', 'Autopilot Publish RPC: active unexpired lease blocks concurrent Worker B');
+
+    // After lease expiry (+45s), Worker B acquires a fresh lease token
+    const claimT1 = '2026-12-18T10:00:45.000Z';
+    const apClaimBExpired = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, NULL, NULL, 60, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, claimT1],
+      )
+    ).rows[0].res;
+    assert(
+      apClaimBExpired.claimed === true && apClaimBExpired.claim_token !== apClaimA.claim_token,
+      'Autopilot Publish RPC: Worker B reclaims expired lease with new unique claim_token',
+    );
+
+    // Stale Worker A resumes and attempts fn_autopilot_publish_story_fenced -> rejected atomically
+    const apStaleWorkerA = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, NULL, $5::timestamptz) AS res`,
+        [apFenceRunId, apClaimA.run.version, apClaimA.claim_token, apFenceStoryId, claimT1, gsrEditorId],
+      )
+    ).rows[0].res;
+    assert(
+      apStaleWorkerA.published === false && apStaleWorkerA.reason === 'claim_ownership_lost',
+      'Autopilot Publish RPC: stale Worker A rejected with claim_ownership_lost after Worker B takeover',
+    );
+
+    // Worker B publishes cleanly in a single atomic transaction
+    const apValidWorkerB = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, $7::jsonb, $5::timestamptz) AS res`,
+        [
+          apFenceRunId,
+          apClaimBExpired.run.version,
+          apClaimBExpired.claim_token,
+          apFenceStoryId,
+          claimT1,
+          gsrEditorId,
+          JSON.stringify([
+            {
+              story_id: apFenceStoryId,
+              effect_type: 'isr_revalidate_paths',
+              effect_key: `isr:${apFenceStoryId}:published`,
+              payload: { storyId: apFenceStoryId },
+            },
+          ]),
+        ],
+      )
+    ).rows[0].res;
+    const apFinalStory = (await client.query(`SELECT status, version FROM public.stories WHERE id = $1`, [apFenceStoryId])).rows[0];
+    const apFinalRun = (await client.query(`SELECT stage, publish_claim_token FROM newsroom.story_production_runs WHERE id = $1`, [apFenceRunId])).rows[0];
+    assert(
+      apValidWorkerB.published === true &&
+        apFinalStory.status === 'published' &&
+        apFinalRun.stage === 'published' &&
+        apFinalRun.publish_claim_token === null,
+      'Autopilot Publish RPC: active Worker B atomically publishes story, transitions run to published, and clears claim token',
+    );
+
+    // 3. Adjudication 5-field idempotency conflict in real PostgreSQL
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const adjRetryOk = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'superseded', 'Independent external expert replacement recorded', $2::uuid, 'idem-adj-coi-1') AS res`,
+        [coiEventId, repEventId],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    assert(adjRetryOk.idempotent === true, 'Issue #181 DB Adjudication: exact 5-field retry returns idempotent=true');
+
+    let adjMismatchBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'revoked', 'Independent external expert replacement recorded', $2::uuid, 'idem-adj-coi-1') AS res`,
+        [coiEventId, repEventId],
+      );
+    } catch {
+      adjMismatchBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(adjMismatchBlocked, 'Issue #181 DB Adjudication: mismatched action_kind with same idempotency_key rejected (23505)');
+
+    // 4. Reviewer discipline_or_perspective snapshot immutability in PostgreSQL
+    const snappedPerspRow = (
+      await client.query(`SELECT discipline_or_perspective FROM newsroom.gsr_review_events WHERE id = $1`, [repEventId])
+    ).rows[0];
+    await client.query(
+      `UPDATE newsroom.gsr_reviewer_profiles SET discipline_or_perspective = 'Mutated Future Discipline' WHERE id = $1`,
+      [repProfId],
+    );
+    const afterProfileEditRow = (
+      await client.query(`SELECT discipline_or_perspective FROM newsroom.gsr_review_events WHERE id = $1`, [repEventId])
+    ).rows[0];
+    assert(
+      snappedPerspRow.discipline_or_perspective === 'Public Law' &&
+        afterProfileEditRow.discipline_or_perspective === 'Public Law',
+      'Issue #181 DB Perspective History: gsr_review_events.discipline_or_perspective stays immutable after profile edit',
     );
 
     // ─────────────────────────────────────────────────────────────────
