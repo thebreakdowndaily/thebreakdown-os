@@ -1884,6 +1884,7 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         };
         const savedStory = await storyRepo.saveStory(vaultBackedStory);
         gsrRepo.setStoryVersion(savedStory.id, savedStory.version ?? 1);
+        gsrRepo.setStoryContentRevision(savedStory.id, savedStory.contentRevision ?? 1);
 
         const gsrAdminPrincipal: Principal = {
           userId: 'me-admin-e2e-1',

@@ -1052,5 +1052,112 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       const quorumEval = await ledger.evaluateStoryQuorum(story);
       expect(quorumEval.phases[6].satisfied).toBe(false);
     });
+
+    it('Fifth Pass Tests A-E: Phase 6 evidence passes pre-publication and stays valid via GET /api/editorial/gsr after publishing/published transitions while failing on content edits', async () => {
+      const repo = new InMemoryGsrLedgerRepository();
+      const ledger = new GsrLedgerService(repo);
+      const storyV1 = makeStory({
+        id: 'story-p6-lifecycle-1',
+        slug: 'p6-lifecycle-1',
+        status: 'review',
+        version: 1,
+        contentRevision: 1,
+      });
+      const editor = makePrincipal('u-ed-life', 'editor');
+      const me = makePrincipal('u-me-life', 'managing_editor');
+      await completeFullAuthenticatedQuorum(ledger, storyV1, repo);
+
+      // Test A: Normal creation in awaiting_human_approval + verify pre-publication
+      const prePubStatus = await handleGsrStatusGet(
+        new NextRequest(`http://localhost/api/editorial/gsr?storyId=${storyV1.id}`),
+        {
+          getPrincipal: async () => editor,
+          getLedger: () => ledger,
+          getStoryRepo: async () => makeStoryRepo(storyV1),
+        },
+      );
+      expect(prePubStatus.status).toBe(200);
+      const prePubJson = await prePubStatus.json();
+      expect(prePubJson.verified).toBe(true);
+      expect(prePubJson.quorum.allPhasesSatisfied).toBe(true);
+
+      // Test B: Transition production run awaiting_human_approval (v2) -> publishing (v3) -> published (v4)
+      // and update story publication metadata + row version (1 -> 2), leaving contentRevision (1) unchanged
+      repo.upsertProductionRun({
+        id: 'run-gsr-ledger-001',
+        storyId: storyV1.id,
+        version: 3,
+        stage: 'publishing',
+        sourcesCount: storyV1.sources.length,
+        claimsCount: storyV1.claims.length,
+        createdAt: '2026-12-16T00:00:00.000Z',
+        updatedAt: new Date().toISOString(),
+      });
+      const publishingCheck = await ledger.verifyStoryForPublication(storyV1);
+      expect(publishingCheck.verified).toBe(true);
+
+      repo.upsertProductionRun({
+        id: 'run-gsr-ledger-001',
+        storyId: storyV1.id,
+        version: 4,
+        stage: 'published',
+        sourcesCount: storyV1.sources.length,
+        claimsCount: storyV1.claims.length,
+        createdAt: '2026-12-16T00:00:00.000Z',
+        updatedAt: new Date().toISOString(),
+      });
+      const publishedStoryV2: Story = {
+        ...storyV1,
+        status: 'published',
+        publicationStatus: 'published',
+        publishedAt: '2026-12-18T12:00:00.000Z',
+        updatedAt: '2026-12-18T12:00:00.000Z',
+        updatedBy: me.userId,
+        version: 2,
+        contentRevision: 1,
+      };
+      repo.setStoryVersion(publishedStoryV2.id, 2);
+      repo.setStoryContentRevision(publishedStoryV2.id, 1);
+
+      const postPubStatus = await handleGsrStatusGet(
+        new NextRequest(`http://localhost/api/editorial/gsr?storyId=${publishedStoryV2.id}`),
+        {
+          getPrincipal: async () => editor,
+          getLedger: () => ledger,
+          getStoryRepo: async () => makeStoryRepo(publishedStoryV2),
+        },
+      );
+      expect(postPubStatus.status).toBe(200);
+      const postPubJson = await postPubStatus.json();
+      expect(postPubJson.verified).toBe(true);
+      expect(postPubJson.violations).toEqual([]);
+      expect(postPubJson.quorum.phases[6].satisfied).toBe(true);
+
+      // Test C: Actual material editorial content modification invalidates stale evidence & GSR status fails closed
+      const editedStoryV3: Story = {
+        ...publishedStoryV2,
+        title: 'Edited Post-Publish Headline With New Assertions',
+        version: 3,
+        contentRevision: 2,
+      };
+      repo.setStoryVersion(editedStoryV3.id, 3);
+      repo.setStoryContentRevision(editedStoryV3.id, 2);
+
+      const postEditStatus = await handleGsrStatusGet(
+        new NextRequest(`http://localhost/api/editorial/gsr?storyId=${editedStoryV3.id}`),
+        {
+          getPrincipal: async () => editor,
+          getLedger: () => ledger,
+          getStoryRepo: async () => makeStoryRepo(editedStoryV3),
+        },
+      );
+      expect(postEditStatus.status).toBe(200);
+      const postEditJson = await postEditStatus.json();
+      expect(postEditJson.verified).toBe(false);
+      expect(postEditJson.quorum.phases[6].satisfied).toBe(false);
+      expect(
+        postEditJson.violations.some((v: string) => v.includes('contentRevision') || v.includes('content revision') || v.includes('contentFingerprint')),
+      ).toBe(true);
+    });
   });
 });

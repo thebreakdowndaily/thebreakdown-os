@@ -2765,6 +2765,263 @@ async function runDirectDatabaseTests() {
     }
 
     // ─────────────────────────────────────────────────────────────────
+    // Fifth-Pass PostgreSQL Tests: Phase 6 Evidence Lifecycle & Concurrency
+    // ─────────────────────────────────────────────────────────────────
+    {
+      const lifeStoryId = 'f5555555-5555-4555-8555-555555555501';
+      const lifeRunId = 'f5555555-5555-4555-8555-555555555502';
+      const lifeFp = 'fp-fifth-pass-rev1-sha256';
+      const lifeDigest = 'e'.repeat(64);
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, content_fingerprint)
+         VALUES ($1, 'Fifth Pass Lifecycle Story', 'fifth-pass-lifecycle-story', 'Original editorial summary', 'review', $2)
+         ON CONFLICT (id) DO NOTHING`,
+        [lifeStoryId, lifeFp],
+      );
+
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug)
+         VALUES ($1, 'fifth-pass-topic-a', 'Fifth Pass Lifecycle Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $2, 'fifth-pass-lifecycle-story')
+         ON CONFLICT (id) DO NOTHING`,
+        [lifeRunId, lifeStoryId],
+      );
+
+      // Test A (DB): Valid normal creation in awaiting_human_approval stamps immutable provenance
+      const lifeEvRow = (
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'awaiting_human_approval',
+             $2, 1, 1,
+             $3, 'phase6-density-v2', now(), $4,
+             true, '{"claimsCount":4}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $5
+           )
+           RETURNING run_stage_at_execution, production_run_version, story_version, story_content_revision, execution_source`,
+          [lifeRunId, lifeStoryId, lifeFp, lifeDigest, gsrEditorId],
+        )
+      ).rows[0];
+      assert(
+        lifeEvRow.run_stage_at_execution === 'awaiting_human_approval' &&
+          lifeEvRow.production_run_version === 1 &&
+          lifeEvRow.story_version === 1 &&
+          lifeEvRow.story_content_revision === 1 &&
+          lifeEvRow.execution_source === 'server_machine_execution',
+        'Fifth Pass Test A (DB): normal Phase 6 evidence records awaiting_human_approval provenance and content_revision=1',
+      );
+
+      // Prohibited normal creation claiming published provenance fails CHECK / trigger
+      let fakePublishedStageBlocked = false;
+      try {
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'published',
+             $2, 1, 1,
+             $3, 'phase6-density-v2', now(), $4,
+             true, '{"claimsCount":4}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $5
+           )`,
+          [lifeRunId, lifeStoryId, lifeFp, 'f'.repeat(64), gsrEditorId],
+        );
+      } catch {
+        fakePublishedStageBlocked = true;
+      }
+      assert(
+        fakePublishedStageBlocked,
+        'Fifth Pass Test D (DB): server_machine_execution with run_stage_at_execution=published rejected by DB constraint',
+      );
+
+      // Test B (DB): Publish run & story (run version 1->2->3, story version 1->2) while content_revision stays 1
+      const claimTokenLife = 'f5555555-5555-4555-8555-555555555503';
+      const claimRes = (
+        await client.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, $2::uuid, 60, 'system:autopilot', $3, 'approved', now(), 1) AS res`,
+          [lifeRunId, claimTokenLife, gsrEditorId],
+        )
+      ).rows[0].res;
+      assert(claimRes?.claimed === true && claimRes?.run?.version === 2, 'Fifth Pass Test B (DB): claim transitions run to publishing v2');
+
+      const pubRes = (
+        await client.query(
+          `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, 2, $2::uuid, $3::uuid, 1, $4, now(), $5::uuid, '{"passed":true}'::jsonb) AS res`,
+          [lifeRunId, claimTokenLife, lifeStoryId, lifeFp, gsrEditorId],
+        )
+      ).rows[0].res;
+      assert(pubRes?.published === true, 'Fifth Pass Test B (DB): fenced publication succeeds');
+
+      const storyAfterPub = (
+        await client.query(
+          `SELECT status, version, content_revision, content_fingerprint FROM public.stories WHERE id = $1`,
+          [lifeStoryId],
+        )
+      ).rows[0];
+      const runAfterPub = (
+        await client.query(
+          `SELECT stage, version FROM newsroom.story_production_runs WHERE id = $1`,
+          [lifeRunId],
+        )
+      ).rows[0];
+      const evAfterPub = (
+        await client.query(
+          `SELECT run_stage_at_execution, production_run_version, story_version, story_content_revision
+             FROM newsroom.gsr_phase6_machine_evidence
+            WHERE job_run_id = $1 AND execution_source = 'server_machine_execution'`,
+          [lifeRunId],
+        )
+      ).rows[0];
+      assert(
+        storyAfterPub.status === 'published' &&
+          storyAfterPub.version === 2 &&
+          storyAfterPub.content_revision === 1 &&
+          runAfterPub.stage === 'published' &&
+          runAfterPub.version === 3 &&
+          evAfterPub.run_stage_at_execution === 'awaiting_human_approval' &&
+          evAfterPub.story_content_revision === storyAfterPub.content_revision,
+        'Fifth Pass Test B (DB): publication advances story.version & run.version while content_revision stays 1 and evidence provenance remains intact',
+      );
+
+      // Test C (DB): Material editorial edit increments content_revision (1 -> 2), invalidating rev-1 evidence match
+      await client.query(
+        `UPDATE public.stories SET title = 'Fifth Pass Materially Edited Title' WHERE id = $1`,
+        [lifeStoryId],
+      );
+      const storyAfterEdit = (
+        await client.query(`SELECT version, content_revision FROM public.stories WHERE id = $1`, [lifeStoryId])
+      ).rows[0];
+      assert(
+        storyAfterEdit.version === 3 &&
+          storyAfterEdit.content_revision === 2 &&
+          evAfterPub.story_content_revision !== storyAfterEdit.content_revision,
+        'Fifth Pass Test C (DB): material editorial edit increments content_revision (1 -> 2), breaking rev-1 binding',
+      );
+
+      // Test F (DB Concurrency): Real two-connection serialization between Phase 6 insert (FOR SHARE) and publish claim (FOR UPDATE)
+      const f1StoryId = 'f5555555-5555-4555-8555-555555555511';
+      const f1RunId = 'f5555555-5555-4555-8555-555555555512';
+      const f2StoryId = 'f5555555-5555-4555-8555-555555555521';
+      const f2RunId = 'f5555555-5555-4555-8555-555555555522';
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, content_fingerprint)
+         VALUES ($1, 'Concurrency F1 Story', 'concurrency-f1-story', 'Summary', 'review', 'fp-f1'),
+                ($2, 'Concurrency F2 Story', 'concurrency-f2-story', 'Summary', 'review', 'fp-f2')
+         ON CONFLICT (id) DO NOTHING`,
+        [f1StoryId, f2StoryId],
+      );
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug)
+         VALUES ($1, 'fifth-pass-topic-f1', 'Concurrency F1 Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $3, 'concurrency-f1-story'),
+                ($2, 'fifth-pass-topic-f2', 'Concurrency F2 Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $4, 'concurrency-f2-story')
+         ON CONFLICT (id) DO NOTHING`,
+        [f1RunId, f2RunId, f1StoryId, f2StoryId],
+      );
+
+      const concConn1 = pg.getPgClient();
+      const concConn2 = pg.getPgClient();
+      await concConn1.connect();
+      await concConn2.connect();
+      try {
+        // F1: Conn1 claims awaiting_human_approval -> publishing (FOR UPDATE lock held),
+        // Conn2 tries Phase 6 insert concurrently; Conn2 blocks on FOR SHARE, then fails 23514 after Conn1 commits.
+        await concConn1.query('BEGIN');
+        await concConn1.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, 'f5555555-5555-4555-8555-555555555513'::uuid, 60, 'system:autopilot', $2, 'approved', now(), 1)`,
+          [f1RunId, gsrEditorId],
+        );
+
+        let f1InsertSettledEarly = false;
+        let f1InsertRejectedAfterCommit = false;
+        const f1Conn2Promise = concConn2
+          .query(
+            `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+               job_run_id, production_run_version, run_stage_at_execution,
+               story_id, story_version, story_content_revision,
+               content_fingerprint, ruleset_version, executed_at, output_digest,
+               passed, metrics, thresholds, execution_source, recorded_by_user_id
+             ) VALUES (
+               $1, 1, 'awaiting_human_approval',
+               $2, 1, 1,
+               'fp-f1', 'phase6-density-v2', now(), $3,
+               true, '{"claimsCount":1}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $4
+             )`,
+            [f1RunId, f1StoryId, 'a'.repeat(64), gsrEditorId],
+          )
+          .catch(() => {
+            f1InsertRejectedAfterCommit = true;
+          })
+          .finally(() => {
+            f1InsertSettledEarly = true;
+          });
+
+        await new Promise((r) => setTimeout(r, 150));
+        const wasBlockedBeforeCommit = !f1InsertSettledEarly;
+        await concConn1.query('COMMIT');
+        await f1Conn2Promise;
+
+        assert(
+          wasBlockedBeforeCommit && f1InsertRejectedAfterCommit,
+          'Fifth Pass Test F1 (DB Concurrency): Phase 6 insert blocks on FOR SHARE while publish claim commits, then rejects with 23514 on stage=publishing',
+        );
+
+        // F2: Conn1 starts Phase 6 insert (FOR SHARE lock held on awaiting_human_approval),
+        // Conn2 tries claim (FOR UPDATE); Conn2 blocks until Conn1 commits committed evidence, then succeeds cleanly.
+        await concConn1.query('BEGIN');
+        await concConn1.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'awaiting_human_approval',
+             $2, 1, 1,
+             'fp-f2', 'phase6-density-v2', now(), $3,
+             true, '{"claimsCount":2}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $4
+           )`,
+          [f2RunId, f2StoryId, 'b'.repeat(64), gsrEditorId],
+        );
+
+        let f2ClaimSettledEarly = false;
+        const f2ClaimPromise = concConn2
+          .query(
+            `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, 'f5555555-5555-4555-8555-555555555523'::uuid, 60, 'system:autopilot', $2, 'approved', now(), 1) AS res`,
+            [f2RunId, gsrEditorId],
+          )
+          .finally(() => {
+            f2ClaimSettledEarly = true;
+          });
+
+        await new Promise((r) => setTimeout(r, 150));
+        const claimBlockedBeforeEvidenceCommit = !f2ClaimSettledEarly;
+        await concConn1.query('COMMIT');
+        const f2ClaimOut = (await f2ClaimPromise).rows[0].res;
+        const f2PersistedEvCount = (
+          await client.query(
+            `SELECT COUNT(*)::int AS cnt FROM newsroom.gsr_phase6_machine_evidence WHERE job_run_id = $1 AND execution_source = 'server_machine_execution'`,
+            [f2RunId],
+          )
+        ).rows[0].cnt;
+
+        assert(
+          claimBlockedBeforeEvidenceCommit && f2ClaimOut?.claimed === true && f2PersistedEvCount === 1,
+          'Fifth Pass Test F2 (DB Concurrency): publish claim waits for in-flight Phase 6 evidence commit, leaving evidence intact alongside claimed publishing run',
+        );
+      } finally {
+        await concConn1.query('ROLLBACK').catch(() => {});
+        await concConn1.end().catch(() => {});
+        await concConn2.end().catch(() => {});
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
     // Summary
     // ─────────────────────────────────────────────────────────────────
     console.log('\n───────────────────────────────────────────────────────');

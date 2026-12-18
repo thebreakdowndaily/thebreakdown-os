@@ -28,12 +28,12 @@ import {
   createPhase6MachineEvidence,
   evaluateAuthenticatedGsrQuorum,
   normalizeDisciplinePerspective,
+  PHASE6_EVIDENCE_CREATION_STAGES,
   PHASE_REQUIRED_PROFILE_TYPES,
   projectAuditRecordFromAuthenticatedQuorum,
   validateConflictOfInterestDeclaration,
   validatePhaseCriteriaResponses,
   validateReviewerSubmissionEligibility,
-  VALID_PHASE6_RUN_STAGES,
   type AppendOnlyReviewEvent,
   type AuthenticatedGsrQuorumResult,
   type Phase6MachineEvidenceRecord,
@@ -51,6 +51,7 @@ export interface Phase6EvidenceBundle {
   evidence: Phase6MachineEvidenceRecord | null;
   productionRun: Phase6ProductionRunMetadata | null;
   expectedStoryVersion: number;
+  expectedContentRevision: number;
 }
 
 export interface GsrLedgerRepository {
@@ -91,6 +92,7 @@ export interface GsrLedgerRepository {
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
+    storyContentRevision?: number,
   ): Promise<Phase6EvidenceBundle>;
   recordServerPhase6MachineEvidence?(params: {
     story: Story;
@@ -136,7 +138,7 @@ export const GSR_EVENT_ACTION_COLUMNS =
   'id, target_event_id, story_id, phase_id, assignment_id, action_kind, actor_user_id, actor_role, reason, replacement_event_id, idempotency_key, created_at';
 
 export const GSR_PHASE6_EVIDENCE_COLUMNS =
-  'id, job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, thresholds, execution_source, recorded_by_user_id, backfill_reason, backfill_actor_user_id, created_at';
+  'id, job_run_id, production_run_version, run_stage_at_execution, story_id, story_version, story_content_revision, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, thresholds, execution_source, recorded_by_user_id, backfill_reason, backfill_actor_user_id, created_at';
 
 function mapRpcError(prefix: string, err: unknown): never {
   if (err instanceof GsrLedgerError || err instanceof CircuitBreakerOpenError) {
@@ -198,6 +200,7 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
   private eventActions: ReviewEventAction[] = [];
   private productionRuns = new Map<string, Phase6ProductionRunMetadata>();
   private storyVersions = new Map<string, number>();
+  private storyContentRevisions = new Map<string, number>();
   private phase6Evidence: Phase6MachineEvidenceRecord[] = [];
 
   upsertProductionRun(run: Phase6ProductionRunMetadata): Phase6ProductionRunMetadata {
@@ -217,6 +220,14 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
 
   getStoryVersion(storyId: string, fallback = 1): number {
     return this.storyVersions.get(storyId) ?? fallback;
+  }
+
+  setStoryContentRevision(storyId: string, contentRevision: number): void {
+    this.storyContentRevisions.set(storyId, contentRevision);
+  }
+
+  getStoryContentRevision(storyId: string, fallback = 1): number {
+    return this.storyContentRevisions.get(storyId) ?? fallback;
   }
 
   async listProfiles(): Promise<ReviewerProfile[]> {
@@ -432,16 +443,23 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
+    storyContentRevision = 1,
   ): Promise<Phase6EvidenceBundle> {
     const effectiveStoryVersion = this.storyVersions.get(storyId) ?? storyVersion;
+    const effectiveContentRevision = this.storyContentRevisions.get(storyId) ?? storyContentRevision;
     const matching = this.phase6Evidence
       .filter(
         r =>
           r.storyId === storyId &&
           r.contentFingerprint === contentFingerprint &&
-          r.storyVersion === effectiveStoryVersion,
+          r.storyContentRevision === effectiveContentRevision,
       )
-      .sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt));
+      .sort((a, b) => {
+        if (a.executionSource !== b.executionSource) {
+          return a.executionSource === 'server_machine_execution' ? -1 : 1;
+        }
+        return Date.parse(b.executedAt) - Date.parse(a.executedAt);
+      });
     const latestForStory = this.phase6Evidence
       .filter(r => r.storyId === storyId)
       .sort((a, b) => Date.parse(b.executedAt) - Date.parse(a.executedAt));
@@ -452,6 +470,7 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
         evidence: null,
         productionRun: null,
         expectedStoryVersion: effectiveStoryVersion,
+        expectedContentRevision: effectiveContentRevision,
       };
     }
 
@@ -464,6 +483,7 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
       },
       productionRun: run ? { ...run } : null,
       expectedStoryVersion: effectiveStoryVersion,
+      expectedContentRevision: effectiveContentRevision,
     };
   }
 
@@ -486,7 +506,7 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
         422,
       );
     }
-    if (!VALID_PHASE6_RUN_STAGES.has(run.stage)) {
+    if (!PHASE6_EVIDENCE_CREATION_STAGES.has(run.stage)) {
       throw new GsrLedgerError(
         `Production run "${jobRunId}" in stage "${run.stage}" is not eligible for Phase 6 evidence.`,
         422,
@@ -494,10 +514,13 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     }
 
     const storyVersion = this.storyVersions.get(story.id) ?? story.version ?? 1;
+    const storyContentRevision = this.storyContentRevisions.get(story.id) ?? story.contentRevision ?? 1;
     const record = createPhase6MachineEvidence(story, {
       jobRunId: run.id,
       productionRunVersion: run.version,
+      runStageAtExecution: run.stage,
       storyVersion,
+      storyContentRevision,
       recordedByUserId,
     });
     const copy: Phase6MachineEvidenceRecord = {
@@ -531,6 +554,7 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
       throw new GsrLedgerError(`Production run "${jobRunId}" in stage "${run.stage}" cannot be backfilled.`, 422);
     }
     const storyVersion = this.storyVersions.get(story.id) ?? story.version ?? 1;
+    const storyContentRevision = this.storyContentRevisions.get(story.id) ?? story.contentRevision ?? 1;
     if (this.phase6Evidence.some(e => e.jobRunId === jobRunId && e.storyVersion === storyVersion)) {
       throw new GsrLedgerError(
         `Historical Phase 6 backfill cannot overwrite or duplicate existing evidence for run "${jobRunId}" story version ${storyVersion}.`,
@@ -540,7 +564,9 @@ export class InMemoryGsrLedgerRepository implements GsrLedgerRepository {
     const base = createPhase6MachineEvidence(story, {
       jobRunId: run.id,
       productionRunVersion: run.version,
+      runStageAtExecution: run.stage,
       storyVersion,
+      storyContentRevision,
       recordedByUserId: actorUserId,
     });
     const record: Phase6MachineEvidenceRecord = {
@@ -851,8 +877,10 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       executionSource: row.execution_source,
       jobRunId: row.job_run_id,
       productionRunVersion: Number(row.production_run_version),
+      runStageAtExecution: row.run_stage_at_execution ?? 'awaiting_human_approval',
       storyId: row.story_id,
       storyVersion: Number(row.story_version),
+      storyContentRevision: Number(row.story_content_revision ?? 1),
       contentFingerprint: row.content_fingerprint,
       rulesetVersion: row.ruleset_version,
       executedAt: row.executed_at,
@@ -861,6 +889,8 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       metrics: row.metrics,
       thresholds: row.thresholds,
       recordedByUserId: row.recorded_by_user_id ?? undefined,
+      backfillReason: row.backfill_reason ?? undefined,
+      backfillActorUserId: row.backfill_actor_user_id ?? undefined,
     };
   }
 
@@ -1055,6 +1085,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
     storyId: string,
     contentFingerprint: string,
     storyVersion: number,
+    storyContentRevision = 1,
   ): Promise<Phase6EvidenceBundle> {
     try {
       const evidenceRows = await withSupabaseBreaker(
@@ -1076,6 +1107,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           evidence: null,
           productionRun: null,
           expectedStoryVersion: storyVersion,
+          expectedContentRevision: storyContentRevision,
         };
       }
 
@@ -1084,7 +1116,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           const { data, error } = await this.client
             .schema('public')
             .from('stories')
-            .select('id, version')
+            .select('id, version, content_revision')
             .eq('id', storyId)
             .maybeSingle();
           if (error) throw error;
@@ -1095,12 +1127,17 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
 
       const expectedStoryVersion =
         storyDbRow && typeof storyDbRow.version === 'number' ? storyDbRow.version : storyVersion;
+      const expectedContentRevision =
+        storyDbRow && typeof (storyDbRow as { content_revision?: unknown }).content_revision === 'number'
+          ? Number((storyDbRow as { content_revision: number }).content_revision)
+          : storyContentRevision;
 
       const mapped = evidenceRows.map(r => this.mapPhase6EvidenceRow(r));
       const matched = mapped.find(
         c =>
+          c.executionSource === 'server_machine_execution' &&
           c.storyId === storyId &&
-          c.storyVersion === expectedStoryVersion &&
+          c.storyContentRevision === expectedContentRevision &&
           c.contentFingerprint === contentFingerprint,
       );
       const selected = matched ?? mapped[0];
@@ -1136,6 +1173,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
         evidence: selected,
         productionRun,
         expectedStoryVersion,
+        expectedContentRevision,
       };
     } catch (err) {
       throwGsrSupabaseError('Failed to load Phase 6 machine evidence', err);
@@ -1169,7 +1207,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
           422,
         );
       }
-      if (!VALID_PHASE6_RUN_STAGES.has(runRow.stage)) {
+      if (!PHASE6_EVIDENCE_CREATION_STAGES.has(runRow.stage)) {
         throw new GsrLedgerError(
           `Production run "${jobRunId}" in stage "${runRow.stage}" is not eligible for Phase 6 machine evidence.`,
           422,
@@ -1179,7 +1217,7 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       const { data: storyRow, error: storyErr } = await this.client
         .schema('public')
         .from('stories')
-        .select('id, version')
+        .select('id, version, content_revision')
         .eq('id', story.id)
         .maybeSingle();
 
@@ -1191,7 +1229,9 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
       const record = createPhase6MachineEvidence(story, {
         jobRunId: runRow.id,
         productionRunVersion: Number(runRow.version),
+        runStageAtExecution: runRow.stage,
         storyVersion: Number(storyRow.version),
+        storyContentRevision: Number((storyRow as { content_revision?: unknown }).content_revision ?? 1),
         recordedByUserId,
       });
 
@@ -1201,8 +1241,10 @@ export class SupabaseGsrLedgerRepository implements GsrLedgerRepository {
         .insert({
           job_run_id: record.jobRunId,
           production_run_version: record.productionRunVersion,
+          run_stage_at_execution: record.runStageAtExecution,
           story_id: record.storyId,
           story_version: record.storyVersion,
+          story_content_revision: record.storyContentRevision,
           content_fingerprint: record.contentFingerprint,
           ruleset_version: record.rulesetVersion,
           executed_at: record.executedAt,
@@ -1680,6 +1722,7 @@ export class GsrLedgerService {
   async evaluateStoryQuorum(story: Story): Promise<AuthenticatedGsrQuorumResult> {
     const fingerprint = computeStoryContentFingerprint(story);
     const storyVersion = story.version || 1;
+    const storyContentRevision = story.contentRevision || 1;
     const [profiles, assignments, events, eventActions, phase6Bundle] = await Promise.all([
       this.repo.listProfiles(),
       this.repo.listAssignmentsForStory(story.id),
@@ -1688,11 +1731,17 @@ export class GsrLedgerService {
         ? this.repo.listEventActionsForStory(story.id)
         : Promise.resolve([]),
       this.repo.getPhase6MachineEvidenceBundle
-        ? this.repo.getPhase6MachineEvidenceBundle(story.id, fingerprint, storyVersion)
+        ? this.repo.getPhase6MachineEvidenceBundle(
+            story.id,
+            fingerprint,
+            storyVersion,
+            storyContentRevision,
+          )
         : Promise.resolve({
             evidence: null,
             productionRun: null,
             expectedStoryVersion: storyVersion,
+            expectedContentRevision: storyContentRevision,
           }),
     ]);
 
@@ -1705,6 +1754,7 @@ export class GsrLedgerService {
       phase6MachineEvidence: phase6Bundle.evidence,
       phase6ProductionRun: phase6Bundle.productionRun,
       expectedStoryVersion: phase6Bundle.expectedStoryVersion,
+      expectedContentRevision: phase6Bundle.expectedContentRevision,
     });
   }
 

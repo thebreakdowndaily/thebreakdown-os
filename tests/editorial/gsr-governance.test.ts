@@ -590,4 +590,71 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     expect(afterMissingAtSubmit.phases[1].satisfied).toBe(false);
     expect(afterMissingAtSubmit.violations.some(v => v.includes('missing verified disciplineOrPerspective'))).toBe(true);
   });
+
+  it('Fifth Pass Lifecycle: preserves valid pre-publication evidence after publication metadata/stage advances while failing closed on content edits or bad creation stage', () => {
+    const story = buildStory({ version: 1, contentRevision: 1 });
+    const fixture = buildFullQuorumFixture(story);
+
+    // 1. Tampered runStageAtExecution fails closed even if digest recomputed
+    const badStageBase = {
+      ...fixture.phase6MachineEvidence,
+      runStageAtExecution: 'published',
+    };
+    const badStageEv: Phase6MachineEvidenceRecord = {
+      ...badStageBase,
+      outputDigest: computePhase6MachineOutputDigest(badStageBase),
+    };
+    expect(
+      evaluateAuthenticatedGsrQuorum({
+        story,
+        ...fixture,
+        phase6MachineEvidence: badStageEv,
+      }).phases[6].satisfied,
+    ).toBe(false);
+
+    // 2. Post-publication advance: run moves to 'publishing' -> 'published' (version 2 -> 4)
+    // and story metadata updates (version 1 -> 2) with unchanged contentRevision (1)
+    const publishedStory: Story = {
+      ...story,
+      status: 'published',
+      publicationStatus: 'published',
+      publishedAt: '2026-12-18T12:00:00.000Z',
+      version: 2,
+      contentRevision: 1,
+    };
+    const afterPublish = evaluateAuthenticatedGsrQuorum({
+      story: publishedStory,
+      ...fixture,
+      phase6ProductionRun: {
+        ...fixture.phase6ProductionRun,
+        stage: 'published',
+        version: 4,
+      },
+      expectedStoryVersion: 2,
+      expectedContentRevision: 1,
+    });
+    expect(afterPublish.phases[6].satisfied).toBe(true);
+    expect(afterPublish.allPhasesSatisfied).toBe(true);
+
+    // 3. Genuine editorial modification bumps contentRevision (1 -> 2) & fingerprint -> FAILS closed
+    const editedPublishedStory: Story = {
+      ...publishedStory,
+      title: 'Materially Altered Post-Approval Title',
+      version: 3,
+      contentRevision: 2,
+    };
+    const afterContentEdit = evaluateAuthenticatedGsrQuorum({
+      story: editedPublishedStory,
+      ...fixture,
+      phase6ProductionRun: {
+        ...fixture.phase6ProductionRun,
+        stage: 'published',
+        version: 4,
+      },
+      expectedStoryVersion: 3,
+      expectedContentRevision: 2,
+    });
+    expect(afterContentEdit.phases[6].satisfied).toBe(false);
+    expect(afterContentEdit.allPhasesSatisfied).toBe(false);
+  });
 });

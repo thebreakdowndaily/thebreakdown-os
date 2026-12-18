@@ -102,6 +102,7 @@ export interface StoryRow {
     is_test_artifact: boolean;
     notes: string | null;
     version: number;
+    content_revision?: number;
     published_at: string | null;
     scheduled_at: string | null;
     scheduled_by: string | null;
@@ -142,6 +143,7 @@ export interface StoryRow {
     is_test_artifact?: boolean;
     notes?: string | null;
     version?: number;
+    content_revision?: number;
     published_at?: string | null;
     scheduled_at?: string | null;
     scheduled_by?: string | null;
@@ -182,6 +184,7 @@ export interface StoryRow {
     is_test_artifact?: boolean;
     notes?: string | null;
     version?: number;
+    content_revision?: number;
     published_at?: string | null;
     scheduled_at?: string | null;
     scheduled_by?: string | null;

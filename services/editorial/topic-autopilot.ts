@@ -1884,6 +1884,7 @@ export async function runTopicAutopilot(
           updatedAt: run.updatedAt,
         });
         gsrRepo.setStoryVersion(savedDraft.id, savedDraft.version ?? 1);
+        gsrRepo.setStoryContentRevision(savedDraft.id, savedDraft.contentRevision ?? 1);
       }
       if (!gsrRepo.recordServerPhase6MachineEvidence) {
         throw new AutopilotPersistenceError(

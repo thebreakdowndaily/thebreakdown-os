@@ -29,7 +29,7 @@ export const STORY_SUMMARY_COLUMNS =
 export const STORY_TIMELINE_COLUMNS = `${STORY_SUMMARY_COLUMNS}, timeline`;
 
 export const STORY_DETAIL_COLUMNS =
-  `${STORY_SUMMARY_COLUMNS}, blocks, sources, claims, timeline, faq, charts, related_story_ids, related_entity_ids, scheduled_at, notes, block_reason, blocked_at, gold_standard_audit, content_fingerprint, version`;
+  `${STORY_SUMMARY_COLUMNS}, blocks, sources, claims, timeline, faq, charts, related_story_ids, related_entity_ids, scheduled_at, notes, block_reason, blocked_at, gold_standard_audit, content_fingerprint, version, content_revision`;
 
 export class ConcurrentStoryModificationError extends Error {
   public readonly status = 409;
@@ -550,6 +550,10 @@ function rowToStory(row: import('@/supabase/client').TypedDatabase['public']['Ta
     evidenceScore: row.evidence_score || 0,
     readingTime: row.reading_time || 0,
     version: typeof (row as { version?: unknown }).version === 'number' ? (row as { version: number }).version : 1,
+    contentRevision:
+      typeof (row as { content_revision?: unknown }).content_revision === 'number'
+        ? Number((row as { content_revision: number }).content_revision)
+        : 1,
     publishedAt: row.published_at || '',
     createdAt: row.created_at,
     updatedAt: row.updated_at,

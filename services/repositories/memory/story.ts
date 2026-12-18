@@ -5,6 +5,7 @@ import { LEGACY_PUBLIC_SLUGS } from '@/utils/data-layer/store';
 
 import { validateStoryEvidenceCompleteness, PublicationBlockedError, DirectPublicationForbiddenError } from '@/lib/story/evidence-guard';
 import { consumePublicationTokenWithContext } from '@/lib/editorial/publication-token';
+import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
 import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 
 function toStorySummary(story: Story): StorySummary {
@@ -92,7 +93,17 @@ export class MemoryStoryService implements StoryService {
       );
     }
 
-    this.stories.set(story.id, { ...story, updatedAt: new Date().toISOString() });
+    const nextContentRevision = existing
+      ? computeStoryContentFingerprint(existing) !== computeStoryContentFingerprint(story)
+        ? (existing.contentRevision ?? 1) + 1
+        : (existing.contentRevision ?? story.contentRevision ?? 1)
+      : (story.contentRevision ?? 1);
+
+    this.stories.set(story.id, {
+      ...story,
+      contentRevision: nextContentRevision,
+      updatedAt: new Date().toISOString(),
+    });
     return this.stories.get(story.id)!;
   }
 

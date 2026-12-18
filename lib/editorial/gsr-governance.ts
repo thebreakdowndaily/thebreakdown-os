@@ -340,9 +340,16 @@ export function validateConflictOfInterestDeclaration(params: {
 
 export const PHASE6_MACHINE_RULESET_VERSION = 'phase6-density-v2';
 export const PHASE6_MACHINE_MAX_AGE_MS = 30 * 24 * 60 * 60 * 1000;
-export const VALID_PHASE6_RUN_STAGES = new Set([
+export const PHASE6_EVIDENCE_CREATION_STAGES = new Set([
   'awaiting_human_approval',
 ]);
+export const PHASE6_EVIDENCE_VERIFICATION_RUN_STAGES = new Set([
+  'awaiting_human_approval',
+  'blocked',
+  'publishing',
+  'published',
+]);
+export const VALID_PHASE6_RUN_STAGES = PHASE6_EVIDENCE_CREATION_STAGES;
 
 export interface Phase6MachineMetrics {
   blocksCount: number;
@@ -381,8 +388,10 @@ export interface Phase6MachineEvidenceRecord {
   executionSource: 'server_machine_execution' | 'historical_backfill';
   jobRunId: string;
   productionRunVersion: number;
+  runStageAtExecution: string;
   storyId: string;
   storyVersion: number;
+  storyContentRevision: number;
   contentFingerprint: string;
   rulesetVersion: string;
   executedAt: string;
@@ -523,8 +532,10 @@ function stableDigestPayload(record: Omit<Phase6MachineEvidenceRecord, 'outputDi
     executionSource: record.executionSource,
     jobRunId: record.jobRunId,
     productionRunVersion: record.productionRunVersion,
+    runStageAtExecution: record.runStageAtExecution,
     storyId: record.storyId,
     storyVersion: record.storyVersion,
+    storyContentRevision: record.storyContentRevision,
     contentFingerprint: record.contentFingerprint,
     rulesetVersion: record.rulesetVersion,
     executedAt: record.executedAt,
@@ -576,7 +587,9 @@ export function createPhase6MachineEvidence(
   options: {
     jobRunId: string;
     productionRunVersion?: number;
+    runStageAtExecution?: string;
     storyVersion?: number;
+    storyContentRevision?: number;
     executedAt?: string;
     rulesetVersion?: string;
     recordedByUserId?: string;
@@ -589,8 +602,10 @@ export function createPhase6MachineEvidence(
     executionSource: 'server_machine_execution',
     jobRunId: options.jobRunId,
     productionRunVersion: options.productionRunVersion ?? 1,
+    runStageAtExecution: options.runStageAtExecution ?? 'awaiting_human_approval',
     storyId: story.id,
     storyVersion: options.storyVersion ?? story.version ?? 1,
+    storyContentRevision: options.storyContentRevision ?? story.contentRevision ?? 1,
     contentFingerprint: computeStoryContentFingerprint(story),
     rulesetVersion: options.rulesetVersion ?? PHASE6_MACHINE_RULESET_VERSION,
     executedAt: options.executedAt ?? new Date().toISOString(),
@@ -615,6 +630,7 @@ export function verifyPhase6MachineEvidence(
         now?: Date;
         productionRun?: Phase6ProductionRunMetadata | null;
         expectedStoryVersion?: number;
+        expectedContentRevision?: number;
       } = new Date(),
 ): { valid: boolean; violations: string[] } {
   const now = nowOrOptions instanceof Date ? nowOrOptions : (nowOrOptions.now ?? new Date());
@@ -622,6 +638,10 @@ export function verifyPhase6MachineEvidence(
   const expectedVersion =
     (nowOrOptions instanceof Date ? undefined : nowOrOptions.expectedStoryVersion) ??
     story.version ??
+    1;
+  const expectedContentRevision =
+    (nowOrOptions instanceof Date ? undefined : nowOrOptions.expectedContentRevision) ??
+    story.contentRevision ??
     1;
 
   if (!evidence || typeof evidence !== 'object') {
@@ -637,18 +657,47 @@ export function verifyPhase6MachineEvidence(
   if (evidence.executionSource !== 'server_machine_execution') {
     violations.push('Phase 6 machine evidence must originate from a trusted server_machine_execution.');
   }
+  if (!PHASE6_EVIDENCE_CREATION_STAGES.has(evidence.runStageAtExecution)) {
+    violations.push(
+      `Phase 6 machine evidence was recorded at disallowed run stage "${String(evidence.runStageAtExecution)}"; creation requires "awaiting_human_approval".`,
+    );
+  }
   if (!evidence.jobRunId || typeof evidence.jobRunId !== 'string' || evidence.jobRunId.trim().length === 0) {
     violations.push('Phase 6 machine evidence is missing a valid jobRunId.');
   }
   if (!Number.isInteger(evidence.productionRunVersion) || evidence.productionRunVersion < 1) {
     violations.push('Phase 6 machine evidence is missing a valid productionRunVersion.');
   }
+  if (!Number.isInteger(evidence.storyVersion) || evidence.storyVersion < 1) {
+    violations.push('Phase 6 machine evidence is missing a valid storyVersion.');
+  }
+  if (!Number.isInteger(evidence.storyContentRevision) || evidence.storyContentRevision < 1) {
+    violations.push('Phase 6 machine evidence is missing a valid storyContentRevision.');
+  }
   if (evidence.storyId !== story.id) {
     violations.push(`Phase 6 machine evidence storyId mismatch (expected "${story.id}", found "${evidence.storyId}").`);
   }
-  if (evidence.storyVersion !== expectedVersion) {
+
+  const allowPostEvidenceRowAdvance =
+    Boolean(productionRun && (productionRun.stage === 'publishing' || productionRun.stage === 'published' || productionRun.stage === 'blocked')) ||
+    story.status === 'published' ||
+    story.publicationStatus === 'published';
+
+  if (allowPostEvidenceRowAdvance) {
+    if (evidence.storyVersion > expectedVersion) {
+      violations.push(
+        `Phase 6 machine evidence recorded storyVersion (${evidence.storyVersion}) exceeds current story version (${expectedVersion}).`,
+      );
+    }
+  } else if (evidence.storyVersion !== expectedVersion) {
     violations.push(
       `Phase 6 machine evidence is stale for story version ${expectedVersion} (recorded version ${evidence.storyVersion}).`
+    );
+  }
+
+  if (evidence.storyContentRevision !== expectedContentRevision) {
+    violations.push(
+      `Phase 6 machine evidence is stale for story content revision ${expectedContentRevision} (recorded content revision ${evidence.storyContentRevision}).`,
     );
   }
   if (evidence.contentFingerprint !== expectedFingerprint) {
@@ -689,14 +738,20 @@ export function verifyPhase6MachineEvidence(
           `Phase 6 production run "${productionRun.id}" belongs to story "${productionRun.storyId}", not "${story.id}".`
         );
       }
-      if (productionRun.version !== evidence.productionRunVersion) {
-        violations.push(
-          `Phase 6 production run row version mismatch (expected ${productionRun.version}, recorded ${evidence.productionRunVersion}).`
-        );
-      }
-      if (!VALID_PHASE6_RUN_STAGES.has(productionRun.stage)) {
+      if (!PHASE6_EVIDENCE_VERIFICATION_RUN_STAGES.has(productionRun.stage)) {
         violations.push(
           `Phase 6 production run stage "${productionRun.stage}" is not eligible for Phase 6 verification.`
+        );
+      }
+      if (productionRun.stage === 'awaiting_human_approval') {
+        if (productionRun.version !== evidence.productionRunVersion) {
+          violations.push(
+            `Phase 6 production run row version mismatch (expected ${productionRun.version}, recorded ${evidence.productionRunVersion}).`
+          );
+        }
+      } else if (productionRun.version < evidence.productionRunVersion) {
+        violations.push(
+          `Phase 6 production run row version regression (current ${productionRun.version} < recorded ${evidence.productionRunVersion}).`
         );
       }
       const runCreatedMs = Date.parse(productionRun.createdAt);
@@ -764,8 +819,10 @@ export function verifyPhase6MachineEvidence(
       executionSource: evidence.executionSource,
       jobRunId: evidence.jobRunId,
       productionRunVersion: evidence.productionRunVersion,
+      runStageAtExecution: evidence.runStageAtExecution,
       storyId: evidence.storyId,
       storyVersion: evidence.storyVersion,
+      storyContentRevision: evidence.storyContentRevision,
       contentFingerprint: evidence.contentFingerprint,
       rulesetVersion: evidence.rulesetVersion,
       executedAt: evidence.executedAt,
@@ -920,6 +977,7 @@ export function evaluateAuthenticatedGsrQuorum(params: {
   phase6MachineEvidence?: Phase6MachineEvidenceRecord | null;
   phase6ProductionRun?: Phase6ProductionRunMetadata | null;
   expectedStoryVersion?: number;
+  expectedContentRevision?: number;
   now?: Date;
 }): AuthenticatedGsrQuorumResult {
   const {
@@ -931,6 +989,7 @@ export function evaluateAuthenticatedGsrQuorum(params: {
     phase6MachineEvidence,
     phase6ProductionRun,
     expectedStoryVersion,
+    expectedContentRevision,
     now = new Date(),
   } = params;
   const currentFingerprint = computeStoryContentFingerprint(story);
@@ -1116,6 +1175,7 @@ export function evaluateAuthenticatedGsrQuorum(params: {
         now,
         productionRun: phase6ProductionRun,
         expectedStoryVersion,
+        expectedContentRevision,
       });
       if (!machineCheck.valid) {
         reasons.push(...machineCheck.violations);

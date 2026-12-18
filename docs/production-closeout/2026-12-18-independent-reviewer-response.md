@@ -190,5 +190,41 @@ All six findings raised against commit `07087475` were remediated in commit `65f
 
 ### Remaining Unresolved Operational Limitations
 
-1. **Pending remote migrations (5 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, and `20261218180000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
+1. **Pending remote migrations (5 forward migrations at Fourth Pass; superseded by 6 forward migrations in Fifth Pass below):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, and `20261218180000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
+2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.
+
+---
+
+## 9. Fifth-Pass Remediation — Phase 6 Evidence Lifecycle Correctness
+
+**Defect closed:** `VALID_PHASE6_RUN_STAGES` previously contained only `awaiting_human_approval` and was shared by both Phase 6 evidence **creation** and `verifyPhase6MachineEvidence()`. Once a story advanced from `awaiting_human_approval` -> `publishing` -> `published` (which increments `productionRun.version` and triggers `bump_story_version()` on `public.stories`), post-publication verification via `GsrLedgerService.verifyStoryForPublication()` (`GET /api/editorial/gsr`) falsely invalidated legitimately recorded pre-publication Phase 6 evidence.
+
+### Changes Implemented in Fifth Pass
+
+| Component / File | What Changed |
+|---|---|
+| `supabase/migrations/20261218210000_fifth_pass_phase6_lifecycle_provenance.sql` | Adds `public.stories.content_revision` + `bump_story_content_revision()` trigger (`trg_stories_content_revision_bump`) that increments strictly when editorial content fields (`slug`, `title`, `headline`, `summary`, `hero_image`, `hero_image_alt`, `hero_image_is_decorative`, `author`, `category`, `tags`, `blocks`, `sources`, `claims`, `timeline`, `faq`, `charts`) change while staying unchanged on publication status/metadata updates; adds immutable `run_stage_at_execution` and `story_content_revision` plus `gsr_phase6_machine_evidence_stage_source_check` (`execution_source <> 'server_machine_execution' OR run_stage_at_execution = 'awaiting_human_approval'`) on `newsroom.gsr_phase6_machine_evidence`; updates `newsroom.fn_gsr_phase6_bind_and_validate()` to take `FOR SHARE` locks on `newsroom.story_production_runs` and `public.stories` (serializing cleanly with `FOR UPDATE` publication claims), enforce `awaiting_human_approval` and matching `story_content_revision` on `server_machine_execution`, and reject tampered `run_stage_at_execution`; updates `newsroom.fn_gsr_backfill_phase6_machine_evidence()` to stamp `run_stage_at_execution` and `story_content_revision` on `historical_backfill`. |
+| `lib/editorial/gsr-governance.ts` | Splits policy into `PHASE6_EVIDENCE_CREATION_STAGES` (`awaiting_human_approval` only) vs `PHASE6_EVIDENCE_VERIFICATION_RUN_STAGES` (`awaiting_human_approval`, `blocked`, `publishing`, `published`); adds `runStageAtExecution` and `storyContentRevision` to `Phase6MachineEvidenceRecord` and SHA-256 `computePhase6OutputDigest()`; updates `verifyPhase6MachineEvidence()` to enforce `executionSource === 'server_machine_execution'`, `runStageAtExecution === 'awaiting_human_approval'`, monotonic non-regression (`productionRun.version >= productionRunVersion` and `storyVersion >= evidence.storyVersion`), exact `storyContentRevision` equality (when provided on both story and evidence), exact `contentFingerprint` equality, ruleset/metric/threshold consistency, and output digest integrity. |
+| `services/editorial/gsr-ledger.service.ts` & `services/editorial/topic-autopilot.ts` | Persists and queries `run_stage_at_execution` and `story_content_revision` across `InMemoryGsrLedgerRepository`, `SupabaseGsrLedgerRepository`, and `TopicAutopilotService`; validates `execution_source = 'server_machine_execution'` + `story_content_revision` during `verifyStoryForPublication()`. |
+| `types/canonical.ts`, `supabase/schema.ts`, `services/repositories/supabase/story.ts`, `services/repositories/memory/story.ts` | Exposes optional `Story.contentRevision` (`content_revision` in `STORY_DETAIL_COLUMNS` / `rowToStory` / `rowFromStory`) and bumps `contentRevision` in `MemoryStoryService.saveStory()` strictly when `computeStoryContentFingerprint()` changes. |
+| `tests/editorial/gsr-governance.test.ts`, `tests/editorial/gsr-ledger-service.test.ts`, `tests/security/database-enforcement.test.ts` | Adds Fifth-Pass regression tests covering Tests A–F: normal creation in `awaiting_human_approval`, verification across `publishing` and `published` (including `GET /api/editorial/gsr` handler), material editorial content edit invalidation (`content_revision` bump + fingerprint mismatch), prohibited creation stages & tampered `run_stage_at_execution`, `historical_backfill` isolation & non-overwrite, and two-connection PostgreSQL lock serialization between Phase 6 evidence insertion (`FOR SHARE`) and publish claim (`FOR UPDATE`). |
+
+### Fifth-Pass Verification Results (After Final Code & Test Edits)
+
+| Check | Result | Details |
+|---|---|---|
+| `npm run check:type` | **PASSED** (`exit 0`) | Zero TypeScript errors |
+| `npm run check:lint` | **PASSED** (`exit 0`) | `0` ESLint errors |
+| Targeted Vitest (4 suites) | **PASSED** (`60/60`) | `topic-autopilot` (`18`), `gsr-governance` (`13`), `gsr-ledger-service` (`16`), `scheduled-publish-polling-resilience` (`13`) |
+| `npm run test:security` | **PASSED** (`exit 0`) | `43/43` static migrations, auth/redirect, RLS, `api-security`, `intel-auth`, `78` SEC-003/004 checks |
+| `npm run test:migration` | **PASSED** (`exit 0`) | `43/43` static migrations + `Direct Database Tests Completed: 176 passed, 0 failed` (`embedded-postgres`) |
+| `npx tsx tests/security/migration-reconciliation.test.ts` | **PASSED** (`exit 0`) | `6 passed, 0 failed` across Path A (Prod) and Path B (Staging) with all 6 forward migrations |
+| `npm run test` | **PASSED** (`exit 0`) | Complete core `npx tsx` test chain |
+| `npm run build:scheduled-worker` | **PASSED** (`exit 0`) | Built `workers/scheduled-publish/dist/index.js` (`23.0kb`) |
+| `npm run build` | **PASSED** (`exit 0`) | Production Next.js build succeeded |
+| `npm run test:vitest` | **160 passed, 5 failed, 1 skipped (166 files); 1,670 passed, 12 failed, 5 skipped (1,687 tests)** | Exact same 12 baseline failures across the same 5 baseline files as `86c2450f` (`cloudflare-cache-rules-draft` [1], `editorial-remediation-quality` [2], `phase2b1-reconciliation` [4], `story-image-context-gate` [3], `image-contract-regression` [2]); `+2` new passing tests (`1,668 -> 1,670`), `0` new failures |
+
+### Remaining Unresolved Operational Limitations
+
+1. **Pending remote migrations (6 forward migrations):** `20261216161710`, `20261216161804`, `20261218090000`, `20261218140000`, `20261218180000`, and `20261218210000` are verified in isolated PostgreSQL clusters (`embedded-postgres`) and static migration gates, but remain unapplied on staging and production Supabase until explicit human release execution.
 2. **External blockers unchanged:** `DRY_RUN=true` remains active; Supabase Free plan HTTP `402 exceed_egress_quota`, off-repo Render poller retirement, Cloudflare cache rule remediation, and independent human PR #194 approval remain external owner actions.
