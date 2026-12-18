@@ -792,7 +792,7 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
     expect(tamperedVerify.valid).toBe(false);
     expect(tamperedVerify.violations.some(v => v.includes('outputDigest checksum failed'))).toBe(true);
 
-    // Test D: Invalid / empty / offset-less / calendar-overflow timestamps fail closed everywhere
+    // Test D: Invalid / empty / offset-less / calendar-overflow / sub-ms non-zero timestamps fail closed everywhere
     for (const badTs of [
       '',
       '   ',
@@ -801,6 +801,9 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
       '2026-12-18',
       '2026-12-18T10:00:00',
       '2026-02-30T10:00:00Z',
+      '2026-12-18T10:00:00.123001+00:00',
+      '2026-12-18T15:30:00.123999+05:30',
+      '2026-12-18T10:00:00.0001Z',
     ]) {
       expect(tryCanonicalizePhase6UtcTimestamp(badTs)).toBeNull();
       expect(() => canonicalizePhase6UtcTimestamp(badTs)).toThrow(/Invalid Phase 6 executedAt timestamp/);
@@ -829,5 +832,37 @@ describe('Authenticated Gold Standard Review Governance (Workstream A.3)', () =>
       expect(invalidVerify.valid).toBe(false);
       expect(invalidVerify.violations.some(v => v.includes('missing a valid executedAt timestamp'))).toBe(true);
     }
+  });
+
+  it('Eighth Pass: accepts zero-padded sub-millisecond digits (.123000+00:00) while rejecting non-zero sub-millisecond precision (.123001+00:00, .123999+05:30)', () => {
+    const story = buildStory({ version: 1, contentRevision: 1 });
+    const msZ = '2026-12-18T10:00:00.123Z';
+    const zeroPaddedUtc = '2026-12-18T10:00:00.123000+00:00';
+    const zeroPaddedIst = '2026-12-18T15:30:00.123000+05:30';
+    const plus1Ms = '2026-12-18T10:00:00.124Z';
+    const subMsUtc = '2026-12-18T10:00:00.123001+00:00';
+    const subMsIst = '2026-12-18T15:30:00.123999+05:30';
+
+    expect(tryCanonicalizePhase6UtcTimestamp(zeroPaddedUtc)).toBe(msZ);
+    expect(tryCanonicalizePhase6UtcTimestamp(zeroPaddedIst)).toBe(msZ);
+    expect(tryCanonicalizePhase6UtcTimestamp(subMsUtc)).toBeNull();
+    expect(tryCanonicalizePhase6UtcTimestamp(subMsIst)).toBeNull();
+
+    const baseEv = createPhase6MachineEvidence(story, {
+      jobRunId: 'run-eighth-1',
+      executedAt: msZ,
+      recordedByUserId: 'u-ed-eighth',
+    });
+    expect(computePhase6MachineOutputDigest({ ...baseEv, executedAt: zeroPaddedUtc })).toBe(
+      baseEv.outputDigest,
+    );
+    expect(computePhase6MachineOutputDigest({ ...baseEv, executedAt: zeroPaddedIst })).toBe(
+      baseEv.outputDigest,
+    );
+    expect(computePhase6MachineOutputDigest({ ...baseEv, executedAt: plus1Ms })).not.toBe(
+      baseEv.outputDigest,
+    );
+    expect(() => computePhase6MachineOutputDigest({ ...baseEv, executedAt: subMsUtc })).toThrow();
+    expect(() => computePhase6MachineOutputDigest({ ...baseEv, executedAt: subMsIst })).toThrow();
   });
 });

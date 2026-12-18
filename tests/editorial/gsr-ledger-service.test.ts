@@ -1391,16 +1391,29 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       const storyRow = { id: story.id, version: 2, content_revision: 2 };
 
       const storedEvidenceRows: any[] = [];
-      let readFormatMode: 'utc_plus00' | 'ist_plus0530' | 'tampered_plus1ms' | 'invalid_ts' = 'utc_plus00';
+      let readFormatMode:
+        | 'utc_plus00'
+        | 'utc_zero_padded_micros'
+        | 'ist_plus0530'
+        | 'tampered_plus1ms'
+        | 'subms_utc_nonzero'
+        | 'subms_ist_nonzero'
+        | 'invalid_ts' = 'utc_plus00';
 
       const formatPostgrestRow = (row: any) => {
         const utcIso = row._storedUtcIso as string;
         let formattedTs = toOffsetString(utcIso, 0, '+00:00');
-        if (readFormatMode === 'ist_plus0530') {
+        if (readFormatMode === 'utc_zero_padded_micros') {
+          formattedTs = toOffsetString(utcIso, 0, '000+00:00');
+        } else if (readFormatMode === 'ist_plus0530') {
           formattedTs = toOffsetString(utcIso, 330, '+05:30');
         } else if (readFormatMode === 'tampered_plus1ms') {
           const shifted1ms = new Date(Date.parse(utcIso) + 1).toISOString();
           formattedTs = toOffsetString(shifted1ms, 330, '+05:30');
+        } else if (readFormatMode === 'subms_utc_nonzero') {
+          formattedTs = toOffsetString(utcIso, 0, '001+00:00');
+        } else if (readFormatMode === 'subms_ist_nonzero') {
+          formattedTs = toOffsetString(utcIso, 330, '999+05:30');
         } else if (readFormatMode === 'invalid_ts') {
           formattedTs = 'not-a-valid-pg-timestamp';
         }
@@ -1556,6 +1569,41 @@ describe('GsrLedgerService & Canonical Publication Integration (Phase 2)', () =>
       });
       expect(invalidTsCheck.valid).toBe(false);
       expect(invalidTsCheck.violations.some(v => v.includes('missing a valid executedAt timestamp'))).toBe(true);
+
+      // Eighth Pass PostgREST sub-millisecond checks: .XXX000+00:00 passes while .XXX001+00:00 and .XXX999+05:30 fail closed
+      readFormatMode = 'utc_zero_padded_micros';
+      const zeroPaddedBundle = await sbRepo.getPhase6MachineEvidenceBundle(
+        story.id,
+        createdNormal.contentFingerprint,
+        2,
+        2,
+      );
+      expect(
+        verifyPhase6MachineEvidence(story, zeroPaddedBundle.evidence, {
+          productionRun: zeroPaddedBundle.productionRun,
+          expectedStoryVersion: zeroPaddedBundle.expectedStoryVersion,
+          expectedContentRevision: zeroPaddedBundle.expectedContentRevision,
+        }).valid,
+      ).toBe(true);
+
+      for (const mode of ['subms_utc_nonzero', 'subms_ist_nonzero'] as const) {
+        readFormatMode = mode;
+        const subMsBundle = await sbRepo.getPhase6MachineEvidenceBundle(
+          story.id,
+          createdNormal.contentFingerprint,
+          2,
+          2,
+        );
+        const subMsVerify = verifyPhase6MachineEvidence(story, subMsBundle.evidence, {
+          productionRun: subMsBundle.productionRun,
+          expectedStoryVersion: subMsBundle.expectedStoryVersion,
+          expectedContentRevision: subMsBundle.expectedContentRevision,
+        });
+        expect(subMsVerify.valid).toBe(false);
+        expect(
+          subMsVerify.violations.some(v => v.includes('missing a valid executedAt timestamp')),
+        ).toBe(true);
+      }
 
       // Test F: Historical-backfill round trip (RPC returns +05:30, reload returns +00:00)
       storedEvidenceRows.length = 0;

@@ -535,7 +535,9 @@ const ISO_OR_POSTGREST_TIMESTAMPTZ_RE =
 /**
  * Parses an explicit ISO-8601 / PostgreSQL TIMESTAMPTZ string (with required timezone offset)
  * into a canonical millisecond-precision UTC ISO-8601 timestamp (`YYYY-MM-DDTHH:mm:ss.sssZ`).
- * Returns `null` for empty, offset-less, calendar-invalid, or unparseable inputs.
+ * Zero-padded fractional digits beyond 3 decimal places (e.g. `.123000`) are accepted; any
+ * non-zero sub-millisecond digit (e.g. `.123001`) is rejected rather than silently truncated.
+ * Returns `null` for empty, offset-less, calendar-invalid, sub-millisecond-nonzero, or unparseable inputs.
  */
 export function tryCanonicalizePhase6UtcTimestamp(value: unknown): string | null {
   if (typeof value !== 'string') return null;
@@ -580,6 +582,11 @@ export function tryCanonicalizePhase6UtcTimestamp(value: unknown): string | null
     return null;
   }
 
+  if (fractionRaw.length > 3 && !/^0+$/.test(fractionRaw.slice(3))) {
+    // Reject non-zero sub-millisecond precision rather than truncating it away.
+    return null;
+  }
+
   const millisecond = Number(fractionRaw.slice(0, 3).padEnd(3, '0'));
   const offsetSign = tzToken.toUpperCase() === 'Z' ? 0 : tzSign === '-' ? -1 : 1;
   const offsetMs = offsetSign * (tzHour * 60 + tzMinute) * 60_000;
@@ -593,7 +600,7 @@ export function canonicalizePhase6UtcTimestamp(value: string): string {
   const canonical = tryCanonicalizePhase6UtcTimestamp(value);
   if (!canonical) {
     throw new Error(
-      `Invalid Phase 6 executedAt timestamp "${String(value)}": expected an explicit ISO-8601/TIMESTAMPTZ timestamp with timezone offset.`,
+      `Invalid Phase 6 executedAt timestamp "${String(value)}": expected millisecond-precision ISO-8601/TIMESTAMPTZ timestamp with timezone offset (non-zero sub-millisecond precision is rejected).`,
     );
   }
   return canonical;
