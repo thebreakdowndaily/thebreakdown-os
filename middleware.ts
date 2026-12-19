@@ -6,6 +6,7 @@ import {
   PUBLIC_CACHE_POLICY,
   PUBLIC_UNINDEXED_HEADER,
   AUTHENTICATED_HEADER_POLICY,
+  PRIVATE_NO_STORE_HEADER,
   SECURITY_HEADERS,
 } from './lib/infrastructure/cache-policy';
 import { intelModuleFromPath } from './features/auth/intel-auth';
@@ -95,7 +96,10 @@ export async function middleware(request: NextRequest) {
 
     // These endpoints perform their own HMAC signature verification at the route boundary.
     if (pathname === '/api/v2/newsroom/alerts/webhook' || pathname === '/api/editorial/publish-due') {
-      return NextResponse.next();
+      const signedResp = NextResponse.next();
+      signedResp.headers.set('Cache-Control', PRIVATE_NO_STORE_HEADER);
+      signedResp.headers.set('Vary', 'Authorization, Cookie');
+      return signedResp;
     }
 
     const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
@@ -108,6 +112,12 @@ export async function middleware(request: NextRequest) {
       pathname === '/api/v1/stories' || pathname.startsWith('/api/v1/stories/') ||
       pathname === '/api/v1/entities' || pathname.startsWith('/api/v1/entities/')
     );
+
+    if ((request.method === 'GET' || request.method === 'HEAD') && pathname === '/api/health') {
+      const healthResp = NextResponse.next();
+      Object.entries(SECURITY_HEADERS).forEach(([k, v]) => healthResp.headers.set(k, v));
+      return healthResp;
+    }
 
     if (isPublicRead || PUBLIC_API_PATHS.some((p) => pathname === p || pathname.startsWith(p + '/'))) {
       const publicRate = await rateLimiter.checkLimit({
@@ -156,6 +166,8 @@ export async function middleware(request: NextRequest) {
 
     const response = NextResponse.next();
     rateLimiter.applyHeaders(response.headers, rate);
+    response.headers.set('Cache-Control', PRIVATE_NO_STORE_HEADER);
+    response.headers.set('Vary', 'x-api-key, Authorization, Cookie');
     return response;
   }
 

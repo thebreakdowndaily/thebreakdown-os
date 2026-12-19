@@ -8,6 +8,10 @@ import {
   invalidateTaxonomyCacheBestEffort,
   withPublicCache,
 } from '@/lib/cache/revalidation';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
+
+export const TOPIC_COLUMNS =
+  'id, slug, name, description, category, tags, related_entity_ids, related_story_ids, story_ids, featured_story_ids, countries, faq, timeline, statistics, created_at, updated_at';
 
 type TopicRow = TypedDatabase['public']['Tables']['topics']['Row'];
 type TopicInsert = TypedDatabase['public']['Tables']['topics']['Insert'];
@@ -22,14 +26,14 @@ export class SupabaseTopicRepository implements TopicService {
   async getTopics(params?: APIListParams): Promise<APIResponse<Topic[]>> {
     const page = Math.max(1, params?.page ?? 1);
     const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
-    const run = async (): Promise<APIResponse<Topic[]>> => {
-      let query = db().from('topics').select('*', { count: 'exact' });
+    const run = async (): Promise<APIResponse<Topic[]>> => withSupabaseBreaker(async () => {
+      let query = db().from('topics').select(TOPIC_COLUMNS, { count: 'exact' });
       if (params?.search) query = query.or(`name.ilike.%${params.search}%,description.ilike.%${params.search}%`);
       query = query.range((page - 1) * pageSize, page * pageSize - 1);
       const { data, count, error } = await query.order('name');
       if (error) throw error;
       return { data: (data || []).map(rowToTopic), meta: { total: count || 0, page, pageSize } };
-    };
+    });
     if (params?.search) return run();
     return withPublicCache(
       run,
@@ -44,11 +48,11 @@ export class SupabaseTopicRepository implements TopicService {
     // the UUID-typed id column: PostgreSQL rejects it with 22P02.
     const column = isUuid(id) ? 'id' : 'slug';
     return withPublicCache(
-      async () => {
-        const { data, error } = await db().from('topics').select('*').eq(column, id).maybeSingle();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await db().from('topics').select(TOPIC_COLUMNS).eq(column, id).maybeSingle();
         if (error) throw error;
         return data ? rowToTopic(data) : undefined;
-      },
+      }),
       ['supabase-topic', column, id],
       [PUBLIC_CACHE_TAGS.TOPICS, `topic:${id}`],
       PUBLIC_CACHE_TTL_SECONDS,
@@ -57,11 +61,11 @@ export class SupabaseTopicRepository implements TopicService {
 
   async getTopicBySlug(slug: string) {
     return withPublicCache(
-      async () => {
-        const { data, error } = await db().from('topics').select('*').eq('slug', slug).single();
+      async () => withSupabaseBreaker(async () => {
+        const { data, error } = await db().from('topics').select(TOPIC_COLUMNS).eq('slug', slug).single();
         if (error && error.code !== 'PGRST116') throw error;
         return data ? rowToTopic(data) : undefined;
-      },
+      }),
       ['supabase-topic-slug', slug],
       [PUBLIC_CACHE_TAGS.TOPICS, `topic:${slug}`],
       PUBLIC_CACHE_TTL_SECONDS,
@@ -100,9 +104,11 @@ export class SupabaseTopicRepository implements TopicService {
   }
 
   async count() {
-    const { count, error } = await db().from('topics').select('*', { count: 'exact', head: true });
-    if (error) throw error;
-    return count || 0;
+    return withSupabaseBreaker(async () => {
+      const { count, error } = await db().from('topics').select('id', { count: 'exact', head: true });
+      if (error) throw error;
+      return count || 0;
+    });
   }
 }
 

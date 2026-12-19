@@ -62,7 +62,7 @@ export default async function StoryPage({
   for (const id of canonicalStory.relatedTopicIds ?? []) {
     if (topicLinks.length >= 6 || seenTopics.has(id)) continue;
     seenTopics.add(id);
-    const topic = (await services.topics.getTopicBySlug(id)) || (await services.topics.getTopic(id));
+    const topic = await services.topics.getTopic(id);
     if (topic) topicLinks.push({ slug: topic.slug || id, name: topic.name });
   }
 
@@ -76,7 +76,7 @@ export default async function StoryPage({
   const seenEntitySlugs = new Set<string>();
   for (const idOrSlug of allEntityCandidates) {
     if (!idOrSlug) continue;
-    const resolved = (await services.entities.getEntityBySlug(idOrSlug)) || (await services.entities.getEntity(idOrSlug));
+    const resolved = await services.entities.getEntity(idOrSlug);
     if (resolved && !seenEntitySlugs.has(resolved.slug)) {
       seenEntitySlugs.add(resolved.slug);
       const name = resolved.name || (resolved as any).title || resolved.slug;

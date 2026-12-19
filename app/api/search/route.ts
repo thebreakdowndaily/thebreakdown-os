@@ -1,9 +1,12 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/lib/bootstrap';
 import { rateLimiter } from '@/features/rate-limiting/limiter';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { serverError } from '@/lib/api-v2';
 
 export async function GET(request: NextRequest) {
-  const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
+  try {
+    const clientIp = request.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
 
   const rate = await rateLimiter.checkLimit({
     key: `search:${clientIp}`,
@@ -72,7 +75,10 @@ export async function GET(request: NextRequest) {
     totalPages,
   };
 
-  const response = NextResponse.json(payload);
-  rateLimiter.applyHeaders(response.headers, rate);
-  return response;
+    const response = NextResponse.json(payload);
+    rateLimiter.applyHeaders(response.headers, rate);
+    return applyPublicApiCacheHeaders(request, response, { sMaxAge: 300, staleWhileRevalidate: 3600 });
+  } catch (e) {
+    return serverError(e);
+  }
 }

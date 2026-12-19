@@ -60,8 +60,7 @@ export interface DependencyOverrides {
 }
 
 export function maskSecret(val?: string): string {
-  if (!val || val.length < 8) return '****';
-  return `${val.substring(0, 4)}...${val.substring(val.length - 4)}`;
+  return val && val.trim().length > 0 ? 'configured' : 'not configured';
 }
 
 export function validateEnvironment(config: SmokeTestConfig): {
@@ -267,8 +266,8 @@ export async function runStagingPersistenceSmokeTest(
   console.log('STAGING PERSISTENCE AUTOMATED SMOKE TEST');
   console.log(`Target Staging URL:   ${stagingUrl}`);
   console.log(`Target Supabase Host: ${supaUrl}`);
-  console.log(`Bypass Secret:        ${bypassToken ? maskSecret(bypassToken) : 'MISSING'}`);
-  console.log(`Staging Service Key:  ${serviceRoleKey ? maskSecret(serviceRoleKey) : 'MISSING'}`);
+  console.log(`Bypass Secret:        ${bypassToken ? 'configured' : 'not configured'}`);
+  console.log(`Staging Service Key:  ${serviceRoleKey ? 'configured' : 'not configured'}`);
   console.log('═══════════════════════════════════════════════════════════\n');
 
   // 1. Validate environment & credentials

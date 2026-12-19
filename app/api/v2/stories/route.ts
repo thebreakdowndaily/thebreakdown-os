@@ -4,6 +4,8 @@ import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
 import { STORY_SUMMARY_COLUMNS } from '@/services/repositories/supabase/story';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
 import type { Story } from '@/types/canonical';
 
 export async function GET(request: NextRequest) {
@@ -13,24 +15,30 @@ export async function GET(request: NextRequest) {
     const pageSize = Math.min(Math.max(1, parseInt(searchParams.get('pageSize') || '20', 10) || 20), 100);
     const search = searchParams.get('search') || '';
     const category = searchParams.get('category') || '';
-    let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
 
-    if (search) query = query.or(`title.ilike.%${search}%,summary.ilike.%${search}%`);
-    if (category) query = query.eq('category', category);
+    const { data, count } = await withSupabaseBreaker(async () => {
+      let query = db().from('stories').select(STORY_SUMMARY_COLUMNS, { count: 'exact' });
 
-    // This unauthenticated GET is a public discovery surface. Enforce the
-    // canonical visibility boundary in the query as defense in depth to RLS.
-    query = query
-      .eq('status', 'published')
-      .eq('is_test_artifact', false)
-      .lte('published_at', new Date().toISOString());
+      if (search) query = query.or(`title.ilike.%${search}%,summary.ilike.%${search}%`);
+      if (category) query = query.eq('category', category);
 
-    const { data, count, error } = await query
-      .order('published_at', { ascending: false })
-      .range((page - 1) * pageSize, page * pageSize - 1);
+      // This unauthenticated GET is a public discovery surface. Enforce the
+      // canonical visibility boundary in the query as defense in depth to RLS.
+      query = query
+        .eq('status', 'published')
+        .eq('is_test_artifact', false)
+        .lte('published_at', new Date().toISOString());
 
-    if (error) throw error;
-    return list(data || [], count || 0, page, pageSize);
+      const res = await query
+        .order('published_at', { ascending: false })
+        .range((page - 1) * pageSize, page * pageSize - 1);
+
+      if (res.error) throw res.error;
+      return res;
+    });
+
+    const response = list(data || [], count || 0, page, pageSize);
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !search });
   } catch (e) { return serverError(e); }
 }
 

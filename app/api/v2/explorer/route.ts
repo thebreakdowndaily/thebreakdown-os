@@ -1,5 +1,6 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/services/bootstrap';
+import { PRIVATE_NO_STORE_HEADER } from '@/lib/infrastructure/cache-policy';
 import { KnowledgeExplorerResultItem, ExplorerSearchResponse, DiscoveryMode, ExplorerResultType, ClaimResult, SourceResult, EvidenceResult } from '@/types/explorer';
 import type { Story, Claim, Source, StoryBlock } from '@/types/canonical';
 
@@ -8,8 +9,8 @@ export async function GET(req: NextRequest) {
   const q = (url.searchParams.get('q') || '').toLowerCase();
   const mode = (url.searchParams.get('mode') || 'all') as DiscoveryMode;
   const typeFilter = (url.searchParams.get('type') || '') as ExplorerResultType | '';
-  const page = parseInt(url.searchParams.get('page') || '1', 10);
-  const pageSize = parseInt(url.searchParams.get('pageSize') || '10', 10);
+  const page = Math.max(1, parseInt(url.searchParams.get('page') || '1', 10) || 1);
+  const pageSize = Math.min(Math.max(1, parseInt(url.searchParams.get('pageSize') || '10', 10) || 10), 100);
 
   if (!q) {
     return NextResponse.json({
@@ -21,10 +22,10 @@ export async function GET(req: NextRequest) {
   const services = await bootstrapServices();
 
   const [storiesRes, topicsRes, entitiesRes, timelinesRes] = await Promise.all([
-    services.stories.getStories({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.topics.getTopics({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.entities.getEntities({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.timelines.getTimelines({ pageSize: 1000 }).catch(() => ({ data: [] }))
+    services.stories.getStories({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.topics.getTopics({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.entities.getEntities({ pageSize: 100 }).catch(() => ({ data: [] })),
+    services.timelines.getTimelines({ pageSize: 100 }).catch(() => ({ data: [] }))
   ]);
 
   const stories = storiesRes.data || [];
@@ -198,15 +199,18 @@ export async function GET(req: NextRequest) {
   const start = (page - 1) * pageSize;
   const paginated = allResults.slice(start, start + pageSize);
 
-  return NextResponse.json({
-    data: paginated,
-    meta: {
-      total,
-      page,
-      pageSize,
-      totalPages,
-      mode,
-      typeCounts
-    }
-  } as ExplorerSearchResponse);
+  return NextResponse.json(
+    {
+      data: paginated,
+      meta: {
+        total,
+        page,
+        pageSize,
+        totalPages,
+        mode,
+        typeCounts
+      }
+    } as ExplorerSearchResponse,
+    { headers: { 'Cache-Control': PRIVATE_NO_STORE_HEADER, Vary: 'Cookie, Authorization, x-api-key' } },
+  );
 }

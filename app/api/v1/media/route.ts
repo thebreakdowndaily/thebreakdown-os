@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseMediaRepository } from '@/services/repositories/supabase/media';
 import type { MediaItem, APIResponse, APIListParams } from '@/types/canonical';
+import { requireApiPermission } from '@/features/auth/require-role';
+import { serverError } from '@/lib/api-v2';
 
 const repo = new SupabaseMediaRepository();
 
@@ -29,26 +31,32 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
-  const body = (await request.json()) as Partial<MediaItem>;
+  try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
+    const body = (await request.json()) as Partial<MediaItem>;
 
-  const now = new Date().toISOString();
-  const item: MediaItem = {
-    id: body.id || crypto.randomUUID(),
-    type: body.type || 'image',
-    src: body.src || '',
-    alt: body.alt || '',
-    caption: body.caption || '',
-    tags: body.tags || [],
-    credit: body.credit || '',
-    width: body.width,
-    height: body.height,
-    fileSize: body.fileSize,
-    version: body.version || 1,
-    createdAt: now,
-    updatedAt: now,
-  };
+    const now = new Date().toISOString();
+    const item: MediaItem = {
+      id: body.id || crypto.randomUUID(),
+      type: body.type || 'image',
+      src: body.src || '',
+      alt: body.alt || '',
+      caption: body.caption || '',
+      tags: body.tags || [],
+      credit: body.credit || '',
+      width: body.width,
+      height: body.height,
+      fileSize: body.fileSize,
+      version: body.version || 1,
+      createdAt: now,
+      updatedAt: now,
+    };
 
-  const saved = await repo.saveMediaItem(item);
-  const res: APIResponse<MediaItem> = { data: saved };
-  return NextResponse.json(res, { status: 201 });
+    const saved = await repo.saveMediaItem(item);
+    const res: APIResponse<MediaItem> = { data: saved };
+    return NextResponse.json(res, { status: 201 });
+  } catch (e) {
+    return serverError(e);
+  }
 }

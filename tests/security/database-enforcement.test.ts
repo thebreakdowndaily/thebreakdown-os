@@ -16,6 +16,7 @@ import * as path from 'path';
 import * as net from 'net';
 import * as os from 'os';
 import type { Client } from 'pg';
+import { computePhase6MachineOutputDigest } from '../../lib/editorial/gsr-governance';
 
 let passed = 0;
 let failed = 0;
@@ -147,10 +148,10 @@ async function runDirectDatabaseTests() {
     console.log('Bootstrapping Supabase-compatible roles & auth stubs...');
     await client.query(BOOTSTRAP_SQL);
 
-    // Apply migrations 001..015
+    // Apply sequential legacy (001..037) + timestamped forward migrations in order
     const migrationsDir = path.join(__dirname, '..', '..', 'supabase', 'migrations');
     const files = fs.readdirSync(migrationsDir)
-      .filter(f => /^\d{3}_.*\.sql$/.test(f))
+      .filter(f => /^\d{3}_.*\.sql$/.test(f) || /^\d{14}_.*\.sql$/.test(f))
       .sort();
 
     console.log(`Applying ${files.length} migrations in sequence...`);
@@ -504,17 +505,28 @@ async function runDirectDatabaseTests() {
     `);
 
     const runIdA = 'aaaa1111-1111-4111-8111-111111111111';
+    // Direct authenticated INSERT on story_production_runs is denied; mutations must flow through service_role RPCs
+    let directAuthInsertDenied = false;
     await client.query('BEGIN');
     await actAs(client, 'authenticated', { sub: writerA });
+    try {
+      await client.query(`
+        INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
+        VALUES ('${runIdA}', 'idem-key-a-direct', 'Direct Denied', 'analysis', 'economy', '${writerA}', 'intake')
+      `);
+    } catch {
+      directAuthInsertDenied = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(directAuthInsertDenied, 'Issue #156 F-03: authenticated caller denied direct INSERT on story_production_runs');
+
     await client.query(`
-      INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage)
-      VALUES ('${runIdA}', 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}', 'awaiting_human_approval')
+      SELECT newsroom.fn_autopilot_claim_or_create_run(
+        '${runIdA}'::uuid, 'idem-key-a', 'Writer A Topic', 'analysis', 'economy', '${writerA}',
+        'awaiting_human_approval', 1, 0, 0, 0, now(), now(), 'autopilot.intake', '${writerA}', '{}'::jsonb
+      )
     `);
-    await client.query(`
-      INSERT INTO newsroom.story_production_audit_events (run_id, event_type, actor_id, from_stage, to_stage, run_version)
-      VALUES ('${runIdA}', 'autopilot.intake', '${writerA}', NULL, 'intake', 1)
-    `);
-    await client.query('COMMIT');
 
     // Writer B cannot read Writer A's run or audit events
     await client.query('BEGIN');
@@ -759,15 +771,28 @@ async function runDirectDatabaseTests() {
             }
             if (fnName === 'fn_autopilot_complete_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::timestamptz) AS res`,
-                [params.p_effect_id, params.p_completed_at],
+                `SELECT ${schemaName}.fn_autopilot_complete_outbox_effect($1::uuid,$2::uuid,$3::timestamptz,$4::integer,$5::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_completed_at,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
             if (fnName === 'fn_autopilot_fail_outbox_effect') {
               const res = await client.query(
-                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2,$3::timestamptz) AS res`,
-                [params.p_effect_id, params.p_error, params.p_now],
+                `SELECT ${schemaName}.fn_autopilot_fail_outbox_effect($1::uuid,$2::uuid,$3,$4::timestamptz,$5::integer,$6::integer) AS res`,
+                [
+                  params.p_effect_id,
+                  params.p_lease_token ?? null,
+                  params.p_error,
+                  params.p_now,
+                  params.p_expected_attempts ?? null,
+                  params.p_expected_generation ?? null,
+                ],
               );
               return { data: res.rows[0]?.res ?? null, error: null };
             }
@@ -1185,12 +1210,32 @@ async function runDirectDatabaseTests() {
       },
       buildPublicationOutboxEffects(pgLeaseRunId, pgStory, editorPrincipal),
     );
-    // Claim with 0-second lease (immediately expired) & simulate crash after eventBus.publish before completeOutboxEffect
+    // Claim with minimum valid 1-second lease anchored 5s in the past (already expired) & simulate crash
     const expiredClaim = await pgAutopilotStore.claimOutboxEffects(pgLeaseRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     assert(expiredClaim.length === 2, 'Issue #156 Outbox Boundary B: claimed both outbox entries before simulated crash');
+    assert(Boolean(expiredClaim[0].leaseToken) && (expiredClaim[0].claimGeneration ?? 0) >= 1, 'Issue #156 F-06: claimed outbox entries carry leaseToken and claimGeneration');
+    // Stale/wrong/missing/expired leaseToken cannot complete a claimed outbox row
+    const staleComplete = await pgAutopilotStore.completeOutboxEffect(
+      expiredClaim[0].id,
+      new Date(),
+      { leaseToken: '00000000-0000-4000-8000-000000000000' },
+    );
+    assert(staleComplete === undefined, 'Issue #156 F-06: mismatched leaseToken rejected by fn_autopilot_complete_outbox_effect');
+    const missingTokenComplete = await pgAutopilotStore.completeOutboxEffect(expiredClaim[0].id, new Date());
+    assert(missingTokenComplete === undefined, 'Issue #156 F-06: missing leaseToken rejected by completeOutboxEffect');
+    const expiredLeaseComplete = await pgAutopilotStore.completeOutboxEffect(
+      expiredClaim[0].id,
+      new Date(),
+      {
+        leaseToken: expiredClaim[0].leaseToken,
+        expectedAttempts: expiredClaim[0].attempts,
+        expectedGeneration: expiredClaim[0].claimGeneration,
+      },
+    );
+    assert(expiredLeaseComplete === undefined, 'Issue #156 F-06: expired lease rejected even with matching leaseToken');
     eventBus.clear();
     let busDeliveries = 0;
     const unsubBus = eventBus.subscribe('story:published', () => { busDeliveries++; });
@@ -1446,7 +1491,7 @@ async function runDirectDatabaseTests() {
       if (firstTime) businessEffects++;
     });
     const claimed1 = await pgAutopilotStore.claimOutboxEffects(restartRunId, {
-      leaseSeconds: 0,
+      leaseSeconds: 1,
       now: new Date(Date.now() - 5000),
     });
     const ev1 = claimed1.find((e) => e.effectType === 'event_bus_story_published')!;
@@ -1550,7 +1595,11 @@ async function runDirectDatabaseTests() {
       `Issue #156 Ops Concurrency: concurrent batch claims yielded exactly 1 owner (${cA.length} + ${cB.length})`,
     );
     const dlqEntry = cA[0] ?? cB[0];
-    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1');
+    await restartedPgStore3.failOutboxEffect(dlqEntry.id, 'err-1', undefined, {
+      leaseToken: dlqEntry.leaseToken,
+      expectedAttempts: dlqEntry.attempts,
+      expectedGeneration: dlqEntry.claimGeneration,
+    });
 
     // Exhaust remaining 4 attempts (total 5) -> transitions to dead_letter + audit event
     for (let attempt = 2; attempt <= 5; attempt++) {
@@ -1786,6 +1835,30 @@ async function runDirectDatabaseTests() {
     );
     await client.query('ROLLBACK');
 
+    // Managing editor cannot self-approve their own active reviewer profile at the DB level
+    let rlsBlockedSelfActiveProfile = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_reviewer_profiles
+           (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
+         VALUES ($1, 'Self-Approved Managing Editor', 'editor', 'active', $1, now())`,
+        [gsrEditorId]
+      );
+    } catch {
+      rlsBlockedSelfActiveProfile = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(
+      rlsBlockedSelfActiveProfile,
+      'Issue #181 DB Constraint/RLS: managing editor cannot self-approve active reviewer profile',
+    );
+
     // Managing editor creates active profile & assignment
     const profInsert = await client.query(
       `INSERT INTO newsroom.gsr_reviewer_profiles (user_id, display_name, profile_type, verification_state, approved_by_user_id, approved_at)
@@ -1864,6 +1937,17 @@ async function runDirectDatabaseTests() {
     }
     assert(imposterBlocked, 'Issue #181 DB RLS: imposter cannot insert event for another reviewer assignment');
 
+    const phase1PassCriteria = JSON.stringify([
+      { id: '1.1', passed: true },
+      { id: '1.2', passed: true },
+      { id: '1.3', passed: true },
+      { id: '1.4', passed: true },
+      { id: '1.5', passed: true },
+      { id: '1.6', passed: true },
+      { id: '1.7', passed: true },
+      { id: '1.8', passed: true },
+    ]);
+
     // Assigned reviewer submits event; trigger overrides any spoofed fingerprint/user
     let reviewerEventId = '';
     await client.query('BEGIN');
@@ -1872,10 +1956,10 @@ async function runDirectDatabaseTests() {
       JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
     ]);
     const evRes = await client.query(
-      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, conflict_of_interest_declared)
-       VALUES ($1, $2, 1, $3, $4, 'external_expert', 'spoofed-fp', 99, 'pass', false)
+      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, conflict_of_interest_declared)
+       VALUES ($1, $2, 1, $3, $4, 'external_expert', 'spoofed-fp', 99, 'pass', $5::jsonb, false)
        RETURNING id, content_fingerprint, reviewed_version, reviewer_user_id`,
-      [gsrAssignId, gsrStoryId, gsrImposterId, gsrProfileId]
+      [gsrAssignId, gsrStoryId, gsrImposterId, gsrProfileId, phase1PassCriteria]
     );
     await client.query('COMMIT');
     reviewerEventId = evRes.rows[0].id;
@@ -1900,6 +1984,1221 @@ async function runDirectDatabaseTests() {
       deleteBlocked = true;
     }
     assert(updateBlocked && deleteBlocked, 'Issue #181 DB Trigger: gsr_review_events is strictly append-only (UPDATE & DELETE blocked)');
+
+    // ─────────────────────────────────────────────────────────────────
+    // Second Pass GSR & Scheduler DB Tests (COI, Concurrency, Phase 6, Atomic Publish)
+    // ─────────────────────────────────────────────────────────────────
+    const directAssignCheck = await client.query(
+      `SELECT status FROM newsroom.gsr_review_assignments WHERE id = $1`,
+      [gsrAssignId],
+    );
+    assert(
+      directAssignCheck.rows[0]?.status === 'completed',
+      'Issue #181 DB Trigger: direct PostgREST event INSERT atomically transitions assignment to completed',
+    );
+
+    // Second terminal direct PostgREST INSERT on completed assignment is blocked
+    let secondDirectInsertBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, conflict_of_interest_declared)
+         VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-v1-sha256', 1, 'pass', $5::jsonb, false)`,
+        [gsrAssignId, gsrStoryId, gsrReviewerId, gsrProfileId, phase1PassCriteria],
+      );
+    } catch {
+      secondDirectInsertBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(
+      secondDirectInsertBlocked,
+      'Issue #181 DB Trigger/Index: second terminal direct INSERT on same assignment is rejected',
+    );
+
+    // Real two-connection concurrency test on newsroom.fn_gsr_submit_review_decision + idempotent retry
+    const concAssign = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-conc-sha256', 1, 'assigned')
+         RETURNING id`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    const c1 = pg.getPgClient();
+    const c2 = pg.getPgClient();
+    await c1.connect();
+    await c2.connect();
+    try {
+      const submitAtomic = async (conn: InstanceType<typeof Client>, idemKey: string) => {
+        await conn.query('BEGIN');
+        try {
+          await conn.query(`SET LOCAL ROLE authenticated`);
+          await conn.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+            JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+          ]);
+          const res = await conn.query(
+            `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $4::jsonb, 'Concurrent check', false, $2, $3::uuid, 'fp-conc-sha256') AS result`,
+            [concAssign, idemKey, gsrStoryId, phase1PassCriteria],
+          );
+          await conn.query('COMMIT');
+          return res.rows[0].result;
+        } catch (err) {
+          await conn.query('ROLLBACK');
+          throw err;
+        }
+      };
+
+      const [r1, r2] = await Promise.allSettled([
+        submitAtomic(c1, 'idem-pg-race-1'),
+        submitAtomic(c2, 'idem-pg-race-2'),
+      ]);
+      const won = r1.status === 'fulfilled' ? r1.value : (r2.status === 'fulfilled' ? r2.value : null);
+      const lost = r1.status === 'rejected' ? r1.reason : (r2.status === 'rejected' ? r2.reason : null);
+      const concEventCnt = (
+        await client.query(`SELECT count(*)::int AS cnt FROM newsroom.gsr_review_events WHERE assignment_id = $1`, [concAssign])
+      ).rows[0].cnt;
+      assert(
+        Boolean(won) && Boolean(lost) && concEventCnt === 1 && won.assignment_status === 'completed',
+        `Issue #181 DB Concurrency: 2 parallel fn_gsr_submit_review_decision calls yielded 1 winner + 1 rejection (events=${concEventCnt})`,
+      );
+
+      // Idempotent retry AFTER assignment transitioned to 'completed' returns original event cleanly
+      const winnerKey = r1.status === 'fulfilled' ? 'idem-pg-race-1' : 'idem-pg-race-2';
+      const retryRes = await submitAtomic(c1, winnerKey);
+      assert(
+        retryRes.idempotent === true && retryRes.event?.id === won.event?.id,
+        'Issue #181 DB RPC: idempotent retry after assignment completion returns existing event',
+      );
+
+      // Mismatched payload with same idempotency_key fails closed
+      let mismatchRejected = false;
+      await c1.query('BEGIN');
+      try {
+        await c1.query(`SET LOCAL ROLE authenticated`);
+        await c1.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+          JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+        ]);
+        await c1.query(
+          `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'fail', '[{"id":"1.1","passed":false,"notes":"flip"}]'::jsonb, 'Flip', false, $2, $3::uuid, 'fp-conc-sha256')`,
+          [concAssign, winnerKey, gsrStoryId],
+        );
+      } catch {
+        mismatchRejected = true;
+      } finally {
+        await c1.query('ROLLBACK');
+      }
+      assert(mismatchRejected, 'Issue #181 DB RPC: idempotency key reuse with mismatched payload fails closed');
+    } finally {
+      await c1.end().catch(() => {});
+      await c2.end().catch(() => {});
+    }
+
+    // COI Event Lifecycle in real PostgreSQL (triggers, constraints, RLS, append-only actions, replacement)
+    const repReviewerId = 'eeeeeeee-5555-4555-8555-555555555555';
+    await client.query(
+      `INSERT INTO auth.users (id, email) VALUES ($1, 'rep-gsr@thebreakdown.in') ON CONFLICT (id) DO NOTHING`,
+      [repReviewerId],
+    );
+    await client.query(
+      `INSERT INTO public.user_roles (user_id, role, status) VALUES ($1, 'researcher', 'active') ON CONFLICT (user_id) DO UPDATE SET role = EXCLUDED.role, status = EXCLUDED.status`,
+      [repReviewerId],
+    );
+    const repProfId = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_reviewer_profiles (user_id, display_name, profile_type, discipline_or_perspective, verification_state, approved_by_user_id, approved_at)
+         VALUES ($1, 'Dr. DB Replacement', 'external_expert', 'Public Law', 'active', $2, now())
+         RETURNING id`,
+        [repReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    const coiAssignId = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-coi-sha256', 1, 'assigned')
+         RETURNING id`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    // COI + 'pass' is blocked by DB constraint/trigger
+    let coiPassBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', '[]'::jsonb, 'COI note', true, 'idem-coi-bad-pass', $2::uuid, 'fp-coi-sha256')`,
+        [coiAssignId, gsrStoryId],
+      );
+    } catch {
+      coiPassBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(coiPassBlocked, 'Issue #181 DB COI: conflicted reviewer cannot submit approving pass');
+
+    // Reviewer discloses COI -> assignment atomically becomes 'revoked'
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+    ]);
+    const coiEventOut = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'revision_required', '[{"id":"1.1","passed":false,"notes":"Recused for advisory role"}]'::jsonb, 'Previously consulted for subject agency', true, 'idem-coi-ok', $2::uuid, 'fp-coi-sha256') AS res`,
+        [coiAssignId, gsrStoryId],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    const coiEventId = coiEventOut.event.id as string;
+    assert(
+      coiEventOut.assignment_status === 'revoked' && coiEventOut.event.conflict_of_interest_declared === true,
+      'Issue #181 DB COI: COI disclosure recorded atomically and assignment revoked',
+    );
+
+    // Ordinary reviewer cannot supersede/revoke COI event via RPC or direct table INSERT
+    let ordinaryAdjBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrImposterId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'superseded', 'Unauthorized attempt', NULL, NULL)`,
+        [coiEventId],
+      );
+    } catch {
+      ordinaryAdjBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(ordinaryAdjBlocked, 'Issue #181 DB COI: ordinary reviewer denied fn_gsr_adjudicate_review_event');
+
+    let ordinaryActionInsertBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_event_actions (target_event_id, story_id, phase_id, assignment_id, action_kind, actor_user_id, actor_role, reason)
+         VALUES ($1, $2, 1, $3, 'superseded', $4, 'managing_editor', 'Attempt direct insert')`,
+        [coiEventId, gsrStoryId, coiAssignId, gsrReviewerId],
+      );
+    } catch {
+      ordinaryActionInsertBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(ordinaryActionInsertBlocked, 'Issue #181 DB COI RLS: ordinary/self reviewer cannot insert into gsr_review_event_actions');
+
+    // Replacement independent reviewer completes Phase 1 assignment, then independent managing editor adjudicates COI
+    const repAssignId = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-coi-sha256', 1, 'assigned')
+         RETURNING id`,
+        [gsrStoryId, repProfId, repReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: repReviewerId, role: 'authenticated' }),
+    ]);
+    const repEventOut = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $3::jsonb, 'Independent review complete', false, 'idem-rep-coi-ok', $2::uuid, 'fp-coi-sha256') AS res`,
+        [repAssignId, gsrStoryId, phase1PassCriteria],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    const repEventId = repEventOut.event.id as string;
+
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const adjOut = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'superseded', 'Independent external expert replacement recorded', $2::uuid, 'idem-adj-coi-1') AS res`,
+        [coiEventId, repEventId],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    assert(
+      adjOut.action?.target_event_id === coiEventId &&
+        adjOut.action?.replacement_event_id === repEventId &&
+        adjOut.action?.actor_user_id === gsrEditorId,
+      'Issue #181 DB COI: authorized managing_editor recorded append-only COI adjudication linking independent replacement',
+    );
+
+    let actionImmutable = false;
+    try {
+      await client.query(`UPDATE newsroom.gsr_review_event_actions SET reason = 'mutated' WHERE id = $1`, [adjOut.action.id]);
+    } catch {
+      actionImmutable = true;
+    }
+    assert(actionImmutable, 'Issue #181 DB COI: gsr_review_event_actions is strictly append-only (UPDATE blocked)');
+
+    // Phase 6 DB triggers & RLS checks
+    const phase6RunId = 'ffffffff-6666-4666-8666-666666666666';
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count, created_at, updated_at)
+       VALUES ($1, 'p6-db-test', 'P6 Topic', 'briefing', 'economy', 'user-1', 'awaiting_human_approval', 2, $2, 1, 1, now() - interval '10 minutes', now())`,
+      [phase6RunId, gsrStoryId],
+    );
+
+    let authPhase6Denied = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 2, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('a', 64), true, '{}'::jsonb)`,
+        [phase6RunId, gsrStoryId],
+      );
+    } catch {
+      authPhase6Denied = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(authPhase6Denied, 'Issue #181 DB Phase 6: authenticated caller denied direct INSERT into gsr_phase6_machine_evidence');
+
+    let badVersionPhase6Blocked = false;
+    try {
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 99, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('a', 64), true, '{}'::jsonb)`,
+        [phase6RunId, gsrStoryId],
+      );
+    } catch {
+      badVersionPhase6Blocked = true;
+    }
+    assert(badVersionPhase6Blocked, 'Issue #181 DB Phase 6 Trigger: production_run_version mismatch rejected');
+
+    let badStoryVersionPhase6Blocked = false;
+    try {
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+         VALUES ($1, 2, $2, 99, 'fp-p6', 'phase6-density-v2', now(), repeat('a', 64), true, '{}'::jsonb)`,
+        [phase6RunId, gsrStoryId],
+      );
+    } catch {
+      badStoryVersionPhase6Blocked = true;
+    }
+    assert(badStoryVersionPhase6Blocked, 'Issue #181 DB Phase 6 Trigger: public.stories.version mismatch rejected');
+
+    const validPhase6Row = await client.query(
+      `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+       VALUES ($1, 2, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('a', 64), true, '{"claimsCount":1}'::jsonb)
+       RETURNING id, execution_source`,
+      [phase6RunId, gsrStoryId],
+    );
+    assert(validPhase6Row.rows[0]?.execution_source === 'server_machine_execution', 'Issue #181 DB Phase 6: trusted service_role insert bound to real run & story versions succeeds');
+
+    // Atomic Scheduler Publication RPC fencing in real PostgreSQL
+    const schedAuthDenied = await (async () => {
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(
+          `SELECT public.fn_publish_scheduled_story_fenced('00000000-0000-4000-8000-000000000001'::uuid, $1::uuid, '__claim:none', 1)`,
+          [gsrStoryId],
+        );
+        return false;
+      } catch {
+        return true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    })();
+    assert(schedAuthDenied, 'Scheduler RPC: authenticated caller denied EXECUTE on fn_publish_scheduled_story_fenced');
+
+    const fenceStoryId = '77777777-7777-4777-8777-777777777777';
+    const fenceSchedId = '88888888-8888-4888-8888-888888888888';
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status, claims)
+       VALUES ($1, 'Atomic Scheduler DB Story', 'atomic-sched-db-story', 'Summary', 'scheduled', '[{"id":"c1","claim":"Verified","archiveId":"arch-pg-1"}]'::jsonb)`,
+      [fenceStoryId],
+    );
+    // Worker A holds active claim __claim:pg-a; Worker B reclaims __claim:pg-b
+    await client.query(
+      `INSERT INTO public.editorial_schedule (id, story_id, slot_date, slot_position, status, block_reason)
+       VALUES ($1, $2, '2026-12-18', 1, 'in_progress', '__claim:pg-b')`,
+      [fenceSchedId, fenceStoryId],
+    );
+
+    const staleAttempt = (
+      await client.query(
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-a', 1, now()) AS res`,
+        [fenceSchedId, fenceStoryId],
+      )
+    ).rows[0].res;
+    const afterStaleStory = await client.query(`SELECT status FROM public.stories WHERE id = $1`, [fenceStoryId]);
+    assert(
+      staleAttempt.published === false &&
+        staleAttempt.reason === 'claim_ownership_lost' &&
+        afterStaleStory.rows[0]?.status === 'scheduled',
+      'Scheduler RPC: stale Worker A claim rejected atomically without publishing story',
+    );
+
+    const validAttempt = (
+      await client.query(
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-b', 1, now()) AS res`,
+        [fenceSchedId, fenceStoryId],
+      )
+    ).rows[0].res;
+    const afterValidStory = await client.query(`SELECT status, version FROM public.stories WHERE id = $1`, [fenceStoryId]);
+    const afterValidSched = await client.query(`SELECT status, block_reason FROM public.editorial_schedule WHERE id = $1`, [fenceSchedId]);
+    assert(
+      validAttempt.published === true &&
+        afterValidStory.rows[0]?.status === 'published' &&
+        afterValidSched.rows[0]?.status === 'published' &&
+        afterValidSched.rows[0]?.block_reason === null,
+      'Scheduler RPC: active Worker B claim atomically publishes story and finalizes schedule entry',
+    );
+
+    // ─────────────────────────────────────────────────────────────────
+    // Third-Pass Hardening PostgreSQL Concurrency & History Tests
+    // ─────────────────────────────────────────────────────────────────
+
+    // 1. Scheduler story-version concurrency race across two real PG connections:
+    // Worker A evaluates story at version 1 and pauses -> Transaction B edits story (version bumps to 2) -> Worker A resumes & MUST be rejected
+    const verStoryId = '77777777-7777-4777-8777-777777777778';
+    const verSchedId = '88888888-8888-4888-8888-888888888889';
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status, claims, content_fingerprint)
+       VALUES ($1, 'Original Evaluated Title', 'sched-ver-race-story', 'Original summary', 'scheduled', '[{"id":"c1","claim":"Verified","archiveId":"arch-ver-1"}]'::jsonb, 'fp-v1-original')`,
+      [verStoryId],
+    );
+    await client.query(
+      `INSERT INTO public.editorial_schedule (id, story_id, slot_date, slot_position, status, block_reason)
+       VALUES ($1, $2, '2026-12-18', 2, 'in_progress', '__claim:worker-a-ver')`,
+      [verSchedId, verStoryId],
+    );
+
+    const conn2 = pg.getPgClient();
+    await conn2.connect();
+    try {
+      await conn2.query(
+        `UPDATE public.stories SET title = 'Edited Mid-Flight Title', content_fingerprint = 'fp-v2-edited' WHERE id = $1`,
+        [verStoryId],
+      );
+    } finally {
+      await conn2.end().catch(() => {});
+    }
+    const postEditRow = (
+      await client.query(`SELECT version, status, gold_standard_audit, content_fingerprint FROM public.stories WHERE id = $1`, [verStoryId])
+    ).rows[0];
+    assert(postEditRow.version === 2, 'Scheduler Version Race: bump_story_version incremented stories.version to 2');
+
+    const staleVersionPublish = (
+      await client.query(
+        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:worker-a-ver', 1, now(), NULL, '{"contentFingerprint":"fp-v1-original"}'::jsonb, 'fp-v1-original') AS res`,
+        [verSchedId, verStoryId],
+      )
+    ).rows[0].res;
+    const afterStaleVerStory = (
+      await client.query(`SELECT version, status, gold_standard_audit, content_fingerprint FROM public.stories WHERE id = $1`, [verStoryId])
+    ).rows[0];
+    assert(
+      staleVersionPublish.published === false &&
+        staleVersionPublish.reason === 'story_version_mismatch' &&
+        staleVersionPublish.expected_version === 1 &&
+        staleVersionPublish.actual_version === 2 &&
+        afterStaleVerStory.status === 'scheduled' &&
+        afterStaleVerStory.gold_standard_audit === null &&
+        afterStaleVerStory.content_fingerprint === 'fp-v2-edited',
+      'Scheduler Version Race: stale Worker A decision rejected (story_version_mismatch) without publishing or copying old audit onto edited story',
+    );
+
+    // 2. Autopilot SQL publication fencing (fn_autopilot_claim_publish_run & fn_autopilot_publish_story_fenced)
+    const apFenceStoryId = '77777777-7777-4777-8777-777777777779';
+    const apFenceRunId = '99999999-9999-4999-8999-999999999991';
+    const apAuthDenied = await (async () => {
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid)`,
+          [apFenceRunId],
+        );
+        return false;
+      } catch {
+        return true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    })();
+    assert(apAuthDenied, 'Autopilot Publish RPC: authenticated caller denied EXECUTE on fn_autopilot_claim_publish_run');
+
+    await client.query(
+      `INSERT INTO public.stories (id, title, slug, summary, status, claims, content_fingerprint)
+       VALUES ($1, 'Autopilot Fenced PG Story', 'autopilot-fenced-pg-story', 'Summary', 'review', '[{"id":"c1","claim":"Verified","archiveId":"arch-ap-1"}]'::jsonb, 'fp-ap-v1')`,
+      [apFenceStoryId],
+    );
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count)
+       VALUES ($1, 'ap-fence-pg-key', 'Autopilot PG Topic', 'briefing', 'economy', $2, 'awaiting_human_approval', 4, $3, 1, 1)`,
+      [apFenceRunId, gsrEditorId, apFenceStoryId],
+    );
+
+    const claimT0 = '2026-12-18T10:00:00.000Z';
+    const apClaimA = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 4, NULL, 30, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, claimT0],
+      )
+    ).rows[0].res;
+    assert(apClaimA.claimed === true && Boolean(apClaimA.claim_token), 'Autopilot Publish RPC: Worker A claimed publish lease');
+
+    // Concurrent Worker B before lease expiry is blocked
+    const apClaimBActive = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, NULL, NULL, 60, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, '2026-12-18T10:00:10.000Z'],
+      )
+    ).rows[0].res;
+    assert(apClaimBActive.claimed === false && apClaimBActive.reason === 'active_publish_claim_held', 'Autopilot Publish RPC: active unexpired lease blocks concurrent Worker B');
+
+    // After lease expiry (+45s), Worker B acquires a fresh lease token
+    const claimT1 = '2026-12-18T10:00:45.000Z';
+    const apClaimBExpired = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, NULL, NULL, 60, $2, $2, 'approved', $3::timestamptz, 1, '{}'::jsonb, $3::timestamptz) AS res`,
+        [apFenceRunId, gsrEditorId, claimT1],
+      )
+    ).rows[0].res;
+    assert(
+      apClaimBExpired.claimed === true && apClaimBExpired.claim_token !== apClaimA.claim_token,
+      'Autopilot Publish RPC: Worker B reclaims expired lease with new unique claim_token',
+    );
+
+    // Stale Worker A resumes and attempts fn_autopilot_publish_story_fenced -> rejected atomically
+    const apStaleWorkerA = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, NULL, $5::timestamptz) AS res`,
+        [apFenceRunId, apClaimA.run.version, apClaimA.claim_token, apFenceStoryId, claimT1, gsrEditorId],
+      )
+    ).rows[0].res;
+    assert(
+      apStaleWorkerA.published === false && apStaleWorkerA.reason === 'claim_ownership_lost',
+      'Autopilot Publish RPC: stale Worker A rejected with claim_ownership_lost after Worker B takeover',
+    );
+
+    // Worker B publishes cleanly in a single atomic transaction
+    const apValidWorkerB = (
+      await client.query(
+        `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, $7::jsonb, $5::timestamptz) AS res`,
+        [
+          apFenceRunId,
+          apClaimBExpired.run.version,
+          apClaimBExpired.claim_token,
+          apFenceStoryId,
+          claimT1,
+          gsrEditorId,
+          JSON.stringify([
+            {
+              story_id: apFenceStoryId,
+              effect_type: 'isr_revalidate_paths',
+              effect_key: `isr:${apFenceStoryId}:published`,
+              payload: { storyId: apFenceStoryId },
+            },
+          ]),
+        ],
+      )
+    ).rows[0].res;
+    const apFinalStory = (await client.query(`SELECT status, version FROM public.stories WHERE id = $1`, [apFenceStoryId])).rows[0];
+    const apFinalRun = (await client.query(`SELECT stage, publish_claim_token FROM newsroom.story_production_runs WHERE id = $1`, [apFenceRunId])).rows[0];
+    assert(
+      apValidWorkerB.published === true &&
+        apFinalStory.status === 'published' &&
+        apFinalRun.stage === 'published' &&
+        apFinalRun.publish_claim_token === null,
+      'Autopilot Publish RPC: active Worker B atomically publishes story, transitions run to published, and clears claim token',
+    );
+
+    // 3. Adjudication 5-field idempotency conflict in real PostgreSQL
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+    ]);
+    const adjRetryOk = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'superseded', 'Independent external expert replacement recorded', $2::uuid, 'idem-adj-coi-1') AS res`,
+        [coiEventId, repEventId],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    assert(adjRetryOk.idempotent === true, 'Issue #181 DB Adjudication: exact 5-field retry returns idempotent=true');
+
+    let adjMismatchBlocked = false;
+    await client.query('BEGIN');
+    try {
+      await client.query(`SET LOCAL ROLE authenticated`);
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+        JSON.stringify({ sub: gsrEditorId, role: 'authenticated' }),
+      ]);
+      await client.query(
+        `SELECT newsroom.fn_gsr_adjudicate_review_event($1::uuid, 'revoked', 'Independent external expert replacement recorded', $2::uuid, 'idem-adj-coi-1') AS res`,
+        [coiEventId, repEventId],
+      );
+    } catch {
+      adjMismatchBlocked = true;
+    } finally {
+      await client.query('ROLLBACK');
+    }
+    assert(adjMismatchBlocked, 'Issue #181 DB Adjudication: mismatched action_kind with same idempotency_key rejected (23505)');
+
+    // 4. Reviewer discipline_or_perspective snapshot immutability in PostgreSQL
+    const snappedPerspRow = (
+      await client.query(`SELECT discipline_or_perspective FROM newsroom.gsr_review_events WHERE id = $1`, [repEventId])
+    ).rows[0];
+    await client.query(
+      `UPDATE newsroom.gsr_reviewer_profiles SET discipline_or_perspective = 'Mutated Future Discipline' WHERE id = $1`,
+      [repProfId],
+    );
+    const afterProfileEditRow = (
+      await client.query(`SELECT discipline_or_perspective FROM newsroom.gsr_review_events WHERE id = $1`, [repEventId])
+    ).rows[0];
+    assert(
+      snappedPerspRow.discipline_or_perspective === 'Public Law' &&
+        afterProfileEditRow.discipline_or_perspective === 'Public Law',
+      'Issue #181 DB Perspective History: gsr_review_events.discipline_or_perspective stays immutable after profile edit',
+    );
+
+    // ─────────────────────────────────────────────────────────────────
+    // Fourth-Pass PostgreSQL Enforcement Tests (Checklist & Phase 6 Chronology)
+    // ─────────────────────────────────────────────────────────────────
+
+    // 1. DB-enforced canonical checklist validation on BOTH RPC and Direct PostgREST INSERTs
+    const chkAssignId = (
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, 1, $2, $3, $4, 'fp-chk-sha256', 1, 'assigned')
+         RETURNING id`,
+        [gsrStoryId, gsrProfileId, gsrReviewerId, gsrEditorId],
+      )
+    ).rows[0].id as string;
+
+    const assertRpcChecklistRejected = async (
+      label: string,
+      decision: string,
+      criteriaJson: string,
+      coi = false,
+      notes: string | null = 'Notes',
+    ) => {
+      let rejected = false;
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+          JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+        ]);
+        await client.query(
+          `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, $2, $3::jsonb, $4, $5, NULL, $6::uuid, 'fp-chk-sha256')`,
+          [chkAssignId, decision, criteriaJson, notes, coi, gsrStoryId],
+        );
+      } catch {
+        rejected = true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+      const st = (await client.query(`SELECT status FROM newsroom.gsr_review_assignments WHERE id = $1`, [chkAssignId])).rows[0].status;
+      assert(rejected && st === 'assigned', `Fourth Pass DB RPC Checklist: ${label} rejected & assignment remains assigned`);
+    };
+
+    const assertDirectChecklistRejected = async (
+      label: string,
+      decision: string,
+      criteriaJson: string,
+      coi = false,
+      notes: string | null = 'Notes',
+    ) => {
+      let rejected = false;
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE authenticated`);
+        await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+          JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+        ]);
+        await client.query(
+          `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, criteria_responses, notes, conflict_of_interest_declared)
+           VALUES ($1, $2, 1, $3, $4, 'external_expert', 'fp-chk-sha256', 1, $5, $6::jsonb, $7, $8)`,
+          [chkAssignId, gsrStoryId, gsrReviewerId, gsrProfileId, decision, criteriaJson, notes, coi],
+        );
+      } catch {
+        rejected = true;
+      } finally {
+        await client.query('ROLLBACK');
+      }
+      const st = (await client.query(`SELECT status FROM newsroom.gsr_review_assignments WHERE id = $1`, [chkAssignId])).rows[0].status;
+      assert(rejected && st === 'assigned', `Fourth Pass DB Direct INSERT Checklist: ${label} rejected & assignment remains assigned`);
+    };
+
+    const incompleteCriteria = JSON.stringify([{ id: '1.1', passed: true }]);
+    const unknownCriteria = JSON.stringify([
+      ...JSON.parse(phase1PassCriteria).slice(0, 7),
+      { id: '1.99', passed: true },
+    ]);
+    const duplicateCriteria = JSON.stringify([
+      ...JSON.parse(phase1PassCriteria).slice(0, 7),
+      { id: '1.1', passed: true },
+    ]);
+    const negativeWithoutNote = JSON.stringify([{ id: '1.1', passed: false }]);
+    const passWithFailed = JSON.stringify([
+      { id: '1.1', passed: false, notes: 'Failed check' },
+      ...JSON.parse(phase1PassCriteria).slice(1),
+    ]);
+
+    await assertRpcChecklistRejected('missing mandatory criteria on pass', 'pass', incompleteCriteria);
+    await assertRpcChecklistRejected('unknown criterion ID', 'pass', unknownCriteria);
+    await assertRpcChecklistRejected('duplicate criterion ID', 'pass', duplicateCriteria);
+    await assertRpcChecklistRejected('negative response without notes', 'fail', negativeWithoutNote);
+    await assertRpcChecklistRejected('pass containing failed criterion', 'pass', passWithFailed);
+    await assertRpcChecklistRejected('COI with pass decision', 'pass', phase1PassCriteria, true, 'COI');
+
+    await assertDirectChecklistRejected('missing mandatory criteria on pass', 'pass', incompleteCriteria);
+    await assertDirectChecklistRejected('unknown criterion ID', 'pass', unknownCriteria);
+    await assertDirectChecklistRejected('duplicate criterion ID', 'pass', duplicateCriteria);
+    await assertDirectChecklistRejected('negative response without notes', 'fail', negativeWithoutNote);
+    await assertDirectChecklistRejected('pass containing failed criterion', 'pass', passWithFailed);
+    await assertDirectChecklistRejected('COI with pass decision', 'pass', phase1PassCriteria, true, 'COI');
+
+    // Valid complete submission on the unconsumed assignment succeeds
+    await client.query('BEGIN');
+    await client.query(`SET LOCAL ROLE authenticated`);
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [
+      JSON.stringify({ sub: gsrReviewerId, role: 'authenticated' }),
+    ]);
+    const chkValidRes = (
+      await client.query(
+        `SELECT newsroom.fn_gsr_submit_review_decision($1::uuid, 'pass', $3::jsonb, 'All 8 criteria checked', false, 'idem-chk-valid-ok', $2::uuid, 'fp-chk-sha256') AS res`,
+        [chkAssignId, gsrStoryId, phase1PassCriteria],
+      )
+    ).rows[0].res;
+    await client.query('COMMIT');
+    assert(chkValidRes.assignment_status === 'completed', 'Fourth Pass DB Checklist: valid complete submission completes assignment');
+
+    // 2. Phase 6 evidence chronology & separate audited backfill in PostgreSQL
+    for (const badStage of ['published', 'publishing', 'blocked', 'failed', 'gate_evaluated', 'draft_compiled']) {
+      const badRunId = (
+        await client.query(
+          `INSERT INTO newsroom.story_production_runs (idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, sources_count, claims_count, created_at, updated_at)
+           VALUES ($1, 'Chronology Test', 'briefing', 'economy', 'user-1', $2, 4, $3, 1, 1, now() - interval '5 minutes', now())
+           RETURNING id`,
+          [`p6-chron-${badStage}`, badStage, gsrStoryId],
+        )
+      ).rows[0].id as string;
+
+      let stageBlocked = false;
+      try {
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+           VALUES ($1, 4, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('b', 64), true, '{"claimsCount":1}'::jsonb)`,
+          [badRunId, gsrStoryId],
+        );
+      } catch {
+        stageBlocked = true;
+      }
+      assert(stageBlocked, `Fourth Pass DB Phase 6 Chronology: normal evidence blocked for stage="${badStage}"`);
+
+      if (badStage === 'published') {
+        // Authenticated caller denied backfill RPC
+        let authBackfillDenied = false;
+        await client.query('BEGIN');
+        try {
+          await client.query(`SET LOCAL ROLE authenticated`);
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy backfill reason', 4, 'published', 1, 1)`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          authBackfillDenied = true;
+        } finally {
+          await client.query('ROLLBACK');
+        }
+        assert(authBackfillDenied, 'Fourth Pass DB Phase 6 Backfill: authenticated caller denied EXECUTE on fn_gsr_backfill_phase6_machine_evidence');
+
+        // Mismatched digest metadata rejected by SQL RPC against locked DB rows
+        let mismatchBackfillBlocked = false;
+        try {
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Mismatched metadata attempt', 99, 'published', 1, 1)`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          mismatchBackfillBlocked = true;
+        }
+        assert(mismatchBackfillBlocked, 'Sixth Pass DB Phase 6 Backfill: mismatched p_expected_run_version rejected (23514)');
+
+        // Audited backfill via service_role succeeds and records explicit historical_backfill classification
+        const backfillRow = (
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('c', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Legacy pre-migration run backfill', 4, 'published', 1, 1) AS res`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          )
+        ).rows[0].res;
+        assert(
+          backfillRow.execution_source === 'historical_backfill' &&
+            backfillRow.backfill_reason === 'Legacy pre-migration run backfill' &&
+            backfillRow.run_stage_at_execution === 'published',
+          'Fourth Pass DB Phase 6 Backfill: audited backfill records explicit historical_backfill classification and stage',
+        );
+
+        // Duplicate backfill on same run + story_version cannot rewrite or duplicate existing evidence
+        let dupBackfillBlocked = false;
+        try {
+          await client.query(
+            `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-p6', 'phase6-density-v2', now(), repeat('d', 64), true, '{"claimsCount":1}'::jsonb, '{}'::jsonb, $3::uuid, 'Duplicate attempt', 4, 'published', 1, 1)`,
+            [badRunId, gsrStoryId, gsrEditorId],
+          );
+        } catch {
+          dupBackfillBlocked = true;
+        }
+        assert(dupBackfillBlocked, 'Fourth Pass DB Phase 6 Backfill: duplicate/overwrite backfill rejected (23505)');
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Fifth-Pass PostgreSQL Tests: Phase 6 Evidence Lifecycle & Concurrency
+    // ─────────────────────────────────────────────────────────────────
+    {
+      const lifeStoryId = 'f5555555-5555-4555-8555-555555555501';
+      const lifeRunId = 'f5555555-5555-4555-8555-555555555502';
+      const lifeFp = 'fp-fifth-pass-rev1-sha256';
+      const lifeDigest = 'e'.repeat(64);
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, content_fingerprint)
+         VALUES ($1, 'Fifth Pass Lifecycle Story', 'fifth-pass-lifecycle-story', 'Original editorial summary', 'review', $2)
+         ON CONFLICT (id) DO NOTHING`,
+        [lifeStoryId, lifeFp],
+      );
+
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug)
+         VALUES ($1, 'fifth-pass-topic-a', 'Fifth Pass Lifecycle Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $2, 'fifth-pass-lifecycle-story')
+         ON CONFLICT (id) DO NOTHING`,
+        [lifeRunId, lifeStoryId],
+      );
+
+      // Test A (DB): Valid normal creation in awaiting_human_approval stamps immutable provenance
+      const lifeEvRow = (
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'awaiting_human_approval',
+             $2, 1, 1,
+             $3, 'phase6-density-v2', now(), $4,
+             true, '{"claimsCount":4}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $5
+           )
+           RETURNING run_stage_at_execution, production_run_version, story_version, story_content_revision, execution_source`,
+          [lifeRunId, lifeStoryId, lifeFp, lifeDigest, gsrEditorId],
+        )
+      ).rows[0];
+      assert(
+        lifeEvRow.run_stage_at_execution === 'awaiting_human_approval' &&
+          lifeEvRow.production_run_version === 1 &&
+          lifeEvRow.story_version === 1 &&
+          lifeEvRow.story_content_revision === 1 &&
+          lifeEvRow.execution_source === 'server_machine_execution',
+        'Fifth Pass Test A (DB): normal Phase 6 evidence records awaiting_human_approval provenance and content_revision=1',
+      );
+
+      // Prohibited normal creation claiming published provenance fails CHECK / trigger
+      let fakePublishedStageBlocked = false;
+      try {
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'published',
+             $2, 1, 1,
+             $3, 'phase6-density-v2', now(), $4,
+             true, '{"claimsCount":4}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $5
+           )`,
+          [lifeRunId, lifeStoryId, lifeFp, 'f'.repeat(64), gsrEditorId],
+        );
+      } catch {
+        fakePublishedStageBlocked = true;
+      }
+      assert(
+        fakePublishedStageBlocked,
+        'Fifth Pass Test D (DB): server_machine_execution with run_stage_at_execution=published rejected by DB constraint',
+      );
+
+      // Test B (DB): Publish run & story (run version 1->2->3, story version 1->2) while content_revision stays 1
+      const claimTokenLife = 'f5555555-5555-4555-8555-555555555503';
+      const claimRes = (
+        await client.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, $2::uuid, 60, 'system:autopilot', $3, 'approved', now(), 1) AS res`,
+          [lifeRunId, claimTokenLife, gsrEditorId],
+        )
+      ).rows[0].res;
+      assert(claimRes?.claimed === true && claimRes?.run?.version === 2, 'Fifth Pass Test B (DB): claim transitions run to publishing v2');
+
+      const pubRes = (
+        await client.query(
+          `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, 2, $2::uuid, $3::uuid, 1, $4, now(), $5::uuid, '{"passed":true}'::jsonb) AS res`,
+          [lifeRunId, claimTokenLife, lifeStoryId, lifeFp, gsrEditorId],
+        )
+      ).rows[0].res;
+      assert(pubRes?.published === true, 'Fifth Pass Test B (DB): fenced publication succeeds');
+
+      const storyAfterPub = (
+        await client.query(
+          `SELECT status, version, content_revision, content_fingerprint FROM public.stories WHERE id = $1`,
+          [lifeStoryId],
+        )
+      ).rows[0];
+      const runAfterPub = (
+        await client.query(
+          `SELECT stage, version FROM newsroom.story_production_runs WHERE id = $1`,
+          [lifeRunId],
+        )
+      ).rows[0];
+      const evAfterPub = (
+        await client.query(
+          `SELECT run_stage_at_execution, production_run_version, story_version, story_content_revision
+             FROM newsroom.gsr_phase6_machine_evidence
+            WHERE job_run_id = $1 AND execution_source = 'server_machine_execution'`,
+          [lifeRunId],
+        )
+      ).rows[0];
+      assert(
+        storyAfterPub.status === 'published' &&
+          storyAfterPub.version === 2 &&
+          storyAfterPub.content_revision === 1 &&
+          runAfterPub.stage === 'published' &&
+          runAfterPub.version === 3 &&
+          evAfterPub.run_stage_at_execution === 'awaiting_human_approval' &&
+          evAfterPub.story_content_revision === storyAfterPub.content_revision,
+        'Fifth Pass Test B (DB): publication advances story.version & run.version while content_revision stays 1 and evidence provenance remains intact',
+      );
+
+      // Test C (DB): Material editorial edit increments content_revision (1 -> 2), invalidating rev-1 evidence match
+      await client.query(
+        `UPDATE public.stories SET title = 'Fifth Pass Materially Edited Title' WHERE id = $1`,
+        [lifeStoryId],
+      );
+      const storyAfterEdit = (
+        await client.query(`SELECT version, content_revision FROM public.stories WHERE id = $1`, [lifeStoryId])
+      ).rows[0];
+      assert(
+        storyAfterEdit.version === 3 &&
+          storyAfterEdit.content_revision === 2 &&
+          evAfterPub.story_content_revision !== storyAfterEdit.content_revision,
+        'Fifth Pass Test C (DB): material editorial edit increments content_revision (1 -> 2), breaking rev-1 binding',
+      );
+
+      // Test F (DB Concurrency): Real two-connection serialization between Phase 6 insert (FOR SHARE) and publish claim (FOR UPDATE)
+      const f1StoryId = 'f5555555-5555-4555-8555-555555555511';
+      const f1RunId = 'f5555555-5555-4555-8555-555555555512';
+      const f2StoryId = 'f5555555-5555-4555-8555-555555555521';
+      const f2RunId = 'f5555555-5555-4555-8555-555555555522';
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, content_fingerprint)
+         VALUES ($1, 'Concurrency F1 Story', 'concurrency-f1-story', 'Summary', 'review', 'fp-f1'),
+                ($2, 'Concurrency F2 Story', 'concurrency-f2-story', 'Summary', 'review', 'fp-f2')
+         ON CONFLICT (id) DO NOTHING`,
+        [f1StoryId, f2StoryId],
+      );
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug)
+         VALUES ($1, 'fifth-pass-topic-f1', 'Concurrency F1 Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $3, 'concurrency-f1-story'),
+                ($2, 'fifth-pass-topic-f2', 'Concurrency F2 Topic', 'investigation', 'Policy', 'fifth-pass-tester', 'awaiting_human_approval', 1, $4, 'concurrency-f2-story')
+         ON CONFLICT (id) DO NOTHING`,
+        [f1RunId, f2RunId, f1StoryId, f2StoryId],
+      );
+
+      const concConn1 = pg.getPgClient();
+      const concConn2 = pg.getPgClient();
+      await concConn1.connect();
+      await concConn2.connect();
+      try {
+        // F1: Conn1 claims awaiting_human_approval -> publishing (FOR UPDATE lock held),
+        // Conn2 tries Phase 6 insert concurrently; Conn2 blocks on FOR SHARE, then fails 23514 after Conn1 commits.
+        await concConn1.query('BEGIN');
+        await concConn1.query(
+          `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, 'f5555555-5555-4555-8555-555555555513'::uuid, 60, 'system:autopilot', $2, 'approved', now(), 1)`,
+          [f1RunId, gsrEditorId],
+        );
+
+        let f1InsertSettledEarly = false;
+        let f1InsertRejectedAfterCommit = false;
+        const f1Conn2Promise = concConn2
+          .query(
+            `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+               job_run_id, production_run_version, run_stage_at_execution,
+               story_id, story_version, story_content_revision,
+               content_fingerprint, ruleset_version, executed_at, output_digest,
+               passed, metrics, thresholds, execution_source, recorded_by_user_id
+             ) VALUES (
+               $1, 1, 'awaiting_human_approval',
+               $2, 1, 1,
+               'fp-f1', 'phase6-density-v2', now(), $3,
+               true, '{"claimsCount":1}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $4
+             )`,
+            [f1RunId, f1StoryId, 'a'.repeat(64), gsrEditorId],
+          )
+          .catch(() => {
+            f1InsertRejectedAfterCommit = true;
+          })
+          .finally(() => {
+            f1InsertSettledEarly = true;
+          });
+
+        await new Promise((r) => setTimeout(r, 150));
+        const wasBlockedBeforeCommit = !f1InsertSettledEarly;
+        await concConn1.query('COMMIT');
+        await f1Conn2Promise;
+
+        assert(
+          wasBlockedBeforeCommit && f1InsertRejectedAfterCommit,
+          'Fifth Pass Test F1 (DB Concurrency): Phase 6 insert blocks on FOR SHARE while publish claim commits, then rejects with 23514 on stage=publishing',
+        );
+
+        // F2: Conn1 starts Phase 6 insert (FOR SHARE lock held on awaiting_human_approval),
+        // Conn2 tries claim (FOR UPDATE); Conn2 blocks until Conn1 commits committed evidence, then succeeds cleanly.
+        await concConn1.query('BEGIN');
+        await concConn1.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+             job_run_id, production_run_version, run_stage_at_execution,
+             story_id, story_version, story_content_revision,
+             content_fingerprint, ruleset_version, executed_at, output_digest,
+             passed, metrics, thresholds, execution_source, recorded_by_user_id
+           ) VALUES (
+             $1, 1, 'awaiting_human_approval',
+             $2, 1, 1,
+             'fp-f2', 'phase6-density-v2', now(), $3,
+             true, '{"claimsCount":2}'::jsonb, '{"minClaimsCount":1}'::jsonb, 'server_machine_execution', $4
+           )`,
+          [f2RunId, f2StoryId, 'b'.repeat(64), gsrEditorId],
+        );
+
+        let f2ClaimSettledEarly = false;
+        const f2ClaimPromise = concConn2
+          .query(
+            `SELECT newsroom.fn_autopilot_claim_publish_run($1::uuid, 1, 'f5555555-5555-4555-8555-555555555523'::uuid, 60, 'system:autopilot', $2, 'approved', now(), 1) AS res`,
+            [f2RunId, gsrEditorId],
+          )
+          .finally(() => {
+            f2ClaimSettledEarly = true;
+          });
+
+        await new Promise((r) => setTimeout(r, 150));
+        const claimBlockedBeforeEvidenceCommit = !f2ClaimSettledEarly;
+        await concConn1.query('COMMIT');
+        const f2ClaimOut = (await f2ClaimPromise).rows[0].res;
+        const f2PersistedEvCount = (
+          await client.query(
+            `SELECT COUNT(*)::int AS cnt FROM newsroom.gsr_phase6_machine_evidence WHERE job_run_id = $1 AND execution_source = 'server_machine_execution'`,
+            [f2RunId],
+          )
+        ).rows[0].cnt;
+
+        assert(
+          claimBlockedBeforeEvidenceCommit && f2ClaimOut?.claimed === true && f2PersistedEvCount === 1,
+          'Fifth Pass Test F2 (DB Concurrency): publish claim waits for in-flight Phase 6 evidence commit, leaving evidence intact alongside claimed publishing run',
+        );
+      } finally {
+        await concConn1.query('ROLLBACK').catch(() => {});
+        await concConn1.end().catch(() => {});
+        await concConn2.end().catch(() => {});
+      }
+    }
+
+    // ─────────────────────────────────────────────────────────────────
+    // Sixth-Pass PostgreSQL Tests: Backfill Digest Binding, Legacy Null Constraint & Append-Only
+    // ─────────────────────────────────────────────────────────────────
+    {
+      // Confirm only the single hardened 15-argument backfill RPC signature exists
+      const bfProcs = (
+        await client.query(
+          `SELECT pg_get_function_identity_arguments(p.oid) AS args
+             FROM pg_proc p
+             JOIN pg_namespace n ON n.oid = p.pronamespace
+            WHERE n.nspname = 'newsroom' AND p.proname = 'fn_gsr_backfill_phase6_machine_evidence'`,
+        )
+      ).rows;
+      assert(
+        bfProcs.length === 1 && bfProcs[0].args.includes('p_expected_story_content_revision integer'),
+        'Sixth Pass DB RPC Signature: only hardened 15-arg fn_gsr_backfill_phase6_machine_evidence exists',
+      );
+
+      // Test D (DB Backfill Digest): Run with version=3 & stage='published', story version=2 & content_revision=2
+      const dStoryId = 'f6666666-6666-4666-8666-666666666601';
+      const dRunId = 'f6666666-6666-4666-8666-666666666602';
+      const dExecutedAt = '2026-12-18T10:00:00.123Z';
+      const dMetrics = {
+        blocksCount: 4,
+        claimsCount: 3,
+        verifiedClaimsCount: 3,
+        sourcedClaimsCount: 3,
+        sourcesCount: 2,
+        primarySourcesCount: 1,
+        retractedSourcesCount: 0,
+        narrativeWordCount: 650,
+      };
+      const dThresholds = {
+        minBlocks: 1,
+        minSources: 1,
+        minClaims: 1,
+        requireAllClaimsVerified: true,
+        maxRetractedSources: 0,
+        minNarrativeWords: null,
+        requireClaimSourceLinks: false,
+        sourceDocumentBasis: 'docs/editorial/editorial-constitution.md',
+      };
+      const dReason = 'Reconciling historical published story with DB-bound digest';
+      const dExpectedDigest = computePhase6MachineOutputDigest({
+        executionSource: 'historical_backfill',
+        jobRunId: dRunId,
+        productionRunVersion: 3,
+        runStageAtExecution: 'published',
+        storyId: dStoryId,
+        storyVersion: 2,
+        storyContentRevision: 2,
+        contentFingerprint: 'fp-sixth-backfill-rev2',
+        rulesetVersion: 'phase6-density-v2',
+        executedAt: dExecutedAt,
+        passed: true,
+        metrics: dMetrics,
+        thresholds: dThresholds,
+        recordedByUserId: gsrEditorId,
+        backfillActorUserId: gsrEditorId,
+        backfillReason: dReason,
+      });
+
+      await client.query(
+        `INSERT INTO public.stories (id, title, slug, summary, status, published_at, content_fingerprint)
+         VALUES ($1, 'Sixth Pass Backfill Story', 'sixth-pass-backfill-story', 'Summary', 'published', now(), 'fp-sixth-backfill-rev2')`,
+        [dStoryId],
+      );
+      // Material edit bumps both story version (1 -> 2) and content_revision (1 -> 2)
+      await client.query(
+        `UPDATE public.stories SET title = 'Sixth Pass Backfill Story Edited' WHERE id = $1`,
+        [dStoryId],
+      );
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug, created_at)
+         VALUES ($1, 'sixth-pass-bf-topic', 'Sixth Pass Backfill Topic', 'briefing', 'Policy', 'sixth-pass-tester', 'published', 3, $2, 'sixth-pass-backfill-story', '2026-12-17T00:00:00.000Z')`,
+        [dRunId, dStoryId],
+      );
+
+      // Tampered expected stage fails closed against locked DB row
+      let wrongStageBackfillBlocked = false;
+      try {
+        await client.query(
+          `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'awaiting_human_approval', 2, 2)`,
+          [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
+        );
+      } catch {
+        wrongStageBackfillBlocked = true;
+      }
+      assert(wrongStageBackfillBlocked, 'Sixth Pass Test D (DB): mismatched p_expected_run_stage rejected against locked run row');
+
+      await client.query(
+        `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'published', 2, 2)`,
+        [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
+      );
+
+      const persistedBf = (
+        await client.query(
+          `SELECT id, execution_source, job_run_id, production_run_version, run_stage_at_execution,
+                  story_id, story_version, story_content_revision, content_fingerprint, ruleset_version,
+                  executed_at::text AS pg_raw_executed_at,
+                  to_char(executed_at AT TIME ZONE 'UTC', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+00:00"') AS pg_utc_offset_text,
+                  to_char(executed_at AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+05:30"') AS pg_ist_offset_text,
+                  to_char((executed_at + interval '1 millisecond') AT TIME ZONE 'Asia/Kolkata', 'YYYY-MM-DD"T"HH24:MI:SS.MS"+05:30"') AS pg_tampered_ist_text,
+                  output_digest, passed, metrics, thresholds, recorded_by_user_id,
+                  backfill_actor_user_id, backfill_reason
+             FROM newsroom.gsr_phase6_machine_evidence
+            WHERE job_run_id = $1`,
+          [dRunId],
+        )
+      ).rows[0];
+
+      const makeDigestFromRawTs = (rawExecutedAt: string) =>
+        computePhase6MachineOutputDigest({
+          executionSource: persistedBf.execution_source,
+          jobRunId: persistedBf.job_run_id,
+          productionRunVersion: Number(persistedBf.production_run_version),
+          runStageAtExecution: persistedBf.run_stage_at_execution,
+          storyId: persistedBf.story_id,
+          storyVersion: Number(persistedBf.story_version),
+          storyContentRevision: Number(persistedBf.story_content_revision),
+          contentFingerprint: persistedBf.content_fingerprint,
+          rulesetVersion: persistedBf.ruleset_version,
+          executedAt: rawExecutedAt,
+          passed: Boolean(persistedBf.passed),
+          metrics: persistedBf.metrics,
+          thresholds: persistedBf.thresholds,
+          recordedByUserId: persistedBf.recorded_by_user_id,
+          backfillActorUserId: persistedBf.backfill_actor_user_id,
+          backfillReason: persistedBf.backfill_reason,
+        });
+
+      const recomputedFromUtcPlus00 = makeDigestFromRawTs(persistedBf.pg_utc_offset_text);
+      const recomputedFromIstPlus0530 = makeDigestFromRawTs(persistedBf.pg_ist_offset_text);
+      const recomputedFromPgText = makeDigestFromRawTs(persistedBf.pg_raw_executed_at);
+      const recomputedFromTampered1Ms = makeDigestFromRawTs(persistedBf.pg_tampered_ist_text);
+
+      assert(
+        persistedBf.execution_source === 'historical_backfill' &&
+          persistedBf.production_run_version === 3 &&
+          persistedBf.run_stage_at_execution === 'published' &&
+          persistedBf.story_version === 2 &&
+          persistedBf.story_content_revision === 2 &&
+          persistedBf.output_digest === recomputedFromUtcPlus00 &&
+          persistedBf.output_digest === recomputedFromIstPlus0530 &&
+          persistedBf.output_digest === recomputedFromPgText &&
+          persistedBf.output_digest !== recomputedFromTampered1Ms,
+        'Sixth & Seventh Pass Test D/G (DB): persisted digest matches unmodified Postgres +00:00, +05:30, and ::text formats while rejecting +1ms shift',
+      );
+
+      // Test E (DB): Append-only UPDATE & DELETE blocked on backfill row
+      let bfUpdBlocked = false;
+      let bfDelBlocked = false;
+      try {
+        await client.query(`UPDATE newsroom.gsr_phase6_machine_evidence SET passed = false WHERE id = $1`, [persistedBf.id]);
+      } catch {
+        bfUpdBlocked = true;
+      }
+      try {
+        await client.query(`DELETE FROM newsroom.gsr_phase6_machine_evidence WHERE id = $1`, [persistedBf.id]);
+      } catch {
+        bfDelBlocked = true;
+      }
+      assert(bfUpdBlocked && bfDelBlocked, 'Sixth Pass Test E (DB): UPDATE & DELETE rejected on persisted Phase 6 backfill row');
+    }
 
     // ─────────────────────────────────────────────────────────────────
     // Summary

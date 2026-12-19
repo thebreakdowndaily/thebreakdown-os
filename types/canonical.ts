@@ -141,6 +141,7 @@ export type StorySummary = Omit<
 export interface Story {
   isTestArtifact?: boolean;
   version?: number;
+  contentRevision?: number;
   heroImageAlt?: string;
   heroImageIsDecorative?: boolean;
   id: string;

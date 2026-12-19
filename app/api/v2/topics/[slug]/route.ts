@@ -1,17 +1,20 @@
 import type { NextRequest } from 'next/server';
 import { db, ok, notFound, serverError } from '@/lib/api-v2';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
+import { requireApiPermission } from '@/features/auth/require-role';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { TOPIC_COLUMNS } from '@/services/repositories/supabase/topic';
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
     const { slug } = await context.params;
-    const { data, error } = await db().from('topics').select('*').eq('slug', slug).single();
+    const { data, error } = await db().from('topics').select(TOPIC_COLUMNS).eq('slug', slug).single();
     if (error) throw error;
     if (!data) return notFound('Topic');
-    return ok(data);
+    return applyPublicApiCacheHeaders(request, ok(data));
   } catch (e) { return serverError(e); }
 }
 
@@ -20,6 +23,8 @@ export async function PUT(
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
     const { slug } = await context.params;
     const body = await request.json();
     const { data, error } = await db().from('topics').update(body as import('@/supabase/schema').Database['public']['Tables']['topics']['Update']).eq('slug', slug).select().single();
@@ -31,10 +36,12 @@ export async function PUT(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
   try {
+    const auth = await requireApiPermission('story.delete', request);
+    if ('response' in auth) return auth.response;
     const { slug } = await context.params;
     const { error } = await db().from('topics').delete().eq('slug', slug);
     if (error) throw error;

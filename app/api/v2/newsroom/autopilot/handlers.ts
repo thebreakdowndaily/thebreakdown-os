@@ -13,6 +13,7 @@ import {
 import { RssAdapter } from '@/services/intelligence/research/adapters/rss';
 import type { StoryService } from '@/services/interfaces/story';
 import type { ResearchSourceAdapter } from '@/services/intelligence/research/adapters/interface';
+import type { GsrLedgerRepository } from '@/services/editorial/gsr-ledger.service';
 
 const SubmitTopicSchema = z.object({
   topic: z.string().trim().min(3, 'Topic must be at least 3 characters').max(240),
@@ -25,6 +26,7 @@ export interface AutopilotRouteDeps {
   getStore?: () => TopicAutopilotStore;
   getStoryRepo?: () => Promise<StoryService>;
   getAdapters?: () => ResearchSourceAdapter[];
+  getGsrRepo?: () => GsrLedgerRepository;
 }
 
 export async function handleAutopilotGet(
@@ -113,6 +115,7 @@ export async function handleAutopilotPost(
       adapters,
       storyRepo,
       store,
+      gsrRepo: deps.getGsrRepo ? deps.getGsrRepo() : undefined,
     });
 
     const statusCode = run.attempts === 1 && run.version <= 4 ? 201 : 200;

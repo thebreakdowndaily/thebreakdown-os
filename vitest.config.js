@@ -203,6 +203,12 @@ module.exports = {
       'tests/ai/gemini-provider.test.ts',
       'tests/newsroom/agent-handoffs.test.ts',
       'tests/supabase-egress-optimization.test.ts',
+      'tests/build-static-params.test.ts',
+      'tests/free-tier-resilience.test.ts',
+      'tests/supabase-server-credentials.test.ts',
+      'tests/cloudflare-cache-rules-draft.test.ts',
+      'tests/scheduled-publish-polling-resilience.test.ts',
+      'tests/security/api-rbac-and-feed-resilience.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

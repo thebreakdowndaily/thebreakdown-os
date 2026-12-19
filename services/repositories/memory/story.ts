@@ -4,7 +4,8 @@ import { isPubliclyPublished, storyPublicationContext } from '@/lib/story/public
 import { LEGACY_PUBLIC_SLUGS } from '@/utils/data-layer/store';
 
 import { validateStoryEvidenceCompleteness, PublicationBlockedError, DirectPublicationForbiddenError } from '@/lib/story/evidence-guard';
-import { consumePublicationToken } from '@/lib/editorial/publication-token';
+import { consumePublicationTokenWithContext } from '@/lib/editorial/publication-token';
+import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
 import type { EvidenceVaultService } from '@/services/intelligence/evidence-vault.service';
 
 function toStorySummary(story: Story): StorySummary {
@@ -62,18 +63,47 @@ export class MemoryStoryService implements StoryService {
     return Array.from(this.stories.values()).find(s => s.slug === slug);
   }
 
-  async saveStory(story: Story, options?: { publicationToken?: string }) {
+  async saveStory(
+    story: Story,
+    options?: { publicationToken?: string; expectedVersion?: number; expectedContentFingerprint?: string },
+  ) {
+    let expectedVersion = options?.expectedVersion;
+
     // Repository Publication Guard: Direct saves to 'published' must present a valid server-side publication token
     if (story.status === 'published' || story.publicationStatus === 'published') {
       const token = options?.publicationToken || (story as any)._publicationToken;
-      if (!token || !consumePublicationToken(token, story.id)) {
+      const consumed = token ? consumePublicationTokenWithContext(token, story.id) : { valid: false };
+      if (!consumed.valid) {
         throw new DirectPublicationForbiddenError(
           `Direct saveStory with status='published' is prohibited for story ${story.id}. Publication must proceed via canonical publication contract or publishStory().`
         );
       }
+      expectedVersion = expectedVersion ?? consumed.expectedVersion;
     }
 
-    this.stories.set(story.id, { ...story, updatedAt: new Date().toISOString() });
+    const existing = this.stories.get(story.id);
+    if (
+      (story.status === 'published' || story.publicationStatus === 'published') &&
+      typeof expectedVersion === 'number' &&
+      existing &&
+      (existing.version ?? 1) !== expectedVersion
+    ) {
+      throw new Error(
+        `Publication aborted for story ${story.id}: expected version ${expectedVersion}, actual ${existing.version ?? 1}.`,
+      );
+    }
+
+    const nextContentRevision = existing
+      ? computeStoryContentFingerprint(existing) !== computeStoryContentFingerprint(story)
+        ? (existing.contentRevision ?? 1) + 1
+        : (existing.contentRevision ?? story.contentRevision ?? 1)
+      : (story.contentRevision ?? 1);
+
+    this.stories.set(story.id, {
+      ...story,
+      contentRevision: nextContentRevision,
+      updatedAt: new Date().toISOString(),
+    });
     return this.stories.get(story.id)!;
   }
 
@@ -146,6 +176,19 @@ export class MemoryStoryService implements StoryService {
   async getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>> {
     const res = await this.getPublicStories(params);
     return { data: res.data.map(toStorySummary), meta: res.meta };
+  }
+
+  async getPublicStoryTimelines(
+    params?: APIListParams,
+  ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>> {
+    const res = await this.getPublicStories(params);
+    return {
+      data: res.data.map((s) => ({
+        ...toStorySummary(s),
+        timeline: s.timeline || [],
+      })),
+      meta: res.meta,
+    };
   }
 
   async getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>> {
