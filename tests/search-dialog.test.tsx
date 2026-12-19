@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import { renderToStaticMarkup } from 'react-dom/server';
 import UnifiedSearchDialog from '@/components/search/UnifiedSearchDialog';
+import SearchResultItem from '@/components/search/SearchResultItem';
 
 describe('UnifiedSearchDialog (WEB-004)', () => {
   it('renders nothing when closed', () => {
@@ -25,5 +26,28 @@ describe('UnifiedSearchDialog (WEB-004)', () => {
     expect(html).toContain('Topics');
     expect(html).toContain('Navigate');
     expect(html).toContain('Open');
+  });
+
+  it('renders dataset label and omits literal 0 when evidenceScore is 0', () => {
+    const html = renderToStaticMarkup(
+      <SearchResultItem
+        result={{
+          id: 'ds-gdp-growth',
+          type: 'dataset',
+          title: 'India GDP Growth Rate',
+          description: 'Quarterly GDP series',
+          url: '/datasets/gdp-growth',
+          score: 0,
+          metadata: { evidenceScore: 0 },
+        }}
+        selected={false}
+        onSelect={() => {}}
+      />,
+    );
+
+    expect(html).toContain('Dataset');
+    expect(html).toContain('India GDP Growth Rate');
+    expect(html).not.toContain('0%');
+    expect(html).not.toMatch(/<\/div>0<\/a>/);
   });
 });
