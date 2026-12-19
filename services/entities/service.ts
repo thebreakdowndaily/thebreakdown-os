@@ -32,6 +32,10 @@ export class KnowledgeEntityService implements EntityService {
     return raw.map(e => this.pipeline.execute(e));
   }
 
+  async getEntitySlugsByType(type: EntityKind): Promise<string[]> {
+    return await this.repository.getEntitySlugsByType(type);
+  }
+
   async saveEntity(entity: Entity): Promise<Entity> {
     return await this.repository.save(entity);
   }

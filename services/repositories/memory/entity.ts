@@ -9,17 +9,20 @@ export class MemoryEntityRepository implements RawEntityRepository {
   }
 
   async getEntities(params?: APIListParams): Promise<APIResponse<Entity[]>> {
-    let list = Array.from(this.entities.values());
+    let list = Array.from(this.entities.values()).sort((a, b) => {
+      const byName = a.name.localeCompare(b.name);
+      return byName !== 0 ? byName : a.id.localeCompare(b.id);
+    });
     if (params?.search) {
       const q = params.search.toLowerCase();
       list = list.filter(e => e.name.toLowerCase().includes(q) || e.description.toLowerCase().includes(q));
     }
     const total = list.length;
-    if (params?.page && params?.pageSize) {
-      const start = (params.page - 1) * params.pageSize;
-      list = list.slice(start, start + params.pageSize);
-    }
-    return { data: list, meta: { total, page: params?.page || 1, pageSize: params?.pageSize || list.length } };
+    const page = Math.max(1, params?.page ?? 1);
+    const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
+    const start = (page - 1) * pageSize;
+    list = list.slice(start, start + pageSize);
+    return { data: list, meta: { total, page, pageSize } };
   }
 
   async getEntity(id: string) {
@@ -31,7 +34,19 @@ export class MemoryEntityRepository implements RawEntityRepository {
   }
 
   async getEntitiesByType(type: EntityKind) {
-    return Array.from(this.entities.values()).filter(e => e.type === type);
+    return Array.from(this.entities.values())
+      .filter(e => e.type === type)
+      .sort((a, b) => {
+        const byName = a.name.localeCompare(b.name);
+        return byName !== 0 ? byName : a.id.localeCompare(b.id);
+      });
+  }
+
+  async getEntitySlugsByType(type: EntityKind): Promise<string[]> {
+    return Array.from(this.entities.values())
+      .filter(e => e.type === type && typeof e.slug === 'string' && e.slug.length > 0)
+      .map(e => e.slug)
+      .sort((a, b) => a.localeCompare(b));
   }
 
   async save(entity: Entity) {

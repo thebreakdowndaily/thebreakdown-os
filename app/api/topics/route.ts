@@ -17,7 +17,11 @@ export async function GET(request: NextRequest) {
     search: searchParams.get('search') || undefined,
   };
 
-  const services = bootstrapServices();
+  const services = bootstrapServices({ publicOnly: true });
   const result = await services.topics.getTopics(params);
-  return NextResponse.json(result);
+  return NextResponse.json(result, {
+    headers: {
+      'Cache-Control': 'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+    },
+  });
 }

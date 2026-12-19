@@ -19,5 +19,9 @@ export async function GET(request: NextRequest) {
 
   const services = bootstrapServices({ publicOnly: true });
   const result = await services.stories.getPublicStorySummaries(params);
-  return NextResponse.json(result);
+  return NextResponse.json(result, {
+    headers: {
+      'Cache-Control': 'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+    },
+  });
 }
