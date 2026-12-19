@@ -203,9 +203,15 @@ module.exports = {
       'tests/ai/gemini-provider.test.ts',
       'tests/newsroom/agent-handoffs.test.ts',
       'tests/supabase-egress-optimization.test.ts',
+      'tests/search-dialog.test.tsx',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],
+  },
+  oxc: {
+    jsx: {
+      runtime: 'automatic',
+    },
   },
   resolve: {
     alias: {

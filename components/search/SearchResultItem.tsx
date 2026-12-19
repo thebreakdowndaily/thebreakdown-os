@@ -23,6 +23,7 @@ const typeColors: Record<string, string> = {
   organization: 'bg-purple-500/10 text-purple-400',
   timeline: 'bg-cyan-500/10 text-cyan-400',
   fix: 'bg-green-500/10 text-green-400',
+  dataset: 'bg-amber-500/10 text-amber-400',
   default: 'bg-surface-tertiary text-text-muted',
 };
 
@@ -34,6 +35,7 @@ const typeLabels: Record<string, string> = {
   organization: 'Org',
   timeline: 'Timeline',
   fix: 'The Fix',
+  dataset: 'Dataset',
 };
 
 interface SearchResultItemProps {
@@ -75,7 +77,7 @@ export default function SearchResultItem({ result, selected, onSelect }: SearchR
           <p className="text-xs text-text-muted line-clamp-1 mt-1">{result.description}</p>
         )}
       </div>
-      {result.metadata?.evidenceScore && (
+      {typeof result.metadata?.evidenceScore === 'number' && result.metadata.evidenceScore > 0 && (
         <span className="text-xs font-bold font-mono text-green-500 shrink-0 mt-1">{result.metadata.evidenceScore}%</span>
       )}
     </a>
