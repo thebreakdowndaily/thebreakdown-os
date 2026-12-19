@@ -10,10 +10,16 @@ vi.mock('@/lib/api-v2', () => ({
   db: () => ({ from: mockFrom }),
 }));
 
+const mockExplorerBootstrap = vi.fn();
+vi.mock('@/services/bootstrap', () => ({
+  bootstrapServices: () => mockExplorerBootstrap(),
+}));
+
 import { SupabaseEntityRepository } from '@/services/repositories/supabase/entity';
-import { fetchAllEntitiesPaginated } from '@/services/entities/service';
+import { EntityPaginationIncompleteError, fetchAllEntitiesPaginated } from '@/services/entities/service';
 import { GET as getStoriesRoute } from '@/app/api/stories/route';
 import { GET as getTopicsRoute } from '@/app/api/topics/route';
+import { GET as getExplorerRoute } from '@/app/api/v2/explorer/route';
 
 function makeEntity(id: string, slug: string, name: string, type: Entity['type'] = 'country'): Entity {
   return {
@@ -191,5 +197,79 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
     const all = await fetchAllEntitiesPaginated({ getEntities: (p) => repo.getEntities(p) });
     expect(all).toHaveLength(250);
     expect(new Set(all.map((e) => e.id)).size).toBe(250);
+  });
+
+  it('fetchAllEntitiesPaginated retrieves exactly 2000 entities and rejects 2001 as incomplete', async () => {
+    const makeDataset = (count: number) => {
+      const items: Entity[] = [];
+      for (let i = 0; i < count; i++) {
+        items.push(makeEntity(`e-${String(i).padStart(4, '0')}`, `ent-${i}`, `Entity ${i}`));
+      }
+      return new MemoryEntityRepository(items);
+    };
+
+    const repo2000 = makeDataset(2000);
+    const exact = await fetchAllEntitiesPaginated({ getEntities: (p) => repo2000.getEntities(p) });
+    expect(exact).toHaveLength(2000);
+
+    const repo2001 = makeDataset(2001);
+    await expect(
+      fetchAllEntitiesPaginated({ getEntities: (p) => repo2001.getEntities(p) }),
+    ).rejects.toThrow(EntityPaginationIncompleteError);
+  });
+
+  it('fetchAllEntitiesPaginated propagates database errors and rejects missing or unreliable total metadata', async () => {
+    const dbError = new Error('connection refused');
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async () => {
+          throw dbError;
+        },
+      }),
+    ).rejects.toThrow('connection refused');
+
+    // Missing total metadata when final permitted page is full must fail closed
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async (p) => ({
+          data: Array.from({ length: p?.pageSize ?? 100 }, (_, i) =>
+            makeEntity(`m-${p?.page}-${i}`, `slug-${p?.page}-${i}`, 'Name'),
+          ),
+          meta: { page: p?.page ?? 1, pageSize: p?.pageSize ?? 100 } as unknown as { total: number; page: number; pageSize: number },
+        }),
+      }),
+    ).rejects.toThrow(/no reliable total metadata/);
+
+    // Short page before reported total must fail closed
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async () => ({
+          data: [makeEntity('only-1', 'only-1', 'Only 1')],
+          meta: { total: 500, page: 1, pageSize: 100 },
+        }),
+      }),
+    ).rejects.toThrow(/ended prematurely/);
+  });
+
+  it('/api/v2/explorer returns 503 instead of silent empty entity results when pagination is incomplete', async () => {
+    mockExplorerBootstrap.mockResolvedValue({
+      stories: { getStories: async () => ({ data: [], meta: { total: 0, page: 1, pageSize: 100 } }) },
+      topics: { getTopics: async () => ({ data: [], meta: { total: 0, page: 1, pageSize: 100 } }) },
+      timelines: { getTimelines: async () => ({ data: [], meta: { total: 0, page: 1, pageSize: 100 } }) },
+      entities: {
+        getEntities: async (p?: { page?: number; pageSize?: number }) => ({
+          data: Array.from({ length: p?.pageSize ?? 100 }, (_, i) =>
+            makeEntity(`x-${p?.page}-${i}`, `slug-${p?.page}-${i}`, 'India'),
+          ),
+          meta: { total: 2001, page: p?.page ?? 1, pageSize: p?.pageSize ?? 100 },
+        }),
+      },
+    });
+
+    const res = await getExplorerRoute(new NextRequest('https://thebreakdown.in/api/v2/explorer?q=india'));
+    expect(res.status).toBe(503);
+    const json = await res.json();
+    expect(json.code).toBe('ENTITY_PAGINATION_INCOMPLETE');
+    expect(json.error).toContain('2001');
   });
 });

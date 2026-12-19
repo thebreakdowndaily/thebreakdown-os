@@ -49,9 +49,30 @@ export class KnowledgeEntityService implements EntityService {
   }
 }
 
+export class EntityPaginationIncompleteError extends Error {
+  readonly code = 'ENTITY_PAGINATION_INCOMPLETE';
+  readonly collected: number;
+  readonly reportedTotal?: number;
+  readonly maxPages: number;
+  readonly pageSize: number;
+
+  constructor(
+    message: string,
+    details: { collected: number; reportedTotal?: number; maxPages: number; pageSize: number },
+  ) {
+    super(message);
+    this.name = 'EntityPaginationIncompleteError';
+    this.collected = details.collected;
+    this.reportedTotal = details.reportedTotal;
+    this.maxPages = details.maxPages;
+    this.pageSize = details.pageSize;
+  }
+}
+
 /**
  * Fetches all entities via deterministic bounded pages so callers that require
- * the full entity graph/index do not silently truncate at the default page size.
+ * the full entity graph/index never silently truncate at a page boundary.
+ * Fails closed with EntityPaginationIncompleteError if completeness cannot be proven.
  */
 export async function fetchAllEntitiesPaginated(
   service: Pick<EntityService, 'getEntities'>,
@@ -60,14 +81,44 @@ export async function fetchAllEntitiesPaginated(
   const pageSize = Math.min(Math.max(1, Math.trunc(options?.pageSize ?? 100)), 100);
   const maxPages = Math.min(Math.max(1, Math.trunc(options?.maxPages ?? 20)), 100);
   const collected: EntityBase[] = [];
+  let reportedTotal: number | undefined;
 
   for (let page = 1; page <= maxPages; page++) {
     const res = await service.getEntities({ page, pageSize });
     const rows = res.data || [];
+    const rawTotal = res.meta?.total;
+    if (typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0) {
+      const pageTotal = Math.trunc(rawTotal);
+      reportedTotal = reportedTotal === undefined ? pageTotal : Math.max(reportedTotal, pageTotal);
+    }
+
     collected.push(...rows);
-    const total = res.meta?.total ?? collected.length;
-    if (rows.length === 0 || rows.length < pageSize || collected.length >= total) {
-      break;
+
+    if (rows.length === 0 || rows.length < pageSize) {
+      if (reportedTotal !== undefined && collected.length < reportedTotal) {
+        throw new EntityPaginationIncompleteError(
+          `Entity pagination ended prematurely at page ${page}: collected ${collected.length} of ${reportedTotal} reported entities.`,
+          { collected: collected.length, reportedTotal, maxPages, pageSize },
+        );
+      }
+      return collected;
+    }
+
+    if (reportedTotal !== undefined && collected.length >= reportedTotal) {
+      return collected;
+    }
+
+    if (page === maxPages) {
+      if (reportedTotal === undefined) {
+        throw new EntityPaginationIncompleteError(
+          `Entity pagination reached maxPages=${maxPages} (pageSize=${pageSize}) with a full final page and no reliable total metadata; completeness cannot be verified.`,
+          { collected: collected.length, maxPages, pageSize },
+        );
+      }
+      throw new EntityPaginationIncompleteError(
+        `Entity pagination exceeded maxPages=${maxPages} (pageSize=${pageSize}): collected ${collected.length} of ${reportedTotal} reported entities.`,
+        { collected: collected.length, reportedTotal, maxPages, pageSize },
+      );
     }
   }
 
