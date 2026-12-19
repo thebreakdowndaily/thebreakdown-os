@@ -295,4 +295,50 @@ describe('Deployment Health Verification & Parity Suite', () => {
       }),
     ).rejects.toThrow('malformed or abbreviated SHA');
   });
+
+  it('redacts bypass tokens and surfaces sanitized persistence diagnostics on 503', async () => {
+    const logSpy = vi.spyOn(console, 'log').mockImplementation(() => {});
+    const fetchMock = vi.fn().mockImplementation((url: string) => {
+      if (url.includes('/api/health')) {
+        return Promise.resolve(new Response(JSON.stringify({
+          status: 'unhealthy',
+          commitSha: '9a2e36ac3e600f575126ab781226911be91e3bed',
+          subsystems: { persistence: 'degraded' },
+          persistenceDiagnostics: {
+            category: 'unexpected_status',
+            upstreamStatus: 402,
+            upstreamContentType: 'application/json',
+            upstreamErrorCode: 'EXCEED_EGRESS_QUOTA',
+          },
+        }), {
+          status: 503,
+          headers: {
+            'content-type': 'application/json',
+            'x-vercel-id': 'sin1::iad1::test-id',
+          },
+        }));
+      }
+      return Promise.resolve(new Response('OK', { status: 200 }));
+    });
+
+    vi.stubGlobal('fetch', fetchMock);
+
+    await expect(
+      verifyDeployment({
+        baseUrl: 'https://thebreakdown.in',
+        expectedCommit: '2bcbd88d890f4281cd525680a948726b795102df',
+        maxAttempts: 1,
+        intervalMs: 10,
+        bypassToken: 'zjma_super_secret_token_3cF2',
+        monitoringSecret: 'mon_secret_should_never_log',
+      }),
+    ).rejects.toThrow(/upstream=402.*sb_code=EXCEED_EGRESS_QUOTA/);
+
+    const printed = logSpy.mock.calls.flat().join('\n');
+    expect(printed).toContain('Configured (redacted)');
+    expect(printed).not.toContain('zjma');
+    expect(printed).not.toContain('3cF2');
+    expect(printed).not.toContain('mon_secret_should_never_log');
+    logSpy.mockRestore();
+  });
 });

@@ -17,6 +17,12 @@ export interface HealthResponse {
   commitSha?: string;
   version?: string;
   subsystems?: Record<string, string>;
+  persistenceDiagnostics?: {
+    category: string;
+    upstreamStatus?: number;
+    upstreamContentType?: string;
+    upstreamErrorCode?: string;
+  };
   uptimeSeconds?: number;
 }
 
@@ -38,6 +44,7 @@ export interface VerificationOptions {
   timeoutMs?: number;
   checkCommitParity?: boolean;
   bypassToken?: string;
+  monitoringSecret?: string;
 }
 
 export function parseArgs(args: string[]): VerificationOptions {
@@ -56,6 +63,8 @@ export function parseArgs(args: string[]): VerificationOptions {
       options.intervalMs = parseInt(args[++i], 10) * 1000;
     } else if (arg === '--bypass-token' && args[i + 1]) {
       options.bypassToken = args[++i];
+    } else if (arg === '--monitoring-secret' && args[i + 1]) {
+      options.monitoringSecret = args[++i];
     } else if (arg === '--strict-commit') {
       options.checkCommitParity = true;
     }
@@ -67,9 +76,18 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function maskSecret(val?: string): string {
-  if (!val || val.length < 8) return '****';
-  return `${val.substring(0, 4)}...${val.substring(val.length - 4)}`;
+function sanitizeContentType(raw: string | null): string {
+  if (!raw) return 'none';
+  return raw.split(';', 1)[0]?.trim().toLowerCase() || 'none';
+}
+
+function summarizeNonOkHeaders(res: Response): string {
+  const parts: string[] = [`content-type=${sanitizeContentType(res.headers.get('content-type'))}`];
+  const vercelId = res.headers.get('x-vercel-id');
+  const cfRay = res.headers.get('cf-ray');
+  if (vercelId) parts.push(`x-vercel-id=${vercelId.substring(0, 48)}`);
+  if (cfRay) parts.push(`cf-ray=${cfRay.substring(0, 32)}`);
+  return parts.join(', ');
 }
 
 export async function verifyDeployment(opts: VerificationOptions = {}): Promise<{
@@ -88,6 +106,7 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
   const intervalMs = opts.intervalMs || 10000;
   const timeoutMs = opts.timeoutMs || 15000;
   const bypassToken = opts.bypassToken || process.env.VERCEL_PROTECTION_BYPASS || process.env.VERCEL_AUTOMATION_BYPASS_SECRET;
+  const monitoringSecret = opts.monitoringSecret || process.env.HEALTH_CHECK_SECRET;
 
   console.log('═══════════════════════════════════════════════════════════');
   console.log('EDGE DEPLOYMENT HEALTH VERIFICATION');
@@ -95,7 +114,8 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
   console.log(`Expected Commit: ${expectedCommit ? expectedCommit.substring(0, 7) : 'any'}`);
   console.log(`Commit Parity:   ${checkCommitParity ? 'MANDATORY' : 'OPTIONAL'}`);
   console.log(`Max Retries:     ${maxAttempts} (Interval: ${intervalMs / 1000}s)`);
-  console.log(`Bypass Token:    ${bypassToken ? maskSecret(bypassToken) : 'None'}`);
+  console.log(`Bypass Token:    ${bypassToken ? 'Configured (redacted)' : 'None'}`);
+  console.log(`Monitor Secret:  ${monitoringSecret ? 'Configured (redacted)' : 'None'}`);
   console.log('═══════════════════════════════════════════════════════════\n');
 
   const requestHeaders: Record<string, string> = {
@@ -104,6 +124,9 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
   };
   if (bypassToken) {
     requestHeaders['x-vercel-protection-bypass'] = bypassToken;
+  }
+  if (monitoringSecret) {
+    requestHeaders['x-monitoring-secret'] = monitoringSecret;
   }
 
   let currentState: DeploymentHealthState = 'NOT_READY';
@@ -222,7 +245,36 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
         break;
       } else {
         currentState = 'NOT_READY';
-        lastErrorDetail = `Health endpoint returned HTTP ${res.status}`;
+        const headerSummary = summarizeNonOkHeaders(res);
+        let detailSuffix = headerSummary;
+        const ct = sanitizeContentType(res.headers.get('content-type'));
+        if (ct.includes('json')) {
+          try {
+            const errJson = (await res.json()) as Partial<HealthResponse>;
+            const diagParts: string[] = [];
+            if (errJson.commitSha && /^[0-9a-f]{7,40}$/i.test(errJson.commitSha)) {
+              diagParts.push(`commit=${errJson.commitSha.substring(0, 7)}`);
+            }
+            if (errJson.subsystems?.persistence) {
+              diagParts.push(`persistence=${errJson.subsystems.persistence}`);
+            }
+            if (errJson.persistenceDiagnostics?.category) {
+              diagParts.push(`diag=${errJson.persistenceDiagnostics.category}`);
+            }
+            if (typeof errJson.persistenceDiagnostics?.upstreamStatus === 'number') {
+              diagParts.push(`upstream=${errJson.persistenceDiagnostics.upstreamStatus}`);
+            }
+            if (errJson.persistenceDiagnostics?.upstreamErrorCode) {
+              diagParts.push(`sb_code=${errJson.persistenceDiagnostics.upstreamErrorCode}`);
+            }
+            if (diagParts.length > 0) {
+              detailSuffix = `${diagParts.join(', ')}; ${headerSummary}`;
+            }
+          } catch {
+            // ignore malformed JSON body on error responses
+          }
+        }
+        lastErrorDetail = `Health endpoint returned HTTP ${res.status} (${detailSuffix})`;
         console.log(`[Attempt ${attempt}/${maxAttempts}] State: NOT_READY (${lastErrorDetail}). Retrying...`);
       }
     } catch (err: any) {

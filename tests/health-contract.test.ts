@@ -277,6 +277,96 @@ describe('Health Contract & Commit Parity Specification', () => {
         expect.anything(),
       );
     });
+
+    it('6e. Authorized diagnostics report sanitized upstream HTTP status and sb-error-code on 402', async () => {
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret-prod-key-never-expose';
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ message: 'quota exceeded' }), {
+          status: 402,
+          headers: {
+            'content-type': 'application/json; charset=utf-8',
+            'sb-error-code': 'EXCEED_EGRESS_QUOTA',
+          },
+        }),
+      );
+
+      const req = new NextRequest('https://thebreakdown.in/api/health?type=readiness');
+      const res = await healthGet(req);
+      expect(res.status).toBe(503);
+      const data = await res.json();
+      expect(data.status).toBe('unhealthy');
+      expect(data.subsystems?.persistence).toBe('degraded');
+      expect(data.persistenceDiagnostics).toEqual({
+        category: 'unexpected_status',
+        upstreamStatus: 402,
+        upstreamContentType: 'application/json',
+        upstreamErrorCode: 'EXCEED_EGRESS_QUOTA',
+      });
+      expect(JSON.stringify(data)).not.toContain('secret-prod-key-never-expose');
+    });
+
+    it('6f. Unauthenticated production readiness response omits diagnostics on 503', async () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevVitest = process.env.VITEST;
+      (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+      delete process.env.VITEST;
+      process.env.VERCEL_ENV = 'production';
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'secret-prod-key';
+      process.env.HEALTH_CHECK_SECRET = 'monitor-secret';
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response('Payment Required', {
+          status: 402,
+          headers: {
+            'content-type': 'text/plain',
+            'sb-error-code': 'EXCEED_EGRESS_QUOTA',
+          },
+        }),
+      );
+
+      try {
+        const req = new NextRequest('https://thebreakdown.in/api/health?type=readiness');
+        const res = await healthGet(req);
+        expect(res.status).toBe(503);
+        const data = await res.json();
+        expect(data.status).toBe('unhealthy');
+        expect(data.persistenceDiagnostics).toBeUndefined();
+        expect(data.subsystems).toBeUndefined();
+        expect(data.environment).toBeUndefined();
+
+        const authReq = new NextRequest('https://thebreakdown.in/api/health?type=readiness', {
+          headers: { 'x-monitoring-secret': 'monitor-secret' },
+        });
+        const authRes = await healthGet(authReq);
+        expect(authRes.status).toBe(503);
+        const authData = await authRes.json();
+        expect(authData.persistenceDiagnostics).toEqual({
+          category: 'unexpected_status',
+          upstreamStatus: 402,
+          upstreamContentType: 'text/plain',
+          upstreamErrorCode: 'EXCEED_EGRESS_QUOTA',
+        });
+      } finally {
+        (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+        if (prevVitest !== undefined) process.env.VITEST = prevVitest;
+      }
+    });
+
+    it('6g. Timeout errors classify as unavailable/timeout', async () => {
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = 'test-key';
+      const timeoutErr = new Error('The operation was aborted due to timeout');
+      timeoutErr.name = 'TimeoutError';
+      global.fetch = vi.fn().mockRejectedValue(timeoutErr);
+
+      const req = new NextRequest('https://thebreakdown.in/api/health?type=readiness');
+      const res = await healthGet(req);
+      expect(res.status).toBe(503);
+      const data = await res.json();
+      expect(data.subsystems?.persistence).toBe('unavailable');
+      expect(data.persistenceDiagnostics).toEqual({ category: 'timeout' });
+    });
   });
 
   describe('scripts/verify-deployment-health.ts commit parity', () => {
