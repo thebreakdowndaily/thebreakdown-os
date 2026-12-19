@@ -1,68 +1,65 @@
 # Forward Migration Promotion & Recovery Plan (Staging & Production)
 
-**Target Migrations:**
-1. `supabase/migrations/20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` (`22,932` bytes, `sha256: cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e`)
-2. `supabase/migrations/20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` (`13,251` bytes, `sha256: 9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956`)
+**Updated:** 2026-12-18 (Phase 10 Authoritative Remote Reconciliation)  
+**Branch / PR:** `fix/production-closeout-20261216` (`97186190db705e04e32028e87a36ba0c163af712`) / PR #194  
+**Promotion Verdict:** **BLOCKED FOR STAGING PUBLICATION — schema/trigger conflict (`039` + `037_asymmetric_signing` vs. PR #194 fenced RPCs) and `editorial.*` PostgREST exposure must be resolved before Staging live-publish sign-off.**
 
-**Status:** **PENDING OWNER APPROVAL & QUOTA CLEARANCE (`402 exceed_egress_quota`)**  
-Both migrations are non-destructive, idempotent, and verified locally on isolated PostgreSQL 17 across fresh (`001..037+`), Production-like (`001..035`), and Staging-like (`001..036 + 037_auth_hardening + 038_outbox_fencing`) schemas.
+## Ordered Pending Migrations (`6` files)
 
----
+All `6` files pass `scripts/verify-migrations.ts` (`43/43`), `tests/security/database-enforcement.test.ts` (`181/181`), `tests/security/migration-reconciliation.test.ts` (`12/12`), and double-apply PG17 idempotency verification (`7/7`):
 
-## 1. Why `supabase db push` Cannot Be Run Blindly
-
-Running `npx supabase db push --dry-run` against both remotes stops safely with `DbPushMissingLocalError`:
-- **Staging (`lvfovvidtowadmnggzzf`)** contains 27 remote-only ledger entries (`038_autopilot_outbox_fencing` + 26 timestamped entries) not in local `supabase/migrations/`.
-- **Production (`mskyhaunnlwtwvsqcmav`)** records SEC-003 (`034`) and SEC-004/006 (`035`) under `20261213085931`, `20261213090105`, `20261213090153` rather than `034`/`035`.
-
-Blindly repairing or replaying earlier numbered files (`002..029` on staging, `034`/`035` on prod) risks collision or fail-closed rejection (`034` checks that policies are still `{public}`). Instead, promote **only** the two forward timestamped migrations (`20261216161710` and `20261216161804`).
-
----
-
-## 2. Phase 4 Execution Order — Staging (`lvfovvidtowadmnggzzf`)
-
-### Preflight
-1. Confirm quota restriction (`402 exceed_egress_quota`) is cleared on org `pwfzmsccchpaqwwimoih`.
-2. Confirm explicit owner authorization for staging DDL execution.
-3. Capture pre-migration snapshot of `supabase_migrations.schema_migrations`, `newsroom.story_production_*` row counts, and advisor warnings.
-
-### Apply (in order)
-1. Apply `20261216161710_reconcile_autopilot_ledger_and_outbox_fencing` via reviewed `apply_migration`.
-   - Expected effect on Staging: idempotent convergence preserving `story_production_runs`, `story_production_audit_events`, `story_production_outbox` (`lease_token`, `claim_generation`), `story_production_outbox_consumptions`, and all 8 fenced RPCs with zero data loss.
-2. Apply `20261216161804_reconcile_gsr_authenticated_reviewer_ledger` via reviewed `apply_migration`.
-   - Expected effect on Staging: creates `newsroom.gsr_reviewer_profiles`, `newsroom.gsr_review_assignments`, `newsroom.gsr_review_events`, triggers (`fn_gsr_events_immutable`, `fn_gsr_bind_review_event`), self-approval constraint + RLS policies, and least-privilege grants.
-
-### Post-Migration Verification (Staging)
-- Run Supabase `get_advisors` (`security`) and verify no unexpected `SECURITY DEFINER` or permissive RLS grants were added.
-- Run live authenticated Supabase GSR integration checks against `lvfovvidtowadmnggzzf`:
-  - Managing editor registers & approves active reviewer profile; self-approval blocked by DB constraint/RLS.
-  - Ordinary reviewer denied profile creation & assignment creation.
-  - Managing editor creates assignment; only assigned reviewer submits review event; imposter blocked; trigger binds `auth.uid()`, `profile_type`, `content_fingerprint`, `reviewed_version`.
-  - Append-only trigger blocks `UPDATE` & `DELETE` on `gsr_review_events`; idempotency key deduplicates retries.
-  - Profile revocation revokes assignments and blocks publication; content edit invalidates prior quorum; full 7-phase quorum required.
-  - Durable autopilot outbox fencing (`claimOutboxEffects` + `completeOutboxEffect`/`failOutboxEffect` with `leaseToken`) passes while `DRY_RUN=true`.
+| # | Migration File | Bytes | SHA-256 |
+|---|---|---|---|
+| 1 | `20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql` | 22,932 | `cf19d3f9684a091c33f93efed6f76a4d847560311046726a82bc0702533d0c6e` |
+| 2 | `20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql` | 13,251 | `9ec71bca9d26a2a381ede8590a12cb3bc0fc52589d997684c3f10b44927ea956` |
+| 3 | `20261218090000_gsr_ledger_hardening_and_scheduler_publish.sql` | 29,405 | `6a17ed2ca1388e612593179c4f9d4e569dfd9fb95ca7d45e208254e6c0f1efd0` |
+| 4 | `20261218140000_third_pass_publication_fencing_and_gsr_history.sql` | 32,647 | `141313fe4187d170101162f3a9817acc427c3c73fceba01cbcccb313f26b002b` |
+| 5 | `20261218180000_fourth_pass_checklist_phase6_chronology.sql` | 19,894 | `9e937c3c6a1c498b5c206a677d6fc4bf5b510ec6b8a9e78cdf220fa0c9708bc3` |
+| 6 | `20261218210000_fifth_pass_phase6_lifecycle_provenance.sql` | 13,974 | `aeed84a7e8cd26bebfea559201da7f2e35d541fdac416609f8bea60a451e3736` |
 
 ---
 
-## 3. Phase 6 Execution Order — Production (`mskyhaunnlwtwvsqcmav`)
+## 1. Why `supabase db push` Is Prohibited
 
-### Gate Prerequisites (All Mandatory)
-- Staging migrations applied cleanly without data loss.
-- Live authenticated GSR + outbox tests passed on Staging.
-- Owner authorization granted specifically for Production DDL execution.
-- Recent PITR / pg_dump backup verified in Supabase dashboard (`mskyhaunnlwtwvsqcmav`).
+`supabase db push` fails closed (`DbPushMissingLocalError`) because Staging records `27` remote-only ledger entries (`038` + `26` hotfixes) and Production records `034`/`035` under `20261213085931`/`20261213090105`/`20261213090153`. Never run `migration repair` or replay `002`–`029` / `034` / `035`. Promote **only** reviewed forward timestamped migrations in exact chronological order.
 
-### Apply (in order)
-1. Apply `20261216161710_reconcile_autopilot_ledger_and_outbox_fencing` to `mskyhaunnlwtwvsqcmav`.
-   - Expected effect: creates `newsroom.story_production_runs`, `story_production_audit_events`, `story_production_outbox` (with `lease_token`, `claim_generation`), `story_production_outbox_consumptions`, RLS (`authenticated` SELECT-only), and all 8 fenced RPCs (`service_role` only). Zero changes to `public.stories`, `topics`, `fixes`, `entities`, `user_roles`, or existing rows.
-2. Apply `20261216161804_reconcile_gsr_authenticated_reviewer_ledger` to `mskyhaunnlwtwvsqcmav`.
-   - Expected effect: creates `newsroom.gsr_reviewer_profiles`, `newsroom.gsr_review_assignments`, `newsroom.gsr_review_events`, triggers, RLS, grants; hardens `search_path` (`pg_catalog, public, pg_temp`) on `public.fn_claim_due_schedule_entry()` and `public.fn_publish_story_with_audit(uuid)` without altering grants.
+---
 
-### Rollback & Recovery Limitations
-- Additive objects (`newsroom.story_production_*` and `newsroom.gsr_*`) can be dropped cleanly only if no production runs/review events have been written yet; once live audit or review events exist, **never truncate/drop audit ledgers** — fix forward.
-- `search_path` alterations on `fn_claim_due_schedule_entry` / `fn_publish_story_with_audit` can be reverted instantaneously via `ALTER FUNCTION ... SET search_path TO 'public'` if unexpected resolution issues arise.
+## 2. Pre-Staging Blocker Decisions (Owner Decision Required Before Remote DDL)
 
-### Post-Migration Verification (Production)
-- Inspect `newsroom` tables, indexes, triggers, policies, and `pg_proc.proconfig` via read-only SQL.
-- Re-run `get_advisors` (`security`) and compare before/after findings.
-- Run controlled authenticated GSR verification on isolated test user/story records (`DRY_RUN=true`, zero real story publication), cleaning up only mutable test fixtures while leaving zero synthetic public content.
+1. **Resolve Staging `039` / Asymmetric Signing Compatibility:**
+   - **Verified defect:** Applying the `6` forward migrations on Staging succeeds at DDL level, but calling `newsroom.fn_autopilot_publish_story_fenced` or `public.fn_publish_scheduled_story_fenced` raises `ERRCODE 28000` (`trg_stories_b_publication_fence` / `trg_editorial_schedule_publication_fence`) and hits `trg_enforce_publication_authority` + Staging `trg_enforce_story_publication_invariants` (`newsroom.editorial_approvals`).
+   - **Owner choice required before enabling Staging publish verification:**
+     - **Option A (Converge Staging to Canonical PR #194 Publication Model — Recommended if `039`/`037_signing` were abandoned prototype):** Add an explicit, Staging-only (or conditional existence-checked) forward migration retiring/replacing `trg_stories_b_publication_fence`, `trg_editorial_schedule_publication_fence`, `trg_enforce_publication_authority`, and Staging `enforce_story_publication_invariants` with canonical GSR + `027` invariants, preserving historical audit tables read-only.
+     - **Option B (Bridge Fenced RPCs to `039` Executor):** Refactor `fn_autopilot_publish_story_fenced` and `fn_publish_scheduled_story_fenced` to invoke/satisfy `fn_execute_publication` and `publication_security_owner` (requires bringing `039` into canonical repo & Production, which is major scope outside PR #194).
+2. **Close Staging `editorial.*` Public Exposure (Immediate Pre-Promotion Security Fix):**
+   - Revoke `anon`/`authenticated` privileges and drop `public_read_*` policies on `editorial.*` (and remove `editorial`, `audit` from `authenticator` `pgrst.db_schemas` if unused), or scope policies strictly to staff roles, alongside enabling RLS on Staging `newsroom.signing_keys` and `audit.{activity_log, story_versions}`.
+
+---
+
+## 3. Staging Promotion Sequence (`lvfovvidtowadmnggzzf`) — Execute Only After Owner Authorization & Blocker Resolution
+
+1. **Preflight (Read-Only):** Confirm quota headroom on org `pwfzmsccchpaqwwimoih`, verify PITR/snapshot availability, confirm `DRY_RUN=true`, and record baseline row counts (`public.stories = 344`, `newsroom.story_production_* = 0`).
+2. **Security Hygiene & Compatibility Fix (If Option A approved):** Apply reviewed Staging remediation migration removing `editorial.*` public access and reconciling `039`/legacy publish triggers.
+3. **Apply PR #194 Migrations (`1` -> `6`) in Exact Timestamp Order:**
+   `20261216161710` -> `20261216161804` -> `20261218090000` -> `20261218140000` -> `20261218180000` -> `20261218210000`.
+4. **Post-Migration Staging Verification:**
+   - Verify all `5` GSR tables, `fn_gsr_submit_review_decision`, `fn_gsr_adjudicate_review_event`, `fn_gsr_backfill_phase6_machine_evidence`, `fn_publish_scheduled_story_fenced`, `fn_autopilot_claim_publish_run`, `fn_autopilot_publish_story_fenced`, and `stories.content_revision`.
+   - Confirm `anon` receives `0` rows / `401`/`403` on `editorial.*`, `audit.*`, `newsroom.signing_keys`, `newsroom.gsr_*`, and `newsroom.story_production_*`.
+   - Run authenticated GSR quorum, Phase 6 evidence chronology (`awaiting_human_approval` -> `publishing` -> `published`), outbox lease fencing, and **actual Staging publish RPC test** on a dedicated disposable test story (`DRY_RUN=true` on automated scheduler).
+
+---
+
+## 4. Production Promotion Sequence (`mskyhaunnlwtwvsqcmav`) — Execute Only After Clean Staging Verification & Separate Owner Authorization
+
+1. **Mandatory Gate:** All Staging DDL + end-to-end GSR + security advisor + publish RPC checks passed; fresh Production PITR/pg_dump verified; `ENFORCE_AUTHENTICATED_GSR_LEDGER` coordination plan ready.
+2. **Preflight:** Snapshot `mskyhaunnlwtwvsqcmav` (`60` rows in `public.stories`, `45` published, `15` draft, `0` test artifacts).
+3. **Apply PR #194 Migrations (`1` -> `6`) in Exact Timestamp Order:**
+   - Zero `039` conflict on Production (verified: Production lacks `039` and `newsroom.editorial_approvals` invariant check).
+   - Hardens `fn_claim_due_schedule_entry` & `fn_publish_story_with_audit` `search_path` (`pg_catalog, public, pg_temp`), installs all `4` Autopilot tables + `8` fenced RPCs + `2` publish fencing RPCs + all `5` GSR tables/triggers/RPCs + `stories.content_revision`.
+4. **Post-Migration Production Verification:**
+   - Re-verify `get_advisors` (`security`) — confirm zero new `WARN`s beyond existing `current_app_role` and `auth_leaked_password_protection`.
+   - Verify `60` existing stories remain untouched (`content_revision = 1`) and `service_role` outbox/GSR read-write works with zero leaked PII or draft exposure.
+5. **Rollback Rules:**
+   - **Pre-traffic additive rollback only:** Before any live Autopilot runs or GSR review events exist, additive `newsroom.gsr_*` / `newsroom.story_production_*` tables/functions/columns may be dropped only under owner supervision.
+   - **Never truncate or drop append-only ledgers** (`gsr_review_events`, `gsr_review_event_actions`, `gsr_phase6_machine_evidence`, `story_production_audit_events`) once production records exist — always fix forward.
