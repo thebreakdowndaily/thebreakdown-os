@@ -26,6 +26,8 @@ describe('UnifiedSearchDialog (WEB-004)', () => {
     expect(html).toContain('Topics');
     expect(html).toContain('Navigate');
     expect(html).toContain('Open');
+    // Ensure input, filter tabs, and footer cannot vertically collapse inside flex-col dialog
+    expect(html).toContain('shrink-0 bg-surface-secondary/50 overflow-x-auto');
   });
 
   it('renders dataset label and omits literal 0 when evidenceScore is 0', () => {

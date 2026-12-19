@@ -300,7 +300,7 @@ export default function UnifiedSearchDialog({ open, onClose }: UnifiedSearchDial
             className="relative w-full max-w-2xl bg-surface-primary/95 backdrop-blur-xl border border-brand-400/20 rounded-2xl shadow-[0_0_40px_-15px_rgba(212,168,67,0.15)] overflow-hidden max-h-[82vh] flex flex-col"
           >
             {/* Search Input */}
-            <div className="flex items-center gap-2 sm:gap-3 px-4 py-3.5 sm:py-4 border-b border-border bg-transparent">
+            <div className="shrink-0 flex items-center gap-2 sm:gap-3 px-4 py-3.5 sm:py-4 border-b border-border bg-transparent">
               <svg className="w-5 h-5 text-brand-400 shrink-0" fill="none" stroke="currentColor" viewBox="0 0 24 24" aria-hidden="true">
                 <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M21 21l-6-6m2-5a7 7 0 11-14 0 7 7 0 0114 0z" />
               </svg>
@@ -340,7 +340,7 @@ export default function UnifiedSearchDialog({ open, onClose }: UnifiedSearchDial
             </div>
 
             {/* Filter Tabs */}
-            <div className="bg-surface-secondary/50 overflow-x-auto">
+            <div className="shrink-0 bg-surface-secondary/50 overflow-x-auto">
               <FilterTabs active={filter} onChange={setFilter} />
             </div>
 
@@ -391,7 +391,7 @@ export default function UnifiedSearchDialog({ open, onClose }: UnifiedSearchDial
             </div>
 
             {/* Footer hints */}
-            <div className="flex items-center gap-4 sm:gap-6 px-4 sm:px-5 py-3 border-t border-border bg-surface-secondary/30">
+            <div className="shrink-0 flex items-center gap-4 sm:gap-6 px-4 sm:px-5 py-3 border-t border-border bg-surface-secondary/30">
               <span className="text-[9px] text-text-muted flex items-center gap-2 font-bold uppercase tracking-widest">
                 <kbd className="px-1.5 py-0.5 bg-surface-tertiary rounded-sm border border-border font-mono tracking-normal text-text-secondary">↑↓</kbd> Navigate
               </span>
