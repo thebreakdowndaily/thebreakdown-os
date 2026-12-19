@@ -81,43 +81,71 @@ export async function fetchAllEntitiesPaginated(
   const pageSize = Math.min(Math.max(1, Math.trunc(options?.pageSize ?? 100)), 100);
   const maxPages = Math.min(Math.max(1, Math.trunc(options?.maxPages ?? 20)), 100);
   const collected: EntityBase[] = [];
-  let reportedTotal: number | undefined;
+  let expectedTotal: number | undefined;
 
   for (let page = 1; page <= maxPages; page++) {
     const res = await service.getEntities({ page, pageSize });
     const rows = res.data || [];
     const rawTotal = res.meta?.total;
-    if (typeof rawTotal === 'number' && Number.isFinite(rawTotal) && rawTotal >= 0) {
-      const pageTotal = Math.trunc(rawTotal);
-      reportedTotal = reportedTotal === undefined ? pageTotal : Math.max(reportedTotal, pageTotal);
+
+    if (rawTotal !== undefined) {
+      if (typeof rawTotal !== 'number' || !Number.isInteger(rawTotal) || rawTotal < 0) {
+        throw new EntityPaginationIncompleteError(
+          `Entity pagination received invalid total metadata at page ${page}: ${String(rawTotal)}.`,
+          { collected: collected.length + rows.length, maxPages, pageSize },
+        );
+      }
+
+      if (expectedTotal === undefined) {
+        expectedTotal = rawTotal;
+      } else if (rawTotal !== expectedTotal) {
+        throw new EntityPaginationIncompleteError(
+          `Entity pagination total changed across pages at page ${page}: expected ${expectedTotal}, received ${rawTotal}.`,
+          { collected: collected.length + rows.length, reportedTotal: rawTotal, maxPages, pageSize },
+        );
+      }
     }
 
     collected.push(...rows);
 
+    if (rows.length > 0 && expectedTotal === 0) {
+      throw new EntityPaginationIncompleteError(
+        `Entity pagination metadata inconsistency at page ${page}: received ${rows.length} rows with total=0.`,
+        { collected: collected.length, reportedTotal: 0, maxPages, pageSize },
+      );
+    }
+
+    if (expectedTotal !== undefined && collected.length > expectedTotal) {
+      throw new EntityPaginationIncompleteError(
+        `Entity pagination metadata inconsistency at page ${page}: collected ${collected.length} rows, exceeding reported total ${expectedTotal}.`,
+        { collected: collected.length, reportedTotal: expectedTotal, maxPages, pageSize },
+      );
+    }
+
     if (rows.length === 0 || rows.length < pageSize) {
-      if (reportedTotal !== undefined && collected.length < reportedTotal) {
+      if (expectedTotal !== undefined && collected.length !== expectedTotal) {
         throw new EntityPaginationIncompleteError(
-          `Entity pagination ended prematurely at page ${page}: collected ${collected.length} of ${reportedTotal} reported entities.`,
-          { collected: collected.length, reportedTotal, maxPages, pageSize },
+          `Entity pagination ended prematurely at page ${page}: collected ${collected.length} of ${expectedTotal} reported entities.`,
+          { collected: collected.length, reportedTotal: expectedTotal, maxPages, pageSize },
         );
       }
       return collected;
     }
 
-    if (reportedTotal !== undefined && collected.length >= reportedTotal) {
+    if (expectedTotal !== undefined && collected.length === expectedTotal) {
       return collected;
     }
 
     if (page === maxPages) {
-      if (reportedTotal === undefined) {
+      if (expectedTotal === undefined) {
         throw new EntityPaginationIncompleteError(
           `Entity pagination reached maxPages=${maxPages} (pageSize=${pageSize}) with a full final page and no reliable total metadata; completeness cannot be verified.`,
           { collected: collected.length, maxPages, pageSize },
         );
       }
       throw new EntityPaginationIncompleteError(
-        `Entity pagination exceeded maxPages=${maxPages} (pageSize=${pageSize}): collected ${collected.length} of ${reportedTotal} reported entities.`,
-        { collected: collected.length, reportedTotal, maxPages, pageSize },
+        `Entity pagination exceeded maxPages=${maxPages} (pageSize=${pageSize}): collected ${collected.length} of ${expectedTotal} reported entities.`,
+        { collected: collected.length, reportedTotal: expectedTotal, maxPages, pageSize },
       );
     }
   }

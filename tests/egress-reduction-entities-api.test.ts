@@ -272,4 +272,75 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
     expect(json.code).toBe('ENTITY_PAGINATION_INCOMPLETE');
     expect(json.error).toContain('2001');
   });
+
+  it('rejects inconsistent pagination metadata (total=0, total<collected, invalid totals, changing totals)', async () => {
+    const makeRows = (count: number, page = 1) =>
+      Array.from({ length: count }, (_, i) => makeEntity(`r-${page}-${i}`, `slug-${page}-${i}`, 'Entity'));
+
+    // 100 rows with total=0
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async () => ({ data: makeRows(100), meta: { total: 0, page: 1, pageSize: 100 } }),
+      }),
+    ).rejects.toThrow(/total=0/);
+
+    // 100 rows with total=50
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async () => ({ data: makeRows(100), meta: { total: 50, page: 1, pageSize: 100 } }),
+      }),
+    ).rejects.toThrow(/exceeding reported total 50/);
+
+    // Invalid, negative, fractional, non-finite totals
+    for (const badTotal of [-1, Number.NaN, Number.POSITIVE_INFINITY, 1.5]) {
+      await expect(
+        fetchAllEntitiesPaginated({
+          getEntities: async () => ({ data: makeRows(10), meta: { total: badTotal, page: 1, pageSize: 100 } }),
+        }),
+      ).rejects.toThrow(/invalid total metadata/);
+    }
+
+    // Changing total across pages (concurrent insert: 150 -> 151)
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async (p) => ({
+          data: p?.page === 1 ? makeRows(100, 1) : makeRows(51, 2),
+          meta: { total: p?.page === 1 ? 150 : 151, page: p?.page ?? 1, pageSize: 100 },
+        }),
+      }),
+    ).rejects.toThrow(/total changed across pages/);
+
+    // Changing total across pages (concurrent delete: 150 -> 149)
+    await expect(
+      fetchAllEntitiesPaginated({
+        getEntities: async (p) => ({
+          data: p?.page === 1 ? makeRows(100, 1) : makeRows(49, 2),
+          meta: { total: p?.page === 1 ? 150 : 149, page: p?.page ?? 1, pageSize: 100 },
+        }),
+      }),
+    ).rejects.toThrow(/total changed across pages/);
+  });
+
+  it('/api/stories and /api/topics strictly reject partial/invalid pagination query values', async () => {
+    const prevProvider = process.env.DATA_PROVIDER;
+    process.env.DATA_PROVIDER = 'memory';
+    try {
+      for (const bad of ['2.9', '2abc', '-5', '0', 'NaN']) {
+        const sRes = await getStoriesRoute(new NextRequest(`https://thebreakdown.in/api/stories?page=${bad}&pageSize=${bad}`));
+        expect(sRes.status).toBe(200);
+        const sJson = await sRes.json();
+        expect(sJson.meta.page).toBe(1);
+        expect(sJson.meta.pageSize).not.toBe(2);
+
+        const tRes = await getTopicsRoute(new NextRequest(`https://thebreakdown.in/api/topics?page=${bad}&pageSize=${bad}`));
+        expect(tRes.status).toBe(200);
+        const tJson = await tRes.json();
+        expect(tJson.meta.page).toBe(1);
+        expect(tJson.meta.pageSize).not.toBe(2);
+      }
+    } finally {
+      if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
+      else process.env.DATA_PROVIDER = prevProvider;
+    }
+  });
 });
