@@ -37,10 +37,18 @@ export interface KeyNumbersData {
   items: KeyNumberItem[];
 }
 
+export interface ComparisonTableRow {
+  label: string;
+  values: string[];
+}
+
 export interface ComparisonData {
-  metric: string;
-  before: { label: string; value: string };
-  after: { label: string; value: string };
+  metric?: string;
+  before?: { label: string; value: string };
+  after?: { label: string; value: string };
+  title?: string;
+  headers?: string[];
+  rows?: ComparisonTableRow[];
   description?: string;
 }
 
