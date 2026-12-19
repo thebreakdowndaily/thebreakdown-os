@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
@@ -43,6 +44,38 @@ export interface SubsystemStatus {
   editorialState: SubsystemHealthState;
   researchPlatform: SubsystemHealthState;
   persistence: SubsystemHealthState;
+}
+
+export type PersistenceDiagnosticCategory =
+  | 'ok'
+  | 'config_missing'
+  | 'cross_env_blocked'
+  | 'unexpected_status'
+  | 'unexpected_content_type'
+  | 'timeout'
+  | 'network';
+
+export interface PersistenceProbeResult {
+  state: SubsystemHealthState;
+  category: PersistenceDiagnosticCategory;
+  upstreamStatus?: number;
+  upstreamContentType?: string;
+  upstreamErrorCode?: string;
+}
+
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/i;
+
+function sanitizeContentType(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const mediaType = raw.split(';', 1)[0]?.trim().toLowerCase();
+  if (!mediaType || mediaType.length > 80) return undefined;
+  return mediaType;
+}
+
+function sanitizeErrorCode(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return SAFE_ERROR_CODE_RE.test(trimmed) ? trimmed : undefined;
 }
 
 const KNOWN_PROD_SUPABASE_REF = 'mskyhaunnlwtwvsqcmav';
@@ -107,7 +140,7 @@ export function resolveEnvironment(req?: Request): TargetEnvironment {
   return (process.env.NODE_ENV as TargetEnvironment) || 'development';
 }
 
-export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+export async function probePersistenceDiagnostics(req?: Request): Promise<PersistenceProbeResult> {
   const env = resolveEnvironment(req);
   let sbUrl = '';
   let sbKey = '';
@@ -119,12 +152,12 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
     sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
 
     // A staging database cannot satisfy production readiness
     if (isStagingSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { state: 'degraded', category: 'cross_env_blocked' };
     }
   } else if (env === 'staging') {
     // Staging readiness must use only staging configuration.
@@ -139,12 +172,12 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
 
     // A production database cannot satisfy staging readiness
     if (isProdSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { state: 'degraded', category: 'cross_env_blocked' };
     }
   } else {
     // Test or local development
@@ -160,7 +193,7 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
   }
 
@@ -176,20 +209,55 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       signal: AbortSignal.timeout(3000),
     });
 
+    const upstreamContentType = sanitizeContentType(res.headers.get('content-type'));
+    const upstreamErrorCode = sanitizeErrorCode(res.headers.get('sb-error-code'));
+
     // Accept only responses that establish the expected dependency health under the actual configured service contract.
     // HTTP 404 does NOT establish dependency health.
     if (res.status === 200) {
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('json') || contentType.includes('openapi')) {
-        return 'verified';
+      if (upstreamContentType && (upstreamContentType.includes('json') || upstreamContentType.includes('openapi'))) {
+        return {
+          state: 'verified',
+          category: 'ok',
+          upstreamStatus: 200,
+          upstreamContentType,
+        };
       }
-      return 'degraded';
+      return {
+        state: 'degraded',
+        category: 'unexpected_content_type',
+        upstreamStatus: 200,
+        ...(upstreamContentType ? { upstreamContentType } : {}),
+        ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
+      };
     }
 
-    return 'degraded';
-  } catch {
-    return 'unavailable';
+    return {
+      state: 'degraded',
+      category: 'unexpected_status',
+      upstreamStatus: res.status,
+      ...(upstreamContentType ? { upstreamContentType } : {}),
+      ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
+    };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      state: 'unavailable',
+      category: isTimeout ? 'timeout' : 'network',
+    };
   }
+}
+
+export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+  const result = await probePersistenceDiagnostics(req);
+  return result.state;
+}
+
+function timingSafeSecretEquals(candidate: string, secret: string): boolean {
+  if (!candidate || !secret) return false;
+  const candidateDigest = createHash('sha256').update(candidate).digest();
+  const secretDigest = createHash('sha256').update(secret).digest();
+  return timingSafeEqual(candidateDigest, secretDigest);
 }
 
 export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
@@ -207,11 +275,16 @@ export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
     process.env.CRON_SECRET,
     process.env.SUPABASE_SERVICE_ROLE_KEY,
     process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY,
-  ].filter(Boolean);
+  ].filter((s): s is string => Boolean(s));
 
   if (validSecrets.length === 0) return false;
 
-  return validSecrets.includes(monitorHeader) || validSecrets.includes(token);
+  let matched = false;
+  for (const secret of validSecrets) {
+    if (timingSafeSecretEquals(monitorHeader, secret)) matched = true;
+    if (timingSafeSecretEquals(token, secret)) matched = true;
+  }
+  return matched;
 }
 
 export async function handleHealthCheck(request: Request): Promise<NextResponse> {
@@ -246,7 +319,8 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
   }
 
   // 2. Readiness Check: process responsiveness + verified persistence dependency
-  const persistenceStatus = await probePersistenceReadiness(request);
+  const persistenceResult = await probePersistenceDiagnostics(request);
+  const persistenceStatus = persistenceResult.state;
   // Readiness fails closed: MUST be 'verified' to return healthy 200.
   const isHealthy = persistenceStatus === 'verified';
 
@@ -269,6 +343,18 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
 
     baseResponse.environment = resolveEnvironment(request);
     baseResponse.subsystems = subsystems;
+    baseResponse.persistenceDiagnostics = {
+      category: persistenceResult.category,
+      ...(persistenceResult.upstreamStatus !== undefined
+        ? { upstreamStatus: persistenceResult.upstreamStatus }
+        : {}),
+      ...(persistenceResult.upstreamContentType
+        ? { upstreamContentType: persistenceResult.upstreamContentType }
+        : {}),
+      ...(persistenceResult.upstreamErrorCode
+        ? { upstreamErrorCode: persistenceResult.upstreamErrorCode }
+        : {}),
+    };
     baseResponse.uptimeSeconds = Math.floor(process.uptime());
     baseResponse.version = '1.0.0-beta';
   }
