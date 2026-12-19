@@ -55,15 +55,102 @@ export type PersistenceDiagnosticCategory =
   | 'timeout'
   | 'network';
 
+export type PersistenceProbeTarget = 'openapi_root' | 'public_table_read';
+
+export type SupabaseKeyFamily =
+  | 'legacy_service_jwt'
+  | 'legacy_anon_jwt'
+  | 'legacy_jwt'
+  | 'sb_secret'
+  | 'sb_publishable'
+  | 'unknown';
+
 export interface PersistenceProbeResult {
   state: SubsystemHealthState;
   category: PersistenceDiagnosticCategory;
+  probeTarget?: PersistenceProbeTarget;
   upstreamStatus?: number;
   upstreamContentType?: string;
   upstreamErrorCode?: string;
 }
 
 const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/i;
+const PUBLIC_READINESS_TABLE_PATH = '/rest/v1/stories?select=slug&limit=1';
+
+/**
+ * Classifies a Supabase API key by prefix and (for legacy JWTs only) the
+ * payload `role` claim without validating signatures or logging key material.
+ */
+export function classifySupabaseKeyFamily(key: string): SupabaseKeyFamily {
+  const trimmed = key.trim();
+  if (trimmed.startsWith('sb_secret_')) return 'sb_secret';
+  if (trimmed.startsWith('sb_publishable_')) return 'sb_publishable';
+  const parts = trimmed.split('.');
+  if (trimmed.startsWith('eyJ') && parts.length === 3) {
+    try {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const payload = JSON.parse(payloadJson) as { role?: unknown };
+      if (payload.role === 'service_role') return 'legacy_service_jwt';
+      if (payload.role === 'anon') return 'legacy_anon_jwt';
+    } catch {
+      // Unparseable payload falls through to generic legacy_jwt.
+    }
+    return 'legacy_jwt';
+  }
+  return 'unknown';
+}
+
+export function buildSupabaseProbeRequest(
+  baseUrl: string,
+  key: string,
+): { url: string; headers: Record<string, string>; probeTarget: PersistenceProbeTarget } {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const keyFamily = classifySupabaseKeyFamily(key);
+
+  if (keyFamily === 'sb_secret') {
+    return {
+      url: `${cleanBase}/rest/v1/`,
+      headers: {
+        apikey: key,
+        Accept: 'application/openapi+json, application/json',
+      },
+      probeTarget: 'openapi_root',
+    };
+  }
+
+  if (keyFamily === 'sb_publishable') {
+    return {
+      url: `${cleanBase}${PUBLIC_READINESS_TABLE_PATH}`,
+      headers: {
+        apikey: key,
+        Accept: 'application/json',
+      },
+      probeTarget: 'public_table_read',
+    };
+  }
+
+  if (keyFamily === 'legacy_anon_jwt') {
+    return {
+      url: `${cleanBase}${PUBLIC_READINESS_TABLE_PATH}`,
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+      },
+      probeTarget: 'public_table_read',
+    };
+  }
+
+  return {
+    url: `${cleanBase}/rest/v1/`,
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      Accept: 'application/openapi+json, application/json',
+    },
+    probeTarget: 'openapi_root',
+  };
+}
 
 function sanitizeContentType(raw: string | null): string | undefined {
   if (!raw) return undefined;
@@ -149,7 +236,11 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
     // Production readiness must use only production configuration.
     // Cross-environment fallbacks to staging variables are strictly prohibited.
     sbUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-    sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+    sbKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
       return { state: 'not_configured', category: 'config_missing' };
@@ -168,7 +259,9 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
       '';
     sbKey =
       process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY ||
-      (process.env.VERCEL_ENV === 'preview' ? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : '') ||
+      (process.env.VERCEL_ENV === 'preview'
+        ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+        : '') ||
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
@@ -188,6 +281,7 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
       '';
     sbKey =
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY ||
       '';
@@ -197,15 +291,11 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
     }
   }
 
+  const probe = buildSupabaseProbeRequest(sbUrl, sbKey);
   try {
-    const probeUrl = `${sbUrl.replace(/\/+$/, '')}/rest/v1/`;
-    const res = await fetch(probeUrl, {
+    const res = await fetch(probe.url, {
       method: 'GET',
-      headers: {
-        apikey: sbKey,
-        Authorization: `Bearer ${sbKey}`,
-        Accept: 'application/openapi+json, application/json',
-      },
+      headers: probe.headers,
       signal: AbortSignal.timeout(3000),
     });
 
@@ -219,6 +309,7 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
         return {
           state: 'verified',
           category: 'ok',
+          probeTarget: probe.probeTarget,
           upstreamStatus: 200,
           upstreamContentType,
         };
@@ -226,6 +317,7 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
       return {
         state: 'degraded',
         category: 'unexpected_content_type',
+        probeTarget: probe.probeTarget,
         upstreamStatus: 200,
         ...(upstreamContentType ? { upstreamContentType } : {}),
         ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
@@ -235,6 +327,7 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
     return {
       state: 'degraded',
       category: 'unexpected_status',
+      probeTarget: probe.probeTarget,
       upstreamStatus: res.status,
       ...(upstreamContentType ? { upstreamContentType } : {}),
       ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
@@ -244,6 +337,7 @@ export async function probePersistenceDiagnostics(req?: Request): Promise<Persis
     return {
       state: 'unavailable',
       category: isTimeout ? 'timeout' : 'network',
+      probeTarget: probe.probeTarget,
     };
   }
 }
@@ -345,6 +439,9 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
     baseResponse.subsystems = subsystems;
     baseResponse.persistenceDiagnostics = {
       category: persistenceResult.category,
+      ...(persistenceResult.probeTarget
+        ? { probeTarget: persistenceResult.probeTarget }
+        : {}),
       ...(persistenceResult.upstreamStatus !== undefined
         ? { upstreamStatus: persistenceResult.upstreamStatus }
         : {}),

@@ -299,6 +299,7 @@ describe('Health Contract & Commit Parity Specification', () => {
       expect(data.subsystems?.persistence).toBe('degraded');
       expect(data.persistenceDiagnostics).toEqual({
         category: 'unexpected_status',
+        probeTarget: 'openapi_root',
         upstreamStatus: 402,
         upstreamContentType: 'application/json',
         upstreamErrorCode: 'EXCEED_EGRESS_QUOTA',
@@ -343,6 +344,7 @@ describe('Health Contract & Commit Parity Specification', () => {
         const authData = await authRes.json();
         expect(authData.persistenceDiagnostics).toEqual({
           category: 'unexpected_status',
+          probeTarget: 'openapi_root',
           upstreamStatus: 402,
           upstreamContentType: 'text/plain',
           upstreamErrorCode: 'EXCEED_EGRESS_QUOTA',
@@ -365,7 +367,144 @@ describe('Health Contract & Commit Parity Specification', () => {
       expect(res.status).toBe(503);
       const data = await res.json();
       expect(data.subsystems?.persistence).toBe('unavailable');
-      expect(data.persistenceDiagnostics).toEqual({ category: 'timeout' });
+      expect(data.persistenceDiagnostics).toEqual({ category: 'timeout', probeTarget: 'openapi_root' });
+    });
+
+    it('6h. Legacy service_role JWT probes OpenAPI root with apikey and Bearer', async () => {
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const payload = Buffer.from(JSON.stringify({ role: 'service_role' })).toString('base64url');
+      const fakeServiceJwt = `${header}.${payload}.sig`;
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = fakeServiceJwt;
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ swagger: '2.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/openapi+json' },
+        }),
+      );
+      global.fetch = fetchSpy;
+
+      const res = await healthGet(new NextRequest('https://thebreakdown.in/api/health?type=readiness'));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.persistenceDiagnostics.probeTarget).toBe('openapi_root');
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+      expect(calledUrl).toBe('https://mskyhaunnlwtwvsqcmav.supabase.co/rest/v1/');
+      expect(calledInit.headers.apikey).toBe(fakeServiceJwt);
+      expect(calledInit.headers.Authorization).toBe(`Bearer ${fakeServiceJwt}`);
+      expect(JSON.stringify(data)).not.toContain(fakeServiceJwt);
+    });
+
+    it('6i. Legacy anon JWT probes public stories table with apikey and Bearer', async () => {
+      const header = Buffer.from(JSON.stringify({ alg: 'HS256', typ: 'JWT' })).toString('base64url');
+      const payload = Buffer.from(JSON.stringify({ role: 'anon' })).toString('base64url');
+      const fakeAnonJwt = `${header}.${payload}.sig`;
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY = fakeAnonJwt;
+
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify([{ slug: 'example' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      global.fetch = fetchSpy;
+
+      const res = await healthGet(new NextRequest('https://thebreakdown.in/api/health?type=readiness'));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.persistenceDiagnostics.probeTarget).toBe('public_table_read');
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+      expect(calledUrl).toBe('https://mskyhaunnlwtwvsqcmav.supabase.co/rest/v1/stories?select=slug&limit=1');
+      expect(calledInit.headers.apikey).toBe(fakeAnonJwt);
+      expect(calledInit.headers.Authorization).toBe(`Bearer ${fakeAnonJwt}`);
+      expect(JSON.stringify(data)).not.toContain(fakeAnonJwt);
+    });
+
+    it('6j. Modern sb_secret key probes OpenAPI root with apikey only (no Bearer)', async () => {
+      const fakeSecretKey = 'sb_secret_TEST_ONLY_VALUE_DO_NOT_USE';
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = fakeSecretKey;
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      delete process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
+
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ swagger: '2.0' }), {
+          status: 200,
+          headers: { 'content-type': 'application/openapi+json' },
+        }),
+      );
+      global.fetch = fetchSpy;
+
+      const res = await healthGet(new NextRequest('https://thebreakdown.in/api/health?type=readiness'));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.persistenceDiagnostics.probeTarget).toBe('openapi_root');
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+      expect(calledUrl).toBe('https://mskyhaunnlwtwvsqcmav.supabase.co/rest/v1/');
+      expect(calledInit.headers.apikey).toBe(fakeSecretKey);
+      expect(calledInit.headers.Authorization).toBeUndefined();
+      expect(JSON.stringify(data)).not.toContain(fakeSecretKey);
+    });
+
+    it('6k. Modern sb_publishable key probes public table with apikey only (no Bearer)', async () => {
+      const fakePubKey = 'sb_publishable_TEST_ONLY_VALUE_DO_NOT_USE';
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      delete process.env.SUPABASE_SERVICE_ROLE_KEY;
+      delete process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY;
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY = fakePubKey;
+
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify([{ slug: 'example' }]), {
+          status: 200,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      global.fetch = fetchSpy;
+
+      const res = await healthGet(new NextRequest('https://thebreakdown.in/api/health?type=readiness'));
+      expect(res.status).toBe(200);
+      const data = await res.json();
+      expect(data.persistenceDiagnostics.probeTarget).toBe('public_table_read');
+      const [calledUrl, calledInit] = fetchSpy.mock.calls[0];
+      expect(calledUrl).toBe('https://mskyhaunnlwtwvsqcmav.supabase.co/rest/v1/stories?select=slug&limit=1');
+      expect(calledInit.headers.apikey).toBe(fakePubKey);
+      expect(calledInit.headers.Authorization).toBeUndefined();
+      expect(JSON.stringify(data)).not.toContain(fakePubKey);
+    });
+
+    it('6l. HTTP 401 UNAUTHORIZED_INVALID_API_KEY_TYPE fails closed without leaking key', async () => {
+      const fakeSecretKey = 'sb_secret_INVALID_KEY_TYPE_SAMPLE';
+      process.env.SUPABASE_URL = 'https://mskyhaunnlwtwvsqcmav.supabase.co';
+      process.env.SUPABASE_SERVICE_ROLE_KEY = fakeSecretKey;
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ message: 'Invalid API key type' }), {
+          status: 401,
+          headers: {
+            'content-type': 'application/json; charset=UTF-8',
+            'sb-error-code': 'UNAUTHORIZED_INVALID_API_KEY_TYPE',
+          },
+        }),
+      );
+
+      const res = await healthGet(new NextRequest('https://thebreakdown.in/api/health?type=readiness'));
+      expect(res.status).toBe(503);
+      const data = await res.json();
+      expect(data.status).toBe('unhealthy');
+      expect(data.subsystems?.persistence).toBe('degraded');
+      expect(data.persistenceDiagnostics).toEqual({
+        category: 'unexpected_status',
+        probeTarget: 'openapi_root',
+        upstreamStatus: 401,
+        upstreamContentType: 'application/json',
+        upstreamErrorCode: 'UNAUTHORIZED_INVALID_API_KEY_TYPE',
+      });
+      expect(JSON.stringify(data)).not.toContain(fakeSecretKey);
     });
   });
 
