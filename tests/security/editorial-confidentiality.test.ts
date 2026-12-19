@@ -180,18 +180,53 @@ async function getCounts(client: Client, tables: readonly string[]): Promise<Rec
   return counts;
 }
 
-async function assertPermissionDenied(client: Client, role: 'anon' | 'authenticated', table: string, envLabel: string) {
+type DeniedOp = 'SELECT' | 'INSERT' | 'UPDATE' | 'DELETE';
+
+const ALL_OPS: readonly DeniedOp[] = ['SELECT', 'INSERT', 'UPDATE', 'DELETE'] as const;
+
+const opCounts: Record<DeniedOp, number> = {
+  SELECT: 0,
+  INSERT: 0,
+  UPDATE: 0,
+  DELETE: 0,
+};
+
+function buildOpSql(op: DeniedOp, table: string): string {
+  switch (op) {
+    case 'SELECT':
+      return `SELECT * FROM editorial.${table} LIMIT 1`;
+    case 'INSERT':
+      return `INSERT INTO editorial.${table} DEFAULT VALUES`;
+    case 'UPDATE':
+      return `UPDATE editorial.${table} SET id = id WHERE false`;
+    case 'DELETE':
+      return `DELETE FROM editorial.${table} WHERE false`;
+  }
+}
+
+async function assertPermissionDenied(
+  client: Client,
+  role: 'anon' | 'authenticated',
+  table: string,
+  op: DeniedOp,
+  envLabel: string,
+) {
   let code = '';
   try {
     await client.query('BEGIN');
     await client.query(`SET LOCAL ROLE ${role}`);
-    await client.query(`SELECT * FROM editorial.${table} LIMIT 1`);
+    await client.query(buildOpSql(op, table));
   } catch (err: unknown) {
     code = (err as { code?: string }).code ?? '';
   } finally {
     await client.query('ROLLBACK').catch(() => {});
   }
-  assert(code === '42501', `${envLabel}: ${role} SELECT editorial.${table} denied with 42501`, `got code=${code || 'NONE'}`);
+  opCounts[op]++;
+  assert(
+    code === '42501',
+    `${envLabel}: ${role} ${op} editorial.${table} denied with 42501`,
+    `got code=${code || 'NONE'}`,
+  );
 }
 
 async function main() {
@@ -225,10 +260,12 @@ async function main() {
     await client.query(migrationSql);
     assert(true, 'Staging: migration applied twice idempotently without error');
 
-    // Test 1 & 2: anon and authenticated denied (42501) on all 7 tables
+    // Test 1 & 2: anon and authenticated denied (42501) for SELECT/INSERT/UPDATE/DELETE on all 7 tables (56 checks)
     for (const t of ALL_SEVEN_TABLES) {
-      await assertPermissionDenied(client, 'anon', t, 'Staging');
-      await assertPermissionDenied(client, 'authenticated', t, 'Staging');
+      for (const op of ALL_OPS) {
+        await assertPermissionDenied(client, 'anon', t, op, 'Staging');
+        await assertPermissionDenied(client, 'authenticated', t, op, 'Staging');
+      }
     }
 
     // Confirm public_read_* policies removed & service_role_* policies preserved
@@ -295,8 +332,10 @@ async function main() {
     assert(true, 'Production-like: migration applied twice idempotently despite missing 2 staging-only tables');
 
     for (const t of PROD_FIVE_TABLES) {
-      await assertPermissionDenied(client, 'anon', t, 'Production-like');
-      await assertPermissionDenied(client, 'authenticated', t, 'Production-like');
+      for (const op of ALL_OPS) {
+        await assertPermissionDenied(client, 'anon', t, op, 'Production-like');
+        await assertPermissionDenied(client, 'authenticated', t, op, 'Production-like');
+      }
     }
 
     // Confirm service_role received NO new explicit table grants on production-like baseline
@@ -322,7 +361,10 @@ async function main() {
     assert(JSON.stringify(beforeCounts) === JSON.stringify(afterCounts), 'Production-like: exact row counts preserved across all 5 tables');
   });
 
-  console.log(`\nPhase 10.1 Confidentiality Suite Complete: ${passed} passed, ${failed} failed`);
+  console.log(
+    `\nAuthorization denial assertions executed: SELECT=${opCounts.SELECT}, INSERT=${opCounts.INSERT}, UPDATE=${opCounts.UPDATE}, DELETE=${opCounts.DELETE} (total=${opCounts.SELECT + opCounts.INSERT + opCounts.UPDATE + opCounts.DELETE})`,
+  );
+  console.log(`Phase 10.1 Confidentiality Suite Complete: ${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);
 }
 

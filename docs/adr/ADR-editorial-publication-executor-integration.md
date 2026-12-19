@@ -1,6 +1,6 @@
 # ADR: Integrating the Application with `public.fn_execute_publication`
 
-**Status:** Proposed (Design Only — Not Implemented in Phase 10.1)  
+**Status:** Proposed / Design Only — Not Implemented  
 **Date:** 2026-12-19  
 **Context:** Phase 10 / Phase 10.1 Staging Publication Trust Boundary Investigation (`lvfovvidtowadmnggzzf`)
 
@@ -8,40 +8,61 @@
 
 ## 1. Observed Trust Boundary (Staging `lvfovvidtowadmnggzzf`)
 
-Migration `039_reconstruct_publication_trust_boundary` installs a single-authority, cryptographically verified publication executor:
+Migration `039_reconstruct_publication_trust_boundary` enforces a strict separation between the **publication broker** role (persisting candidates, signed authorizations, and pending operations), the **publication executor** role (executing atomic publication), and the **application API role** (`service_role`).
 
-- **Executor function:** `public.fn_execute_publication(p_operation_id uuid)`
-  - Owner: `publication_security_owner` (`NOLOGIN`, `NOINHERIT`, `rolsuper = false`, `rolbypassrls = false`)
-  - Security: `SECURITY DEFINER`, `SET search_path TO 'pg_catalog', 'pg_temp'`
-  - Function ACL: `{publication_security_owner=X/publication_security_owner, publisher_worker=X/publication_security_owner}`
-  - `anon_exec = false`, `auth_exec = false`, `sr_exec = false`, `worker_exec = true`, `staging_exec = true`
-- **Structural `session_user` guard inside `fn_execute_publication`:**
-  - Rejects `session_user IN ('anon', 'authenticated', 'authenticator', 'service_role', 'supabase_admin', 'postgres', 'supabase_auth_admin')` with `ERRCODE 28000`.
-  - Requires `session_user = 'publisher_worker' OR pg_has_role(session_user, 'publisher_worker', 'member')`.
-- **Login role observed on Staging:**
-  - `staging_executor_user`: `rolcanlogin = true`, `rolsuper = false`, `rolbypassrls = false`, `member_of = {publisher_worker}`.
-- **Trigger enforcement on `public.stories` and `public.editorial_schedule`:**
-  - `trg_stories_b_publication_fence` and `trg_editorial_schedule_publication_fence` reject any transition to `status = 'published'` unless `current_user = 'publication_security_owner'` and a valid consumed release authorization matches `content_fingerprint`.
+### Verified Staging Roles & ACLs
 
-## 2. Why Direct PostgREST / `service_role` Invocation Is Incompatible
+| Role | Login? | Member Of | Verified Privileges on Publication Tables / Executor |
+|---|---|---|---|
+| `publication_broker` | `NOLOGIN` group role | — | `INSERT, SELECT` on `public.publication_candidates`, `public.publication_operations`, `public.verified_release_authorizations`; `SELECT` on `public.consumed_release_authorizations`, `public.eic_signing_keys`, `public.publication_audit_events` |
+| `staging_broker_user` | `LOGIN` | `publication_broker` | Inherits `publication_broker` privileges (dedicated staging broker login) |
+| `publisher_worker` | `NOLOGIN` group role | — | `EXECUTE` on `public.fn_execute_publication(uuid)`; `SELECT` on `publication_candidates`, `publication_operations`, `verified_release_authorizations`, `consumed_release_authorizations`, `eic_signing_keys` |
+| `staging_executor_user` | `LOGIN` | `publisher_worker` | Inherits `publisher_worker` privileges (dedicated staging executor login) |
+| `publication_security_owner` | `NOLOGIN` owner role | — | Owns `public.fn_execute_publication(uuid)` (`SECURITY DEFINER`); full table privileges on trust-boundary tables; only role allowed by publication fence triggers to set `status = 'published'` |
+| `service_role` | `NOLOGIN` (`BYPASSRLS`) | — | **`SELECT` only** on `publication_candidates`, `publication_operations`, `consumed_release_authorizations`, `eic_signing_keys`; **no privileges** on `verified_release_authorizations` or `publication_audit_events`; **no `EXECUTE`** on `fn_execute_publication` |
+| `authenticator` | `LOGIN` | `anon`, `authenticated`, `service_role` | PostgREST connection role; explicitly rejected by `fn_execute_publication`'s `session_user` guard |
 
-- PostgREST always connects to PostgreSQL as **`authenticator`** (`member_of = {anon, authenticated, service_role}`), then switches role via `SET LOCAL ROLE`.
+### Executor & Trigger Enforcement
+
+- **Executor function:** `public.fn_execute_publication(p_operation_id uuid)` (`SECURITY DEFINER`, owned by `publication_security_owner`, `SET search_path TO 'pg_catalog', 'pg_temp'`).
+- **Function ACL:** `{publication_security_owner=X/publication_security_owner, publisher_worker=X/publication_security_owner}` (`anon_exec = false`, `auth_exec = false`, `sr_exec = false`, `worker_exec = true`, `staging_exec = true`).
+- **Structural `session_user` guard:** rejects `session_user IN ('anon', 'authenticated', 'authenticator', 'service_role', 'supabase_admin', 'postgres', 'supabase_auth_admin')` with `ERRCODE 28000`, and requires `session_user = 'publisher_worker' OR pg_has_role(session_user, 'publisher_worker', 'member')`.
+- **Trigger fences:** `trg_stories_b_publication_fence` and `trg_editorial_schedule_publication_fence` reject any transition to `status = 'published'` unless `current_user = 'publication_security_owner'` and a valid consumed release authorization matches `content_fingerprint`.
+
+## 2. Why Direct PostgREST / `service_role` Calls Are Incompatible
+
+- PostgREST connects as **`authenticator`** and switches roles via `SET LOCAL ROLE` (so `session_user` remains `authenticator`).
 - `fn_execute_publication` checks **`session_user`**, not `current_user`, and explicitly denies `authenticator` and `service_role`.
-- Therefore, **no Supabase JS REST client call (even with `service_role` key) can invoke `public.fn_execute_publication`**, and no REST call can transition `stories.status` to `'published'` on Staging.
-- Neither the existing Next.js API routes nor the Cloudflare Worker REST scheduler can bypass this boundary — nor should they.
+- Furthermore, live staging ACLs grant **`INSERT`** on `publication_candidates`, `publication_operations`, and `verified_release_authorizations` to **`publication_broker`**, **not** to `service_role`. A Supabase JS REST client using `service_role` can neither persist broker-managed publication records nor invoke `public.fn_execute_publication(uuid)`.
 
-## 3. Recommended Architecture (Preserve the Single-Authority Executor)
+## 3. Recommended Two-Phase Architecture (Design Only)
 
-Keep `fn_execute_publication`, its `session_user` checks, and the `039` trigger fences intact. Do **not** grant `publisher_worker` to `service_role`, weaken `session_user` checks, or introduce bypass tokens.
+Preserve `publication_broker`, `publisher_worker`, `fn_execute_publication`, `session_user` checks, and the `039` trigger fences intact. Do **not** conflate `publication_broker` with `publisher_worker`, and do **not** treat either `NOLOGIN` group role as a direct login identity.
 
-Introduce a narrow, dedicated **executor client boundary** invoked only after human-signed release authorization is persisted:
+### Phase A — Broker Operation (Dedicated Broker Login)
 
-1. **Direct Postgres Connection (Dedicated Executor Role):**
-   - Run the publication execution step from a runtime that supports TLS TCP PostgreSQL connections (e.g., Node.js serverless function via pooled/direct Supabase connection string or Cloudflare Hyperdrive / dedicated worker job), authenticating strictly as a dedicated login role (`staging_executor_user` in Staging; an equivalent `prod_executor_user` in Production) whose sole privilege is membership in `publisher_worker`.
-   - Store the executor DB credential in a separate secret scope inaccessible to public/web routes, API read paths, and general editorial routes.
-2. **Two-Phase Workflow:**
-   - **Phase A (App / Newsroom via `service_role` + Authenticated Human Reviewer):** Gather evidence, verify GSR quorum, persist candidate + signed release authorization + `publication_operations` row (`status = 'pending'`).
-   - **Phase B (Executor Worker via `publisher_worker` Login Role):** Claim pending `publication_operations` rows and execute `SELECT public.fn_execute_publication($1::uuid)` over direct PostgreSQL.
-3. **Production Convergence Decision Required:**
-   - Before implementing Phase B, the owner must decide whether to promote `039` + asymmetric signing + `prod_executor_user` to Production (`mskyhaunnlwtwvsqcmav`) so both environments share one publication trust boundary, OR standardize both environments on PR #194's GSR ledger + fenced RPCs.
-4. **Operational Constraint:** Keep `DRY_RUN=true` until Phase A -> Phase B passes end-to-end on Staging with a real signed authorization.
+- After editorial review and **mandatory human reviewer authorization/signature**, use a dedicated direct PostgreSQL connection authenticated as **`staging_broker_user`** in staging (or an equivalent separately provisioned broker login role in production once authorized) to execute broker-authorized `INSERT` operations into:
+  - `public.publication_candidates`
+  - `public.verified_release_authorizations`
+  - `public.publication_operations` (`status = 'pending'`)
+- Do **not** attempt to perform these broker inserts via a Supabase JS REST client using `service_role`.
+
+### Phase B — Executor Operation (Dedicated Executor Login)
+
+- Run a separate executor worker over a TLS TCP direct PostgreSQL connection authenticated strictly as **`staging_executor_user`** in staging (or an equivalent separately provisioned production executor login once authorized), whose role membership is `publisher_worker`.
+- Claim pending `publication_operations` rows and execute `SELECT public.fn_execute_publication($1::uuid)` while preserving all existing function guards and trigger fences.
+
+## 4. Explicit Security Invariants
+
+1. `service_role` is **not** the publication broker.
+2. `service_role` must **not** be granted membership in `publication_broker` or `publisher_worker` merely to make integration convenient.
+3. PostgREST cannot satisfy a function guard based on the restricted direct PostgreSQL `session_user` identity.
+4. Broker credentials (`staging_broker_user` / future production equivalent) and executor credentials (`staging_executor_user` / future production equivalent) must be stored in **separate secret scopes**.
+5. General public and editorial API routes must **not** have access to executor credentials.
+6. Human reviewer authorization/signature remains mandatory before publication can execute.
+7. Production role existence, ACL parity, and connectivity must **not** be presented as verified facts unless independently demonstrated on `mskyhaunnlwtwvsqcmav`.
+
+## 5. Production Convergence Decision & Operational Hold
+
+- Before implementing Phase A or Phase B, the owner must decide whether to promote `039` + asymmetric signing + separately provisioned production broker/executor logins to `mskyhaunnlwtwvsqcmav`, or standardize both environments on a single canonical publication model.
+- Keep `DRY_RUN=true` until Phase A → Phase B passes end-to-end on staging with a real human-signed authorization.
