@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/services/bootstrap';
 import { KnowledgeExplorerResultItem, ExplorerSearchResponse, DiscoveryMode, ExplorerResultType, ClaimResult, SourceResult, EvidenceResult } from '@/types/explorer';
 import type { Story, Claim, Source, StoryBlock } from '@/types/canonical';
+import { fetchAllEntitiesPaginated } from '@/services/entities/service';
 
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
@@ -20,16 +21,15 @@ export async function GET(req: NextRequest) {
 
   const services = await bootstrapServices();
 
-  const [storiesRes, topicsRes, entitiesRes, timelinesRes] = await Promise.all([
+  const [storiesRes, topicsRes, entities, timelinesRes] = await Promise.all([
     services.stories.getStories({ pageSize: 1000 }).catch(() => ({ data: [] })),
     services.topics.getTopics({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.entities.getEntities({ pageSize: 1000 }).catch(() => ({ data: [] })),
+    fetchAllEntitiesPaginated(services.entities).catch(() => []),
     services.timelines.getTimelines({ pageSize: 1000 }).catch(() => ({ data: [] }))
   ]);
 
   const stories = storiesRes.data || [];
   const topics = topicsRes.data || [];
-  const entities = entitiesRes.data || [];
   const timelines = timelinesRes.data || [];
 
   let allResults: KnowledgeExplorerResultItem[] = [];

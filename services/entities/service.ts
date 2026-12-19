@@ -48,3 +48,28 @@ export class KnowledgeEntityService implements EntityService {
     return await this.repository.count();
   }
 }
+
+/**
+ * Fetches all entities via deterministic bounded pages so callers that require
+ * the full entity graph/index do not silently truncate at the default page size.
+ */
+export async function fetchAllEntitiesPaginated(
+  service: Pick<EntityService, 'getEntities'>,
+  options?: { pageSize?: number; maxPages?: number },
+): Promise<EntityBase[]> {
+  const pageSize = Math.min(Math.max(1, Math.trunc(options?.pageSize ?? 100)), 100);
+  const maxPages = Math.min(Math.max(1, Math.trunc(options?.maxPages ?? 20)), 100);
+  const collected: EntityBase[] = [];
+
+  for (let page = 1; page <= maxPages; page++) {
+    const res = await service.getEntities({ page, pageSize });
+    const rows = res.data || [];
+    collected.push(...rows);
+    const total = res.meta?.total ?? collected.length;
+    if (rows.length === 0 || rows.length < pageSize || collected.length >= total) {
+      break;
+    }
+  }
+
+  return collected;
+}

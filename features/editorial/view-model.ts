@@ -1,4 +1,5 @@
 import type { Services } from '@/services/registry';
+import { fetchAllEntitiesPaginated } from '@/services/entities/service';
 import { KnowledgeStoryPipeline } from '@/services/stories/pipeline';
 import { EntityBuilder } from '@/services/stories/pipeline/entities';
 import { VisualIntelligenceBuilder } from '@/services/stories/pipeline/visuals';
@@ -78,7 +79,7 @@ export interface EditorialDashboardData {
 
 export async function buildEditorialDashboard(services: Services): Promise<EditorialDashboardData> {
   const rawStories = (await services.stories.getStories({ pageSize: 100 })).data;
-  const entities = (await services.entities.getEntities()).data;
+  const entities = await fetchAllEntitiesPaginated(services.entities);
   const topics = (await services.topics.getTopics()).data;
 
   const pipeline = new KnowledgeStoryPipeline()

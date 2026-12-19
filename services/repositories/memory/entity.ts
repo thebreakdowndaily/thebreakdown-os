@@ -18,8 +18,11 @@ export class MemoryEntityRepository implements RawEntityRepository {
       list = list.filter(e => e.name.toLowerCase().includes(q) || e.description.toLowerCase().includes(q));
     }
     const total = list.length;
-    const page = Math.max(1, params?.page ?? 1);
-    const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
+    const rawPage = params?.page;
+    const rawPageSize = params?.pageSize;
+    const page = typeof rawPage === 'number' && Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+    const requested = typeof rawPageSize === 'number' && Number.isFinite(rawPageSize) ? Math.trunc(rawPageSize) : 50;
+    const pageSize = Math.min(Math.max(1, requested), 100);
     const start = (page - 1) * pageSize;
     list = list.slice(start, start + pageSize);
     return { data: list, meta: { total, page, pageSize } };

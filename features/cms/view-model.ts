@@ -4,7 +4,7 @@ import type { Services } from '@/services/registry';
 export async function buildCMSDashboard(services: Services): Promise<DashboardStats> {
   const stories = (await services.stories.getStorySummaries({ pageSize: 100 })).data;
   const topics = (await services.topics.getTopics()).data;
-  const entities = (await services.entities.getEntities()).data;
+  const totalEntities = await services.entities.count();
   const timelines = (await services.timelines.getTimelines()).data;
   const fixes = (await services.fixes.getFixes()).data;
   const media = (await services.media.getMedia()).data;
@@ -33,7 +33,7 @@ export async function buildCMSDashboard(services: Services): Promise<DashboardSt
   return {
     totalStories: stories.length,
     totalTopics: topics.length,
-    totalEntities: entities.length,
+    totalEntities,
     totalTimelines: timelines.length,
     totalFixes: fixes.length,
     totalMedia: media.length,

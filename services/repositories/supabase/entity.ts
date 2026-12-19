@@ -15,8 +15,11 @@ function isUuid(value: string): boolean {
 }
 
 function normalizeEntityPagination(params?: APIListParams): { page: number; pageSize: number } {
-  const page = Math.max(1, params?.page ?? 1);
-  const requested = params?.pageSize ?? DEFAULT_PAGE_SIZE;
+  const rawPage = params?.page;
+  const rawPageSize = params?.pageSize;
+  const page = typeof rawPage === 'number' && Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+  const requested =
+    typeof rawPageSize === 'number' && Number.isFinite(rawPageSize) ? Math.trunc(rawPageSize) : DEFAULT_PAGE_SIZE;
   const pageSize = Math.min(Math.max(1, requested), MAX_PAGE_SIZE);
   return { page, pageSize };
 }

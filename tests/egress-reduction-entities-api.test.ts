@@ -11,6 +11,7 @@ vi.mock('@/lib/api-v2', () => ({
 }));
 
 import { SupabaseEntityRepository } from '@/services/repositories/supabase/entity';
+import { fetchAllEntitiesPaginated } from '@/services/entities/service';
 import { GET as getStoriesRoute } from '@/app/api/stories/route';
 import { GET as getTopicsRoute } from '@/app/api/topics/route';
 
@@ -137,5 +138,58 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
       if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
       else process.env.DATA_PROVIDER = prevProvider;
     }
+  });
+
+  it('normalizes NaN, Infinity, negative, and fractional pagination inputs safely', async () => {
+    const secondOrder = vi.fn().mockResolvedValue({ data: [], count: 0, error: null });
+    const firstOrder = vi.fn().mockReturnValue({ order: secondOrder });
+    const rangeSpy = vi.fn().mockReturnValue({ order: firstOrder });
+    const selectSpy = vi.fn().mockReturnValue({ range: rangeSpy });
+    mockFrom.mockReturnValue({ select: selectSpy });
+
+    const repo = new SupabaseEntityRepository();
+    expect((await repo.getEntities({ page: Number.NaN, pageSize: Number.POSITIVE_INFINITY })).meta).toEqual({
+      total: 0,
+      page: 1,
+      pageSize: 50,
+    });
+    expect(rangeSpy).toHaveBeenLastCalledWith(0, 49);
+
+    expect((await repo.getEntities({ page: 2.9, pageSize: 10.7 })).meta).toEqual({
+      total: 0,
+      page: 2,
+      pageSize: 10,
+    });
+    expect(rangeSpy).toHaveBeenLastCalledWith(10, 19);
+
+    const prevProvider = process.env.DATA_PROVIDER;
+    process.env.DATA_PROVIDER = 'memory';
+    try {
+      const sRes = await getStoriesRoute(new NextRequest('https://thebreakdown.in/api/stories?page=abc&pageSize=-5'));
+      expect(sRes.status).toBe(200);
+      const sJson = await sRes.json();
+      expect(Number.isInteger(sJson.meta.page)).toBe(true);
+      expect(Number.isInteger(sJson.meta.pageSize)).toBe(true);
+
+      const tRes = await getTopicsRoute(new NextRequest('https://thebreakdown.in/api/topics?page=NaN&pageSize=xyz'));
+      expect(tRes.status).toBe(200);
+      const tJson = await tRes.json();
+      expect(Number.isInteger(tJson.meta.page)).toBe(true);
+      expect(Number.isInteger(tJson.meta.pageSize)).toBe(true);
+    } finally {
+      if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
+      else process.env.DATA_PROVIDER = prevProvider;
+    }
+  });
+
+  it('fetchAllEntitiesPaginated retrieves all 250 entities without silent truncation', async () => {
+    const items: Entity[] = [];
+    for (let i = 0; i < 250; i++) {
+      items.push(makeEntity(`e-${String(i).padStart(3, '0')}`, `ent-${String(i).padStart(3, '0')}`, `Entity ${String(i).padStart(3, '0')}`));
+    }
+    const repo = new MemoryEntityRepository(items);
+    const all = await fetchAllEntitiesPaginated({ getEntities: (p) => repo.getEntities(p) });
+    expect(all).toHaveLength(250);
+    expect(new Set(all.map((e) => e.id)).size).toBe(250);
   });
 });

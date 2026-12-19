@@ -9,9 +9,15 @@ export async function GET(request: NextRequest) {
   const orderRaw = searchParams.get('order');
   const sortOrder: 'asc' | 'desc' | undefined = orderRaw === 'asc' || orderRaw === 'desc' ? orderRaw : undefined;
 
+  const parsePositiveInt = (raw: string | null): number | undefined => {
+    if (!raw) return undefined;
+    const parsed = Number.parseInt(raw, 10);
+    return Number.isFinite(parsed) && parsed > 0 ? parsed : undefined;
+  };
+
   const params = {
-    page: pageRaw ? parseInt(pageRaw, 10) : undefined,
-    pageSize: pageSizeRaw ? parseInt(pageSizeRaw, 10) : undefined,
+    page: parsePositiveInt(pageRaw),
+    pageSize: parsePositiveInt(pageSizeRaw),
     sortBy: searchParams.get('sort') || undefined,
     sortOrder,
     search: searchParams.get('search') || undefined,
