@@ -76,17 +76,25 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+const SAFE_DIAG_TOKEN_RE = /^[A-Z0-9_.:-]{1,64}$/i;
+
 function sanitizeContentType(raw: string | null): string {
   if (!raw) return 'none';
   return raw.split(';', 1)[0]?.trim().toLowerCase() || 'none';
 }
 
+function sanitizeDiagToken(raw: string | null | undefined, maxLen = 64): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim().substring(0, maxLen);
+  return SAFE_DIAG_TOKEN_RE.test(trimmed) ? trimmed : undefined;
+}
+
 function summarizeNonOkHeaders(res: Response): string {
   const parts: string[] = [`content-type=${sanitizeContentType(res.headers.get('content-type'))}`];
-  const vercelId = res.headers.get('x-vercel-id');
-  const cfRay = res.headers.get('cf-ray');
-  if (vercelId) parts.push(`x-vercel-id=${vercelId.substring(0, 48)}`);
-  if (cfRay) parts.push(`cf-ray=${cfRay.substring(0, 32)}`);
+  const vercelId = sanitizeDiagToken(res.headers.get('x-vercel-id'), 48);
+  const cfRay = sanitizeDiagToken(res.headers.get('cf-ray'), 32);
+  if (vercelId) parts.push(`x-vercel-id=${vercelId}`);
+  if (cfRay) parts.push(`cf-ray=${cfRay}`);
   return parts.join(', ');
 }
 
@@ -255,17 +263,20 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
             if (errJson.commitSha && /^[0-9a-f]{7,40}$/i.test(errJson.commitSha)) {
               diagParts.push(`commit=${errJson.commitSha.substring(0, 7)}`);
             }
-            if (errJson.subsystems?.persistence) {
-              diagParts.push(`persistence=${errJson.subsystems.persistence}`);
+            const safePersistence = sanitizeDiagToken(errJson.subsystems?.persistence);
+            if (safePersistence) {
+              diagParts.push(`persistence=${safePersistence}`);
             }
-            if (errJson.persistenceDiagnostics?.category) {
-              diagParts.push(`diag=${errJson.persistenceDiagnostics.category}`);
+            const safeCategory = sanitizeDiagToken(errJson.persistenceDiagnostics?.category);
+            if (safeCategory) {
+              diagParts.push(`diag=${safeCategory}`);
             }
             if (typeof errJson.persistenceDiagnostics?.upstreamStatus === 'number') {
               diagParts.push(`upstream=${errJson.persistenceDiagnostics.upstreamStatus}`);
             }
-            if (errJson.persistenceDiagnostics?.upstreamErrorCode) {
-              diagParts.push(`sb_code=${errJson.persistenceDiagnostics.upstreamErrorCode}`);
+            const safeErrorCode = sanitizeDiagToken(errJson.persistenceDiagnostics?.upstreamErrorCode);
+            if (safeErrorCode) {
+              diagParts.push(`sb_code=${safeErrorCode}`);
             }
             if (diagParts.length > 0) {
               detailSuffix = `${diagParts.join(', ')}; ${headerSummary}`;

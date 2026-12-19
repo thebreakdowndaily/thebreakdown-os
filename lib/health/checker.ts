@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
@@ -252,6 +253,13 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
   return result.state;
 }
 
+function timingSafeSecretEquals(candidate: string, secret: string): boolean {
+  if (!candidate || !secret) return false;
+  const candidateDigest = createHash('sha256').update(candidate).digest();
+  const secretDigest = createHash('sha256').update(secret).digest();
+  return timingSafeEqual(candidateDigest, secretDigest);
+}
+
 export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
   if (process.env.NODE_ENV === 'test' || process.env.VITEST) {
     return true;
@@ -267,11 +275,16 @@ export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
     process.env.CRON_SECRET,
     process.env.SUPABASE_SERVICE_ROLE_KEY,
     process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY,
-  ].filter(Boolean);
+  ].filter((s): s is string => Boolean(s));
 
   if (validSecrets.length === 0) return false;
 
-  return validSecrets.includes(monitorHeader) || validSecrets.includes(token);
+  let matched = false;
+  for (const secret of validSecrets) {
+    if (timingSafeSecretEquals(monitorHeader, secret)) matched = true;
+    if (timingSafeSecretEquals(token, secret)) matched = true;
+  }
+  return matched;
 }
 
 export async function handleHealthCheck(request: Request): Promise<NextResponse> {
