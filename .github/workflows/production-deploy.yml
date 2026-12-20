@@ -43,6 +43,7 @@ jobs:
         run: |
           npm run test:migration
           npm run test:migration-reconciliation
+          npm run test:trust-boundary
 
       - name: Master Architectural & Operational Test Suite
         run: |

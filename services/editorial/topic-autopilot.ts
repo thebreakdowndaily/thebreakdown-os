@@ -235,6 +235,8 @@ export interface PublishFencedStoryParams {
   payload?: Record<string, unknown>;
   outboxEffects: AutopilotOutboxEffectInput[];
   now?: Date;
+  operationId?: string;
+  publicationExecutor?: import('@/lib/editorial/canonical-publication-broker').CanonicalPublicationExecutor;
 }
 
 export type PublishFencedStoryResult =
@@ -1298,18 +1300,50 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     // Canonical publication authority: `newsroom.fn_autopilot_publish_story_fenced`
     // is retired. Service-role callers must NEVER mutate public.stories.status directly.
     // Route strictly through `public.fn_execute_publication(uuid)` via a dedicated
-    // publisher_worker executor; fail closed when credentials or operation_id are absent.
+    // publisher_worker executor; fail closed when credentials or operationId are absent.
     const { executeCanonicalPublication } = await import('@/lib/editorial/canonical-publication-broker');
-    await executeCanonicalPublication({
-      operationId: (params.payload?.operationId as string | undefined) ?? '',
-      storyId: params.storyId,
-      claimToken: params.claimToken,
-      expectedStoryVersion: params.expectedStoryVersion,
-      contentFingerprint: params.contentFingerprint,
-    });
-    throw new AutopilotPersistenceError(
-      'Canonical executor completed without returning a synchronized run transition.',
+    const execResult = await executeCanonicalPublication(
+      {
+        operationId: params.operationId ?? '',
+        storyId: params.storyId,
+        claimToken: params.claimToken,
+        expectedStoryVersion: params.expectedStoryVersion,
+        contentFingerprint: params.contentFingerprint,
+      },
+      params.publicationExecutor,
     );
+
+    const effectivePublishedAt = execResult.publishedAt ?? params.publishedAt;
+    const updatedRun = await this.transitionRun(
+      params.runId,
+      params.expectedRunVersion,
+      {
+        stage: 'published',
+        publishedAt: effectivePublishedAt,
+      },
+      {
+        runId: params.runId,
+        eventType: 'autopilot.published',
+        actorId: params.actorId,
+        fromStage: 'publishing',
+        toStage: 'published',
+        payload: {
+          ...(params.payload ?? {}),
+          operationId: execResult.operationId,
+          authorizationId: execResult.authorizationId,
+          executorRole: execResult.executorRole,
+        },
+        createdAt: (params.now ?? new Date(effectivePublishedAt)).toISOString(),
+      },
+      params.outboxEffects,
+    );
+
+    return {
+      published: true,
+      publishedAt: effectivePublishedAt,
+      storyVersion: params.expectedStoryVersion + 1,
+      run: updatedRun,
+    };
   }
 
   private mapOutboxRow(r: any): AutopilotOutboxEntry {

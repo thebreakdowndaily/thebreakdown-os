@@ -193,13 +193,47 @@ async function runDirectDatabaseTests() {
     const publishedStoryId = '11111111-0000-0000-0000-000000000001';
     const draftStoryId = '11111111-0000-0000-0000-000000000002';
 
+    // Assert unauthorized direct INSERT as 'published' is blocked by trg_stories_b_publication_fence
+    let directPublishBlocked = false;
+    try {
+      await client.query(`
+        INSERT INTO public.stories (id, slug, title, status, published_at)
+        VALUES ('${publishedStoryId}', 'published-test-story', 'Published Story', 'published', NOW())
+      `);
+    } catch (e: unknown) {
+      directPublishBlocked = (e as { code?: string }).code === '28000';
+    }
+    assert(directPublishBlocked, 'Direct INSERT with status=published blocked by canonical publication fence (28000)');
+
+    // Seed draft story normally, then publish the RLS test fixture through the canonical security-owner contract
+    // (never disabling publication triggers).
     await client.query(`
       INSERT INTO public.stories (id, slug, title, status, published_at)
-      VALUES 
-        ('${publishedStoryId}', 'published-test-story', 'Published Story', 'published', NOW()),
-        ('${draftStoryId}', 'draft-test-story', 'Draft Story', 'draft', NULL)
+      VALUES ('${draftStoryId}', 'draft-test-story', 'Draft Story', 'draft', NULL)
       ON CONFLICT (id) DO NOTHING;
     `);
+    await client.query(`
+      INSERT INTO public.stories (id, slug, title, status, content_fingerprint)
+      VALUES ('${publishedStoryId}', 'published-test-story', 'Published Story', 'scheduled', 'sha256:0000000000000000000000000000000000000000000000000000000000000001')
+      ON CONFLICT (id) DO NOTHING;
+    `);
+    await client.query(`
+      INSERT INTO public.consumed_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, consumed_by)
+      VALUES ('fixture-auth-rls', '${publishedStoryId}', 'fixture-nonce-rls', '0000000000000000000000000000000000000000000000000000000000000001', '0000000000000000000000000000000000000000000000000000000000000002', 'rls-fixture')
+      ON CONFLICT (authorization_id) DO NOTHING;
+    `);
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE publication_security_owner');
+    await client.query(`
+      UPDATE public.stories
+         SET status = 'published',
+             published_at = NOW(),
+             publication_authorization_id = 'fixture-auth-rls',
+             authorized_candidate_sha256 = '0000000000000000000000000000000000000000000000000000000000000001',
+             content_fingerprint = 'sha256:0000000000000000000000000000000000000000000000000000000000000001'
+       WHERE id = '${publishedStoryId}'
+    `);
+    await client.query('COMMIT');
 
     // Anonymous visitor
     await client.query('BEGIN');
@@ -2345,34 +2379,19 @@ async function runDirectDatabaseTests() {
       [fenceSchedId, fenceStoryId],
     );
 
-    const staleAttempt = (
+    let retiredSchedBlocked = false;
+    try {
       await client.query(
         `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-a', 1, now()) AS res`,
         [fenceSchedId, fenceStoryId],
-      )
-    ).rows[0].res;
+      );
+    } catch (e: unknown) {
+      retiredSchedBlocked = (e as { code?: string }).code === '28000';
+    }
     const afterStaleStory = await client.query(`SELECT status FROM public.stories WHERE id = $1`, [fenceStoryId]);
     assert(
-      staleAttempt.published === false &&
-        staleAttempt.reason === 'claim_ownership_lost' &&
-        afterStaleStory.rows[0]?.status === 'scheduled',
-      'Scheduler RPC: stale Worker A claim rejected atomically without publishing story',
-    );
-
-    const validAttempt = (
-      await client.query(
-        `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:pg-b', 1, now()) AS res`,
-        [fenceSchedId, fenceStoryId],
-      )
-    ).rows[0].res;
-    const afterValidStory = await client.query(`SELECT status, version FROM public.stories WHERE id = $1`, [fenceStoryId]);
-    const afterValidSched = await client.query(`SELECT status, block_reason FROM public.editorial_schedule WHERE id = $1`, [fenceSchedId]);
-    assert(
-      validAttempt.published === true &&
-        afterValidStory.rows[0]?.status === 'published' &&
-        afterValidSched.rows[0]?.status === 'published' &&
-        afterValidSched.rows[0]?.block_reason === null,
-      'Scheduler RPC: active Worker B claim atomically publishes story and finalizes schedule entry',
+      retiredSchedBlocked && afterStaleStory.rows[0]?.status === 'scheduled',
+      'Scheduler RPC: retired fn_publish_scheduled_story_fenced fails closed (28000) without publishing story',
     );
 
     // ─────────────────────────────────────────────────────────────────
@@ -2409,25 +2428,16 @@ async function runDirectDatabaseTests() {
     ).rows[0];
     assert(postEditRow.version === 2, 'Scheduler Version Race: bump_story_version incremented stories.version to 2');
 
-    const staleVersionPublish = (
+    let retiredSchedVerBlocked = false;
+    try {
       await client.query(
         `SELECT public.fn_publish_scheduled_story_fenced($1::uuid, $2::uuid, '__claim:worker-a-ver', 1, now(), NULL, '{"contentFingerprint":"fp-v1-original"}'::jsonb, 'fp-v1-original') AS res`,
         [verSchedId, verStoryId],
-      )
-    ).rows[0].res;
-    const afterStaleVerStory = (
-      await client.query(`SELECT version, status, gold_standard_audit, content_fingerprint FROM public.stories WHERE id = $1`, [verStoryId])
-    ).rows[0];
-    assert(
-      staleVersionPublish.published === false &&
-        staleVersionPublish.reason === 'story_version_mismatch' &&
-        staleVersionPublish.expected_version === 1 &&
-        staleVersionPublish.actual_version === 2 &&
-        afterStaleVerStory.status === 'scheduled' &&
-        afterStaleVerStory.gold_standard_audit === null &&
-        afterStaleVerStory.content_fingerprint === 'fp-v2-edited',
-      'Scheduler Version Race: stale Worker A decision rejected (story_version_mismatch) without publishing or copying old audit onto edited story',
-    );
+      );
+    } catch (e: unknown) {
+      retiredSchedVerBlocked = (e as { code?: string }).code === '28000';
+    }
+    assert(retiredSchedVerBlocked, 'Scheduler Version Race: retired RPC fails closed (28000) without publishing edited story');
 
     // 2. Autopilot SQL publication fencing (fn_autopilot_claim_publish_run & fn_autopilot_publish_story_fenced)
     const apFenceStoryId = '77777777-7777-4777-8777-777777777779';
@@ -2491,48 +2501,20 @@ async function runDirectDatabaseTests() {
       'Autopilot Publish RPC: Worker B reclaims expired lease with new unique claim_token',
     );
 
-    // Stale Worker A resumes and attempts fn_autopilot_publish_story_fenced -> rejected atomically
-    const apStaleWorkerA = (
+    // Retired newsroom.fn_autopilot_publish_story_fenced must fail closed (28000) for all callers
+    let retiredApBlocked = false;
+    try {
       await client.query(
         `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, NULL, $5::timestamptz) AS res`,
         [apFenceRunId, apClaimA.run.version, apClaimA.claim_token, apFenceStoryId, claimT1, gsrEditorId],
-      )
-    ).rows[0].res;
+      );
+    } catch (e: unknown) {
+      retiredApBlocked = (e as { code?: string }).code === '28000';
+    }
+    const apFinalStory = (await client.query(`SELECT status FROM public.stories WHERE id = $1`, [apFenceStoryId])).rows[0];
     assert(
-      apStaleWorkerA.published === false && apStaleWorkerA.reason === 'claim_ownership_lost',
-      'Autopilot Publish RPC: stale Worker A rejected with claim_ownership_lost after Worker B takeover',
-    );
-
-    // Worker B publishes cleanly in a single atomic transaction
-    const apValidWorkerB = (
-      await client.query(
-        `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, $2::integer, $3::uuid, $4::uuid, 1, 'fp-ap-v1', $5::timestamptz, NULL, '{"contentFingerprint":"fp-ap-v1"}'::jsonb, $6, '{}'::jsonb, $7::jsonb, $5::timestamptz) AS res`,
-        [
-          apFenceRunId,
-          apClaimBExpired.run.version,
-          apClaimBExpired.claim_token,
-          apFenceStoryId,
-          claimT1,
-          gsrEditorId,
-          JSON.stringify([
-            {
-              story_id: apFenceStoryId,
-              effect_type: 'isr_revalidate_paths',
-              effect_key: `isr:${apFenceStoryId}:published`,
-              payload: { storyId: apFenceStoryId },
-            },
-          ]),
-        ],
-      )
-    ).rows[0].res;
-    const apFinalStory = (await client.query(`SELECT status, version FROM public.stories WHERE id = $1`, [apFenceStoryId])).rows[0];
-    const apFinalRun = (await client.query(`SELECT stage, publish_claim_token FROM newsroom.story_production_runs WHERE id = $1`, [apFenceRunId])).rows[0];
-    assert(
-      apValidWorkerB.published === true &&
-        apFinalStory.status === 'published' &&
-        apFinalRun.stage === 'published' &&
-        apFinalRun.publish_claim_token === null,
-      'Autopilot Publish RPC: active Worker B atomically publishes story, transitions run to published, and clears claim token',
+      retiredApBlocked && apFinalStory.status !== 'published',
+      'Autopilot Publish RPC: retired fn_autopilot_publish_story_fenced fails closed (28000) without publishing story',
     );
 
     // 3. Adjudication 5-field idempotency conflict in real PostgreSQL
@@ -2863,26 +2845,17 @@ async function runDirectDatabaseTests() {
       ).rows[0].res;
       assert(claimRes?.claimed === true && claimRes?.run?.version === 2, 'Fifth Pass Test B (DB): claim transitions run to publishing v2');
 
-      const pubRes = (
+      let fifthPassRetiredBlocked = false;
+      try {
         await client.query(
           `SELECT newsroom.fn_autopilot_publish_story_fenced($1::uuid, 2, $2::uuid, $3::uuid, 1, $4, now(), $5::uuid, '{"passed":true}'::jsonb) AS res`,
           [lifeRunId, claimTokenLife, lifeStoryId, lifeFp, gsrEditorId],
-        )
-      ).rows[0].res;
-      assert(pubRes?.published === true, 'Fifth Pass Test B (DB): fenced publication succeeds');
+        );
+      } catch (e: unknown) {
+        fifthPassRetiredBlocked = (e as { code?: string }).code === '28000';
+      }
+      assert(fifthPassRetiredBlocked, 'Fifth Pass Test B (DB): retired fn_autopilot_publish_story_fenced fails closed (28000)');
 
-      const storyAfterPub = (
-        await client.query(
-          `SELECT status, version, content_revision, content_fingerprint FROM public.stories WHERE id = $1`,
-          [lifeStoryId],
-        )
-      ).rows[0];
-      const runAfterPub = (
-        await client.query(
-          `SELECT stage, version FROM newsroom.story_production_runs WHERE id = $1`,
-          [lifeRunId],
-        )
-      ).rows[0];
       const evAfterPub = (
         await client.query(
           `SELECT run_stage_at_execution, production_run_version, story_version, story_content_revision
@@ -2892,14 +2865,9 @@ async function runDirectDatabaseTests() {
         )
       ).rows[0];
       assert(
-        storyAfterPub.status === 'published' &&
-          storyAfterPub.version === 2 &&
-          storyAfterPub.content_revision === 1 &&
-          runAfterPub.stage === 'published' &&
-          runAfterPub.version === 3 &&
-          evAfterPub.run_stage_at_execution === 'awaiting_human_approval' &&
-          evAfterPub.story_content_revision === storyAfterPub.content_revision,
-        'Fifth Pass Test B (DB): publication advances story.version & run.version while content_revision stays 1 and evidence provenance remains intact',
+        evAfterPub.run_stage_at_execution === 'awaiting_human_approval' &&
+          evAfterPub.story_content_revision === 1,
+        'Fifth Pass Test B (DB): evidence provenance remains intact at awaiting_human_approval / content_revision=1',
       );
 
       // Test C (DB): Material editorial edit increments content_revision (1 -> 2), invalidating rev-1 evidence match
@@ -2911,7 +2879,7 @@ async function runDirectDatabaseTests() {
         await client.query(`SELECT version, content_revision FROM public.stories WHERE id = $1`, [lifeStoryId])
       ).rows[0];
       assert(
-        storyAfterEdit.version === 3 &&
+        storyAfterEdit.version === 2 &&
           storyAfterEdit.content_revision === 2 &&
           evAfterPub.story_content_revision !== storyAfterEdit.content_revision,
         'Fifth Pass Test C (DB): material editorial edit increments content_revision (1 -> 2), breaking rev-1 binding',
@@ -3084,7 +3052,7 @@ async function runDirectDatabaseTests() {
         productionRunVersion: 3,
         runStageAtExecution: 'published',
         storyId: dStoryId,
-        storyVersion: 2,
+        storyVersion: 3,
         storyContentRevision: 2,
         contentFingerprint: 'fp-sixth-backfill-rev2',
         rulesetVersion: 'phase6-density-v2',
@@ -3098,15 +3066,33 @@ async function runDirectDatabaseTests() {
       });
 
       await client.query(
-        `INSERT INTO public.stories (id, title, slug, summary, status, published_at, content_fingerprint)
-         VALUES ($1, 'Sixth Pass Backfill Story', 'sixth-pass-backfill-story', 'Summary', 'published', now(), 'fp-sixth-backfill-rev2')`,
+        `INSERT INTO public.stories (id, title, slug, summary, status, content_fingerprint)
+         VALUES ($1, 'Sixth Pass Backfill Story', 'sixth-pass-backfill-story', 'Summary', 'scheduled', 'fp-sixth-backfill-rev2')`,
         [dStoryId],
       );
-      // Material edit bumps both story version (1 -> 2) and content_revision (1 -> 2)
       await client.query(
-        `UPDATE public.stories SET title = 'Sixth Pass Backfill Story Edited' WHERE id = $1`,
+        `INSERT INTO public.consumed_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, consumed_by)
+         VALUES ('fixture-auth-sixth-bf', $1, 'fixture-nonce-sixth-bf', 'fp-sixth-backfill-rev2', 'pkg-sixth-bf', 'sixth-pass-fixture')`,
         [dStoryId],
       );
+      // Material edit bumps both story version (1 -> 2) and content_revision (1 -> 2) before publishing
+      await client.query(
+        `UPDATE public.stories SET title = 'Sixth Pass Backfill Story Edited', content_fingerprint = 'fp-sixth-backfill-rev2' WHERE id = $1`,
+        [dStoryId],
+      );
+      await client.query('BEGIN');
+      await client.query('SET LOCAL ROLE publication_security_owner');
+      await client.query(
+        `UPDATE public.stories
+            SET status = 'published',
+                published_at = now(),
+                publication_authorization_id = 'fixture-auth-sixth-bf',
+                authorized_candidate_sha256 = 'fp-sixth-backfill-rev2',
+                content_fingerprint = 'fp-sixth-backfill-rev2'
+          WHERE id = $1`,
+        [dStoryId],
+      );
+      await client.query('COMMIT');
       await client.query(
         `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, story_slug, created_at)
          VALUES ($1, 'sixth-pass-bf-topic', 'Sixth Pass Backfill Topic', 'briefing', 'Policy', 'sixth-pass-tester', 'published', 3, $2, 'sixth-pass-backfill-story', '2026-12-17T00:00:00.000Z')`,
@@ -3117,7 +3103,7 @@ async function runDirectDatabaseTests() {
       let wrongStageBackfillBlocked = false;
       try {
         await client.query(
-          `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'awaiting_human_approval', 2, 2)`,
+          `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'awaiting_human_approval', 3, 2)`,
           [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
         );
       } catch {
@@ -3126,7 +3112,7 @@ async function runDirectDatabaseTests() {
       assert(wrongStageBackfillBlocked, 'Sixth Pass Test D (DB): mismatched p_expected_run_stage rejected against locked run row');
 
       await client.query(
-        `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'published', 2, 2)`,
+        `SELECT newsroom.fn_gsr_backfill_phase6_machine_evidence($1::uuid, $2::uuid, 'fp-sixth-backfill-rev2', 'phase6-density-v2', $3::timestamptz, $4, true, $5::jsonb, $6::jsonb, $7::uuid, $8, 3, 'published', 3, 2)`,
         [dRunId, dStoryId, dExecutedAt, dExpectedDigest, JSON.stringify(dMetrics), JSON.stringify(dThresholds), gsrEditorId, dReason],
       );
 
@@ -3175,7 +3161,7 @@ async function runDirectDatabaseTests() {
         persistedBf.execution_source === 'historical_backfill' &&
           persistedBf.production_run_version === 3 &&
           persistedBf.run_stage_at_execution === 'published' &&
-          persistedBf.story_version === 2 &&
+          persistedBf.story_version === 3 &&
           persistedBf.story_content_revision === 2 &&
           persistedBf.output_digest === recomputedFromUtcPlus00 &&
           persistedBf.output_digest === recomputedFromIstPlus0530 &&

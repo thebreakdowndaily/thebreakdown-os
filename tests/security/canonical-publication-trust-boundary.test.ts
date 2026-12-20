@@ -160,6 +160,93 @@ async function applySqlFile(client: Client, filePath: string) {
   await client.query(sql);
 }
 
+function makeFullPhaseCriteria(phaseId: number) {
+  const counts: Record<number, number> = { 1: 8, 2: 6, 3: 10, 4: 12, 5: 12, 6: 12, 7: 10 };
+  const n = counts[phaseId] ?? 6;
+  return Array.from({ length: n }, (_, i) => ({ id: `${phaseId}.${i + 1}`, passed: true }));
+}
+
+async function seedAuthenticatedGsrQuorum(
+  client: Client,
+  storyId: string,
+  candSha: string,
+  opts: { includeSecondExpert?: boolean; includePhase6Evidence?: boolean; phaseCount?: number } = {},
+) {
+  const includeSecond = opts.includeSecondExpert ?? true;
+  const includeP6 = opts.includePhase6Evidence ?? true;
+  const phaseCount = opts.phaseCount ?? 7;
+  const fp = `sha256:${candSha}`;
+
+  const adminId = crypto.randomUUID();
+  const exp1Id = crypto.randomUUID();
+  const exp2Id = crypto.randomUUID();
+  await client.query(
+    `INSERT INTO auth.users (id, email) VALUES ($1, $2), ($3, $4), ($5, $6) ON CONFLICT DO NOTHING`,
+    [adminId, `admin-${adminId.slice(0, 8)}@test`, exp1Id, `exp1-${exp1Id.slice(0, 8)}@test`, exp2Id, `exp2-${exp2Id.slice(0, 8)}@test`],
+  );
+
+  const prof1 = crypto.randomUUID();
+  const prof2 = crypto.randomUUID();
+  await client.query(
+    `INSERT INTO newsroom.gsr_reviewer_profiles (id, user_id, display_name, profile_type, discipline_or_perspective, verification_state, approved_by_user_id, approved_at)
+     VALUES ($1, $2, 'Expert One', 'external_expert', 'economics', 'active', $5, now()),
+            ($3, $4, 'Expert Two', 'external_expert', 'law', 'active', $5, now())`,
+    [prof1, exp1Id, prof2, exp2Id, adminId],
+  );
+
+  for (let p = 1; p <= phaseCount; p++) {
+    const a1 = crypto.randomUUID();
+    await client.query(
+      `INSERT INTO newsroom.gsr_review_assignments (id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+       VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'assigned')`,
+      [a1, storyId, p, prof1, exp1Id, adminId, fp],
+    );
+    // Authenticate as exp1Id via JWT claims so fn_gsr_bind_review_event enforces real reviewer identity
+    await client.query('BEGIN');
+    await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: exp1Id, role: 'authenticated' })]);
+    await client.query('SET LOCAL ROLE authenticated');
+    await client.query(
+      `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, conflict_of_interest_declared)
+       VALUES ($1, $2, $3, $4, $5, 'external_expert', $6, 1, 'pass', 'submitted', $7::jsonb, false)`,
+      [a1, storyId, p, exp1Id, prof1, fp, JSON.stringify(makeFullPhaseCriteria(p))],
+    );
+    await client.query('COMMIT');
+    if (p === 1 && includeSecond) {
+      const a2 = crypto.randomUUID();
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_assignments (id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
+         VALUES ($1, $2, 1, $3, $4, $5, $6, 1, 'assigned')`,
+        [a2, storyId, prof2, exp2Id, adminId, fp],
+      );
+      await client.query('BEGIN');
+      await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: exp2Id, role: 'authenticated' })]);
+      await client.query('SET LOCAL ROLE authenticated');
+      await client.query(
+        `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, conflict_of_interest_declared)
+         VALUES ($1, $2, 1, $3, $4, 'external_expert', $5, 1, 'pass', 'submitted', $6::jsonb, false)`,
+        [a2, storyId, exp2Id, prof2, fp, JSON.stringify(makeFullPhaseCriteria(1))],
+      );
+      await client.query('COMMIT');
+    }
+  }
+
+  if (includeP6) {
+    const runId = crypto.randomUUID();
+    const { rows: [st] } = await client.query(`SELECT version, content_revision FROM public.stories WHERE id = $1`, [storyId]);
+    const digest = crypto.createHash('sha256').update(`p6-${storyId}`).digest('hex');
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, created_at)
+       VALUES ($1, $2, 'canonical-p6', 'explainer', 'policy', 'test-editor', 'awaiting_human_approval', 1, $3, now() - interval '5 minutes')`,
+      [runId, `idem-${runId}`, storyId],
+    );
+    await client.query(
+      `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision)
+       VALUES ($1, 1, $2, $3, $4, 'v1', now(), $5, true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', $6)`,
+      [runId, storyId, st.version, fp, digest, st.content_revision ?? 1],
+    );
+  }
+}
+
 async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwardFiles: string[], migDir: string, canonFile: string) {
   console.log(`\n=== ${pathLabel} ===`);
   const { pg, port, dataDir } = await createCluster(pathLabel.toLowerCase());
@@ -227,6 +314,39 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     assert(roleCheck.authed_exec === false, `${pathLabel}: authenticated denied EXECUTE on fn_execute_publication`);
     assert(roleCheck.authenticator_exec === false, `${pathLabel}: authenticator denied EXECUTE on fn_execute_publication`);
     assert(roleCheck.pw_exec === true, `${pathLabel}: publisher_worker granted EXECUTE on fn_execute_publication`);
+
+    // Verify Ed25519 verifier RPCs are NOT executable by PostgREST or service_role
+    const { rows: verifierRows } = await client.query(`
+      SELECT
+        has_function_privilege('anon', 'public.fn_verify_ed25519(bytea,text,text)', 'EXECUTE') AS anon_v,
+        has_function_privilege('authenticated', 'public.fn_verify_ed25519(bytea,text,text)', 'EXECUTE') AS authed_v,
+        has_function_privilege('authenticator', 'public.fn_verify_ed25519(bytea,text,text)', 'EXECUTE') AS auth_v,
+        has_function_privilege('service_role', 'public.fn_verify_ed25519(bytea,text,text)', 'EXECUTE') AS sr_v
+    `);
+    const vr = verifierRows[0];
+    assert(
+      vr.anon_v === false && vr.authed_v === false && vr.auth_v === false && vr.sr_v === false,
+      `${pathLabel}: fn_verify_ed25519 denied to anon/authenticated/authenticator/service_role`,
+    );
+
+    // Test RLS role boundaries with SET ROLE
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE publication_broker');
+    await assertRejects(
+      () => client.query(`INSERT INTO public.consumed_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, consumed_by) VALUES ('x', gen_random_uuid(), 'n', 'c', 'p', 'broker')`),
+      /42501|permission denied/i,
+      `${pathLabel}: publication_broker denied INSERT on consumed_release_authorizations`,
+    );
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE eic_key_registry_admin');
+    await assertRejects(
+      () => client.query(`SELECT public.fn_execute_publication(gen_random_uuid())`),
+      /42501|permission denied/i,
+      `${pathLabel}: eic_key_registry_admin denied EXECUTE on fn_execute_publication`,
+    );
+    await client.query('ROLLBACK');
 
     // Verify retired RPCs revoked from service_role
     const { rows: retiredRows } = await client.query(`
@@ -377,6 +497,81 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     );
     const { rows: [badRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [badOpId]);
     assert(badRes.r.success === false && badRes.r.code === '23514', `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`);
+
+    // Test 5b: JSON overallPassed=true WITHOUT authenticated GSR ledger quorum is REJECTED
+    const noGsrOpId = crypto.randomUUID();
+    const noGsrAuthId = `auth-nogsr-${crypto.randomUUID()}`;
+    const noGsrExp = new Date(Date.now() + 3600_000).toISOString();
+    const noGsrNonce = `nonce-nogsr-${crypto.randomUUID()}`;
+    const noGsrPayload = buildV2Payload({
+      authorizationId: noGsrAuthId, storyId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: noGsrExp, nonce: noGsrNonce,
+      packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
+    });
+    const noGsrSig = crypto.sign(null, Buffer.from(noGsrPayload, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [noGsrAuthId, storyId, noGsrNonce, `sha256:${candSha}`, pkgSha, keyId, noGsrExp, candId, regVer, noGsrPayload, noGsrSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [noGsrOpId, `op-${noGsrOpId}`, storyId, candId, noGsrAuthId, schedId],
+    );
+    const { rows: [noGsrRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [noGsrOpId]);
+    assert(noGsrRes.r.success === false && noGsrRes.r.code === '23514', `${pathLabel}: JSON-only overallPassed without GSR ledger quorum rejected (23514)`);
+
+    // Seed full authenticated 7-phase GSR quorum + 2 distinct external experts + Phase 6 machine evidence
+    await seedAuthenticatedGsrQuorum(client, storyId, candSha);
+
+    // Test 5c: Edit-then-restore-fingerprint tampering attack on an isolated story is REJECTED
+    const tampStoryId = crypto.randomUUID();
+    const tampCandId = crypto.randomUUID();
+    const tampOpId = crypto.randomUUID();
+    const tampAuthId = `auth-tamp-${crypto.randomUUID()}`;
+    const tampExp = new Date(Date.now() + 3600_000).toISOString();
+    const tampNonce = `nonce-tamp-${crypto.randomUUID()}`;
+    const tampCandPayload = JSON.stringify({
+      id: tampStoryId,
+      slug: `tamp-story-${tampStoryId.slice(0, 8)}`,
+      title: 'Original Title Before Tampering',
+      claims: [{ claim: 'Verified', archiveId: 'arch-tamp-1', isLegacy: false }],
+    });
+    const tampSha = crypto.createHash('sha256').update(tampCandPayload).digest('hex');
+    const tampPayload = buildV2Payload({
+      authorizationId: tampAuthId, storyId: tampStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: tampExp, nonce: tampNonce,
+      packageSha256: pkgSha, candidateSha256: tampSha, registryVersion: regVer, keyId,
+    });
+    const tampSig = crypto.sign(null, Buffer.from(tampPayload, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact, claims)
+       VALUES ($1, $2, 'Original Title Before Tampering', 'scheduled'::public.story_status, $3, $4::jsonb, false, $5::jsonb)`,
+      [tampStoryId, `tamp-story-${tampStoryId.slice(0, 8)}`, `sha256:${tampSha}`, JSON.stringify(makePassingGsrAudit(tampStoryId, tampSha)), JSON.stringify([{ claim: 'Verified', archiveId: 'arch-tamp-1', isLegacy: false }])],
+    );
+    await seedAuthenticatedGsrQuorum(client, tampStoryId, tampSha);
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [tampCandId, tampStoryId, tampCandPayload, tampSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [tampAuthId, tampStoryId, tampNonce, `sha256:${tampSha}`, pkgSha, keyId, tampExp, tampCandId, regVer, tampPayload, tampSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [tampOpId, `op-${tampOpId}`, tampStoryId, tampCandId, tampAuthId],
+    );
+    await client.query(`UPDATE public.stories SET title = 'TAMPERED AFTER SIGNING' WHERE id = $1`, [tampStoryId]);
+    await client.query(`UPDATE public.stories SET content_fingerprint = $2 WHERE id = $1`, [tampStoryId, `sha256:${tampSha}`]);
+    const { rows: [tampRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [tampOpId]);
+    assert(tampRes.r.success === false && tampRes.r.code === '23514', `${pathLabel}: edit-then-restore-fingerprint attack rejected (23514)`);
+    const { rows: [tampAudit] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [tampOpId]);
+    assert(tampAudit.c === 0, `${pathLabel}: zero publication_executed audit rows after tampering rejection`);
 
     // Test 6: Valid signed V2 authorization succeeds atomically + idempotent replay
     const expIso = new Date(Date.now() + 3600_000).toISOString();

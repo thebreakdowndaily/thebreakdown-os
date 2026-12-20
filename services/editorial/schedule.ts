@@ -46,6 +46,8 @@ export interface ValidateAndPublishOptions {
   staleClaimMaxAgeMinutes?: number;
   vault?: import('@/services/intelligence/evidence-vault.service').EvidenceVaultService;
   gsrLedger?: import('@/services/editorial/gsr-ledger.service').GsrLedgerService;
+  publicationOperationId?: string;
+  publicationExecutor?: import('@/lib/editorial/canonical-publication-broker').CanonicalPublicationExecutor;
 }
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import type {
@@ -609,14 +611,17 @@ async function validateAndPublishEntry(
       // `public.fn_execute_publication(uuid)` through a dedicated publisher_worker
       // executor; fail closed if no durable operation / executor credentials exist.
       const { executeCanonicalPublication } = await import('@/lib/editorial/canonical-publication-broker');
-      const execResult = await executeCanonicalPublication({
-        operationId: (options as { publicationOperationId?: string }).publicationOperationId ?? '',
-        storyId,
-        scheduleId,
-        claimToken: claimFence,
-        expectedStoryVersion,
-        contentFingerprint: approvedFingerprint,
-      });
+      const execResult = await executeCanonicalPublication(
+        {
+          operationId: options.publicationOperationId ?? '',
+          storyId,
+          scheduleId,
+          claimToken: claimFence,
+          expectedStoryVersion,
+          contentFingerprint: approvedFingerprint,
+        },
+        options.publicationExecutor,
+      );
 
       const effectivePublishedAt = execResult.publishedAt || publishedAt;
       result.publishedAt = effectivePublishedAt;

@@ -23,14 +23,17 @@
 -- Does NOT seed any EIC identity, private key, or LOGIN credential.
 -- =============================================================================
 
--- Ensure pgcrypto is available for Ed25519 SHA-512 & SHA-256 digests.
+-- Ensure pgcrypto is available for Ed25519 SHA-512 & candidate SHA-256 digests.
+-- Fail visibly rather than silently swallowing a missing extension.
+CREATE SCHEMA IF NOT EXISTS extensions;
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+
 DO $$
 BEGIN
-  IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
-    CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+  IF to_regprocedure('extensions.digest(bytea,text)') IS NULL
+     AND to_regprocedure('public.digest(bytea,text)') IS NULL THEN
+    RAISE EXCEPTION 'Required cryptographic function digest(bytea, text) from pgcrypto is missing.';
   END IF;
-EXCEPTION WHEN OTHERS THEN
-  NULL;
 END $$;
 
 -- ── 1. Restricted NOLOGIN roles (no credentials seeded) ─────────────────────
@@ -299,7 +302,108 @@ BEGIN
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_events ON newsroom.gsr_review_events';
     EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_events ON newsroom.gsr_review_events FOR SELECT TO publication_security_owner USING (true)';
   END IF;
+  IF to_regclass('newsroom.gsr_reviewer_profiles') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_reviewer_profiles TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_profiles ON newsroom.gsr_reviewer_profiles';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_profiles ON newsroom.gsr_reviewer_profiles FOR SELECT TO publication_security_owner USING (true)';
+  END IF;
+  IF to_regclass('newsroom.gsr_phase6_machine_evidence') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_phase6_machine_evidence TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence FOR SELECT TO publication_security_owner USING (true)';
+  END IF;
 END $$;
+
+-- Explicit least-privilege RLS policies on all 6 trust-boundary tables
+-- (mirrors and hardens Staging 039 policy model).
+DROP POLICY IF EXISTS publication_owner_keys ON public.eic_signing_keys;
+CREATE POLICY publication_owner_keys ON public.eic_signing_keys
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS admin_keys_select ON public.eic_signing_keys;
+CREATE POLICY admin_keys_select ON public.eic_signing_keys
+  FOR SELECT TO eic_key_registry_admin USING (true);
+DROP POLICY IF EXISTS admin_keys_insert ON public.eic_signing_keys;
+CREATE POLICY admin_keys_insert ON public.eic_signing_keys
+  FOR INSERT TO eic_key_registry_admin WITH CHECK (algorithm = 'ed25519');
+DROP POLICY IF EXISTS broker_keys_read ON public.eic_signing_keys;
+CREATE POLICY broker_keys_read ON public.eic_signing_keys
+  FOR SELECT TO publication_broker USING (true);
+DROP POLICY IF EXISTS worker_keys_read ON public.eic_signing_keys;
+CREATE POLICY worker_keys_read ON public.eic_signing_keys
+  FOR SELECT TO publisher_worker USING (true);
+DROP POLICY IF EXISTS service_role_keys_read ON public.eic_signing_keys;
+CREATE POLICY service_role_keys_read ON public.eic_signing_keys
+  FOR SELECT TO service_role USING (true);
+
+DROP POLICY IF EXISTS publication_owner_candidates ON public.publication_candidates;
+CREATE POLICY publication_owner_candidates ON public.publication_candidates
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS broker_candidates_select ON public.publication_candidates;
+CREATE POLICY broker_candidates_select ON public.publication_candidates
+  FOR SELECT TO publication_broker USING (true);
+DROP POLICY IF EXISTS broker_candidates_insert ON public.publication_candidates;
+CREATE POLICY broker_candidates_insert ON public.publication_candidates
+  FOR INSERT TO publication_broker WITH CHECK (true);
+DROP POLICY IF EXISTS worker_candidates_read ON public.publication_candidates;
+CREATE POLICY worker_candidates_read ON public.publication_candidates
+  FOR SELECT TO publisher_worker USING (true);
+DROP POLICY IF EXISTS service_role_candidates_read ON public.publication_candidates;
+CREATE POLICY service_role_candidates_read ON public.publication_candidates
+  FOR SELECT TO service_role USING (true);
+
+DROP POLICY IF EXISTS publication_owner_vra ON public.verified_release_authorizations;
+CREATE POLICY publication_owner_vra ON public.verified_release_authorizations
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS broker_vra_select ON public.verified_release_authorizations;
+CREATE POLICY broker_vra_select ON public.verified_release_authorizations
+  FOR SELECT TO publication_broker USING (decision = 'authorize_release');
+DROP POLICY IF EXISTS broker_vra_insert ON public.verified_release_authorizations;
+CREATE POLICY broker_vra_insert ON public.verified_release_authorizations
+  FOR INSERT TO publication_broker WITH CHECK (decision = 'authorize_release');
+DROP POLICY IF EXISTS broker_vra_revoke ON public.verified_release_authorizations;
+CREATE POLICY broker_vra_revoke ON public.verified_release_authorizations
+  FOR UPDATE TO publication_broker
+  USING (COALESCE(is_revoked, false) = false AND consumed_at IS NULL)
+  WITH CHECK (is_revoked IS TRUE);
+DROP POLICY IF EXISTS worker_vra_select ON public.verified_release_authorizations;
+CREATE POLICY worker_vra_select ON public.verified_release_authorizations
+  FOR SELECT TO publisher_worker USING (decision = 'authorize_release');
+
+DROP POLICY IF EXISTS publication_owner_cra ON public.consumed_release_authorizations;
+CREATE POLICY publication_owner_cra ON public.consumed_release_authorizations
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS broker_consumed_select ON public.consumed_release_authorizations;
+CREATE POLICY broker_consumed_select ON public.consumed_release_authorizations
+  FOR SELECT TO publication_broker USING (true);
+DROP POLICY IF EXISTS worker_consumed_select ON public.consumed_release_authorizations;
+CREATE POLICY worker_consumed_select ON public.consumed_release_authorizations
+  FOR SELECT TO publisher_worker USING (true);
+DROP POLICY IF EXISTS service_role_consumed_select ON public.consumed_release_authorizations;
+CREATE POLICY service_role_consumed_select ON public.consumed_release_authorizations
+  FOR SELECT TO service_role USING (true);
+
+DROP POLICY IF EXISTS publication_owner_operations ON public.publication_operations;
+CREATE POLICY publication_owner_operations ON public.publication_operations
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS broker_operations_select ON public.publication_operations;
+CREATE POLICY broker_operations_select ON public.publication_operations
+  FOR SELECT TO publication_broker USING (true);
+DROP POLICY IF EXISTS broker_operations_insert ON public.publication_operations;
+CREATE POLICY broker_operations_insert ON public.publication_operations
+  FOR INSERT TO publication_broker WITH CHECK (status = 'pending');
+DROP POLICY IF EXISTS worker_operations_read ON public.publication_operations;
+CREATE POLICY worker_operations_read ON public.publication_operations
+  FOR SELECT TO publisher_worker USING (true);
+DROP POLICY IF EXISTS service_role_operations_read ON public.publication_operations;
+CREATE POLICY service_role_operations_read ON public.publication_operations
+  FOR SELECT TO service_role USING (true);
+
+DROP POLICY IF EXISTS publication_owner_audit ON public.publication_audit_events;
+CREATE POLICY publication_owner_audit ON public.publication_audit_events
+  FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+DROP POLICY IF EXISTS broker_audit_read ON public.publication_audit_events;
+CREATE POLICY broker_audit_read ON public.publication_audit_events
+  FOR SELECT TO publication_broker USING (true);
 
 -- ── 4. Pure PL/pgSQL Ed25519 signature verifier (idempotent) ────────────────
 CREATE OR REPLACE FUNCTION public.fn_ed25519_decode_signature(p_sig text)
@@ -646,6 +750,30 @@ ALTER FUNCTION public.fn_verify_release_authorization_crypto(
   public.publication_candidates
 ) OWNER TO publication_security_owner;
 
+REVOKE ALL ON FUNCTION public.fn_ed25519_decode_signature(text) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_decode_spki_pem(text) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_le_bytes_to_num(bytea) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_mod_pow(numeric, numeric, numeric) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_point_add(numeric[], numeric[]) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_scalar_mul(numeric, numeric[]) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_point_decompress(bytea) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_ed25519_is_prime_subgroup_point(numeric[]) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+REVOKE ALL ON FUNCTION public.fn_verify_ed25519(bytea, text, text) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_decode_signature(text) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_decode_spki_pem(text) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_le_bytes_to_num(bytea) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_mod_pow(numeric, numeric, numeric) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_point_add(numeric[], numeric[]) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_scalar_mul(numeric, numeric[]) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_point_decompress(bytea) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_is_prime_subgroup_point(numeric[]) FROM authenticator';
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_verify_ed25519(bytea, text, text) FROM authenticator';
+  END IF;
+END $$;
+
 REVOKE ALL ON FUNCTION public.fn_verify_release_authorization_crypto(
   public.verified_release_authorizations,
   public.eic_signing_keys,
@@ -669,6 +797,7 @@ DECLARE
   v_key          public.eic_signing_keys%ROWTYPE;
   v_payload      JSONB;
   v_digest       TEXT;
+  v_computed_sha TEXT;
   v_audit        JSONB;
   v_claim        JSONB;
   v_archive      TEXT;
@@ -677,6 +806,11 @@ DECLARE
   v_gate_checks  JSONB;
   v_triggered_by TEXT;
   v_coi_count    INT := 0;
+  v_fail_count   INT := 0;
+  v_passed_phases INT := 0;
+  v_p1_experts   INT := 0;
+  v_p6_ev_count  INT := 0;
+  v_norm_fp      TEXT;
   v_result       JSONB;
 BEGIN
   -- Structural invocation guard: PostgREST terminates as `authenticator` and
@@ -751,6 +885,13 @@ BEGIN
     END IF;
 
     v_digest := lower(v_cand.candidate_sha256);
+    -- Independently recompute SHA-256 over the stored canonical candidate payload
+    -- bytes (never trust a caller-supplied digest column alone).
+    v_computed_sha := encode(pg_catalog.sha256(convert_to(v_cand.canonical_payload, 'UTF8')), 'hex');
+    IF v_computed_sha IS DISTINCT FROM v_digest THEN
+      RAISE EXCEPTION 'Gate Violation: candidate_sha256 (%) does not match SHA-256 of canonical_payload (%).',
+        v_digest, v_computed_sha USING ERRCODE = '23514';
+    END IF;
     IF lower(regexp_replace(v_auth.candidate_sha256, '^sha256:', '', 'i')) <> v_digest THEN
       RAISE EXCEPTION 'Gate Violation: authorization digest does not match the immutable candidate snapshot.' USING ERRCODE = '23514';
     END IF;
@@ -794,7 +935,32 @@ BEGIN
       RAISE EXCEPTION 'Gate Violation: story % no longer matches the authorized candidate digest.', v_op.story_id USING ERRCODE = '23514';
     END IF;
 
-    -- 7-Phase Gold Standard Review validation
+    -- Independently compare persisted story content against the immutable
+    -- canonical candidate payload (blocks edit-then-restore-fingerprint attacks).
+    v_payload := v_cand.canonical_payload::jsonb;
+    IF (v_payload ? 'slug') AND v_story.slug IS DISTINCT FROM (v_payload->>'slug') THEN
+      RAISE EXCEPTION 'Gate Violation: story slug does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'title') AND v_story.title IS DISTINCT FROM (v_payload->>'title') THEN
+      RAISE EXCEPTION 'Gate Violation: story title does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'headline') AND COALESCE(v_story.headline, '') IS DISTINCT FROM COALESCE(v_payload->>'headline', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story headline does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'summary') AND COALESCE(v_story.summary, '') IS DISTINCT FROM COALESCE(v_payload->>'summary', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story summary does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'blocks') AND COALESCE(v_story.blocks, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'blocks', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story blocks do not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'sources') AND COALESCE(v_story.sources, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'sources', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story sources do not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'claims') AND COALESCE(v_story.claims, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'claims', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story claims do not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+
+    -- 7-Phase Gold Standard Review validation (JSON structure)
     v_audit := v_story.gold_standard_audit;
     IF v_audit IS NULL THEN
       RAISE EXCEPTION 'Gate Violation: story % has no Gold Standard Review audit.', v_op.story_id USING ERRCODE = '23514';
@@ -807,6 +973,10 @@ BEGIN
     END IF;
     IF lower(regexp_replace(COALESCE(v_audit->>'contentFingerprint', ''), '^sha256:', '', 'i')) <> v_digest THEN
       RAISE EXCEPTION 'Gate Violation: Gold Standard audit fingerprint does not match the authorized candidate.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_audit ? 'contentRevision')
+       AND (v_audit->>'contentRevision')::int IS DISTINCT FROM COALESCE(v_story.content_revision, 1) THEN
+      RAISE EXCEPTION 'Gate Violation: Gold Standard audit contentRevision does not match current story content_revision.' USING ERRCODE = '23514';
     END IF;
     IF COALESCE((v_audit->>'completedPhasesCount')::int, -1) <> 7 THEN
       RAISE EXCEPTION 'Gate Violation: Gold Standard audit does not record all 7 completed phases.' USING ERRCODE = '23514';
@@ -826,8 +996,12 @@ BEGIN
       END IF;
     END LOOP;
 
-    -- Unresolved COI check against authenticated GSR ledger (when present)
+    -- Real authenticated GSR ledger quorum verification (JSON overallPassed
+    -- alone CANNOT authorize publication when the ledger tables exist).
     IF to_regclass('newsroom.gsr_review_events') IS NOT NULL THEN
+      v_norm_fp := v_digest;
+
+      -- 1) Reject unresolved COI declarations
       SELECT count(*) INTO v_coi_count
         FROM newsroom.gsr_review_events e
        WHERE e.story_id = v_op.story_id
@@ -842,6 +1016,84 @@ BEGIN
       IF v_coi_count > 0 THEN
         RAISE EXCEPTION 'Gate Violation: story % has % unresolved conflict-of-interest review event(s).', v_op.story_id, v_coi_count
           USING ERRCODE = '23514';
+      END IF;
+
+      -- 2) Reject any active non-passing review event for the bound digest
+      SELECT count(*) INTO v_fail_count
+        FROM newsroom.gsr_review_events e
+       WHERE e.story_id = v_op.story_id
+         AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+         AND e.event_kind = 'submitted'
+         AND e.decision IN ('fail', 'revision_required')
+         AND NOT EXISTS (
+           SELECT 1
+             FROM newsroom.gsr_review_events s
+            WHERE s.superseded_event_id = e.id
+              AND s.event_kind IN ('superseded', 'revoked')
+         );
+      IF v_fail_count > 0 THEN
+        RAISE EXCEPTION 'Gate Violation: story % has % active failing/revision-required GSR event(s).', v_op.story_id, v_fail_count
+          USING ERRCODE = '23514';
+      END IF;
+
+      -- 3) Require active passing approvals for ALL 7 phases bound to this digest
+      SELECT count(DISTINCT e.phase_id) INTO v_passed_phases
+        FROM newsroom.gsr_review_events e
+       WHERE e.story_id = v_op.story_id
+         AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+         AND e.event_kind = 'submitted'
+         AND e.decision = 'pass'
+         AND NOT EXISTS (
+           SELECT 1
+             FROM newsroom.gsr_review_events s
+            WHERE s.superseded_event_id = e.id
+              AND s.event_kind IN ('superseded', 'revoked')
+         );
+      IF v_passed_phases < 7 THEN
+        RAISE EXCEPTION 'Gate Violation: authenticated GSR ledger has only %/7 passing phase(s) for candidate digest %.',
+          v_passed_phases, v_norm_fp USING ERRCODE = '23514';
+      END IF;
+
+      -- 4) Phase 1 independent quorum: >= 2 distinct active external experts
+      IF to_regclass('newsroom.gsr_reviewer_profiles') IS NOT NULL THEN
+        SELECT count(DISTINCT e.reviewer_user_id) INTO v_p1_experts
+          FROM newsroom.gsr_review_events e
+          JOIN newsroom.gsr_reviewer_profiles p
+            ON p.id = e.reviewer_profile_id
+           AND p.user_id = e.reviewer_user_id
+         WHERE e.story_id = v_op.story_id
+           AND e.phase_id = 1
+           AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+           AND e.event_kind = 'submitted'
+           AND e.decision = 'pass'
+           AND p.profile_type = 'external_expert'
+           AND p.verification_state = 'active'
+           AND NOT EXISTS (
+             SELECT 1
+               FROM newsroom.gsr_review_events s
+              WHERE s.superseded_event_id = e.id
+                AND s.event_kind IN ('superseded', 'revoked')
+           );
+        IF v_p1_experts < 2 THEN
+          RAISE EXCEPTION 'Gate Violation: Phase 1 requires >= 2 distinct active external_expert approvals (found %).',
+            v_p1_experts USING ERRCODE = '23514';
+        END IF;
+      END IF;
+
+      -- 5) Phase 6 machine evidence provenance bound to current content_revision
+      IF to_regclass('newsroom.gsr_phase6_machine_evidence') IS NOT NULL THEN
+        SELECT count(*) INTO v_p6_ev_count
+          FROM newsroom.gsr_phase6_machine_evidence ev
+         WHERE ev.story_id = v_op.story_id
+           AND lower(regexp_replace(ev.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+           AND ev.execution_source = 'server_machine_execution'
+           AND ev.run_stage_at_execution = 'awaiting_human_approval'
+           AND ev.story_content_revision = COALESCE(v_story.content_revision, 1)
+           AND ev.passed = true;
+        IF v_p6_ev_count < 1 THEN
+          RAISE EXCEPTION 'Gate Violation: missing current passed Phase 6 server_machine_execution evidence for content_revision % and digest %.',
+            COALESCE(v_story.content_revision, 1), v_norm_fp USING ERRCODE = '23514';
+        END IF;
       END IF;
     END IF;
 

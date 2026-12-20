@@ -47,7 +47,10 @@ jobs:
         run: npm run test:security
 
       - name: 5. Database & Migration Safety Gate
-        run: npm run test:migration
+        run: |
+          npm run test:migration
+          npm run test:migration-reconciliation
+          npm run test:trust-boundary
 
       - name: 6. Unit & Domain Test Suite
         run: npm run test
