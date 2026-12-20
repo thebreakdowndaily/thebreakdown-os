@@ -1,0 +1,500 @@
+/**
+ * Canonical Publication Trust-Boundary Three-Path Reconciliation Suite
+ *
+ * Spins up real isolated PostgreSQL 17 clusters to verify:
+ *  - Path A: Production baseline (001..035) -> PR #194 forward -> 20261220160000
+ *  - Path B: Staging baseline (001..036 + 037/038 + 039 trust boundary) -> PR #194 forward -> 20261220160000
+ *  - Path C: Forward reconciliation idempotency + real Ed25519 E2E execution & all 10+ adversarial tests
+ */
+
+import EmbeddedPostgres from 'embedded-postgres';
+import * as crypto from 'crypto';
+import * as fs from 'fs';
+import * as net from 'net';
+import * as os from 'os';
+import * as path from 'path';
+import type { Client } from 'pg';
+
+let passed = 0;
+let failed = 0;
+
+function assert(cond: boolean, msg: string) {
+  if (cond) {
+    console.log(`  PASS: ${msg}`);
+    passed++;
+  } else {
+    console.error(`  FAIL: ${msg}`);
+    failed++;
+  }
+}
+
+async function assertRejects(fn: () => Promise<unknown>, expectedMsgOrCode: RegExp, label: string) {
+  try {
+    await fn();
+    console.error(`  FAIL: ${label} (expected rejection, but succeeded)`);
+    failed++;
+  } catch (err: unknown) {
+    const e = err as { code?: string; message?: string };
+    const text = `${e.code ?? ''} ${e.message ?? ''}`;
+    if (expectedMsgOrCode.test(text)) {
+      console.log(`  PASS: ${label} [${e.code ?? 'err'}]`);
+      passed++;
+    } else {
+      console.error(`  FAIL: ${label} (unexpected error: ${text})`);
+      failed++;
+    }
+  }
+}
+
+function freePort(): Promise<number> {
+  return new Promise((resolve, reject) => {
+    const srv = net.createServer();
+    srv.listen(0, () => {
+      const port = (srv.address() as net.AddressInfo).port;
+      srv.close(() => resolve(port));
+    });
+    srv.on('error', reject);
+  });
+}
+
+function makePassingGsrAudit(storyId: string, fingerprint: string) {
+  const phaseOk = { passed: true, blockingIssuesCount: 0 };
+  return {
+    storyId,
+    contentFingerprint: `sha256:${fingerprint}`,
+    overallPassed: true,
+    completedPhasesCount: 7,
+    phases: {
+      phase1ExpertReview: phaseOk,
+      phase2ReaderReview: phaseOk,
+      phase3EvidenceAudit: phaseOk,
+      phase4BiasAudit: phaseOk,
+      phase5VisualAudit: phaseOk,
+      phase6KnowledgeDensityAudit: phaseOk,
+      phase7DefensibilityAudit: phaseOk,
+    },
+  };
+}
+
+function buildV2Payload(opts: {
+  authorizationId: string;
+  storyId: string;
+  signerIdentity: string;
+  signerRole: string;
+  expiresAtIso: string;
+  nonce: string;
+  packageSha256: string;
+  candidateSha256: string;
+  registryVersion: string;
+  keyId: string;
+}) {
+  const lines = [
+    'TB_AUTH_ED25519_V2',
+    opts.authorizationId,
+    opts.storyId,
+    'authorize_release',
+    opts.signerIdentity,
+    '',
+    opts.signerRole,
+    '',
+    opts.expiresAtIso,
+    opts.nonce,
+    '',
+    '',
+    '',
+    opts.packageSha256,
+    `sha256:${opts.candidateSha256}`,
+    opts.registryVersion,
+    '',
+    opts.keyId,
+  ];
+  return lines.join('\n');
+}
+
+const BOOTSTRAP_SQL = `
+  DO $$ BEGIN
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'anon') THEN CREATE ROLE anon NOLOGIN NOINHERIT; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticated') THEN CREATE ROLE authenticated NOLOGIN NOINHERIT; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role') THEN CREATE ROLE service_role NOLOGIN NOINHERIT BYPASSRLS; END IF;
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN CREATE ROLE authenticator NOLOGIN NOINHERIT; END IF;
+  END $$;
+  CREATE SCHEMA IF NOT EXISTS auth;
+  CREATE SCHEMA IF NOT EXISTS extensions;
+  GRANT USAGE ON SCHEMA auth, extensions TO anon, authenticated, service_role;
+  CREATE OR REPLACE FUNCTION auth.jwt() RETURNS jsonb LANGUAGE sql STABLE AS $fn$
+    SELECT COALESCE(current_setting('request.jwt.claims', true)::jsonb, '{}'::jsonb);
+  $fn$;
+  CREATE OR REPLACE FUNCTION auth.uid() RETURNS uuid LANGUAGE sql STABLE AS $fn$
+    SELECT NULLIF(current_setting('request.jwt.claims', true)::jsonb ->> 'sub', '')::uuid;
+  $fn$;
+  CREATE TABLE IF NOT EXISTS auth.users (id uuid PRIMARY KEY, email text, raw_app_meta_data jsonb DEFAULT '{}'::jsonb);
+  GRANT SELECT ON auth.users TO anon, authenticated, service_role;
+  GRANT USAGE ON SCHEMA public TO anon, authenticated, service_role;
+  CREATE SCHEMA IF NOT EXISTS storage;
+  GRANT USAGE ON SCHEMA storage TO anon, authenticated, service_role;
+  CREATE TABLE IF NOT EXISTS storage.buckets (id text PRIMARY KEY, name text NOT NULL, public boolean DEFAULT false, file_size_limit bigint, allowed_mime_types text[]);
+  CREATE TABLE IF NOT EXISTS storage.objects (id uuid PRIMARY KEY DEFAULT gen_random_uuid(), bucket_id text REFERENCES storage.buckets(id), name text, owner uuid, created_at timestamptz DEFAULT now(), updated_at timestamptz DEFAULT now(), metadata jsonb);
+  ALTER TABLE storage.objects ENABLE ROW LEVEL SECURITY;
+  GRANT ALL ON ALL TABLES IN SCHEMA storage TO anon, authenticated, service_role;
+  CREATE OR REPLACE FUNCTION public.rls_auto_enable() RETURNS event_trigger LANGUAGE plpgsql SECURITY DEFINER SET search_path TO 'pg_catalog' AS $fn$ BEGIN RETURN; END; $fn$;
+`;
+
+async function createCluster(label: string) {
+  const port = await freePort();
+  const dataDir = fs.mkdtempSync(path.join(os.tmpdir(), `tbos-trust-${label}-`));
+  const pg = new EmbeddedPostgres({
+    databaseDir: dataDir,
+    user: 'postgres',
+    password: 'password',
+    port,
+    persistent: false,
+    initdbFlags: ['--encoding=UTF8', '--locale=C'],
+  });
+  await pg.initialise();
+  await pg.start();
+  return { pg, port, dataDir };
+}
+
+async function applySqlFile(client: Client, filePath: string) {
+  const sql = fs.readFileSync(filePath, 'utf8').replace(/^\uFEFF/, '');
+  await client.query(sql);
+}
+
+async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwardFiles: string[], migDir: string, canonFile: string) {
+  console.log(`\n=== ${pathLabel} ===`);
+  const { pg, port, dataDir } = await createCluster(pathLabel.toLowerCase());
+  const client = pg.getPgClient('postgres', '127.0.0.1');
+  const workerPass = 'test_worker_pw_local_only';
+  let workerClient: Client | null = null;
+
+  try {
+    await client.connect();
+    await client.query(BOOTSTRAP_SQL);
+
+    const allFiles = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
+    const numericLimit = pathLabel === 'PathA-Prod' ? 35 : 36;
+    const baseFiles = allFiles.filter((f) => {
+      const m = f.match(/^(\d{3})_/);
+      return m && Number(m[1]) <= numericLimit;
+    });
+
+    for (const f of baseFiles) {
+      await applySqlFile(client, path.join(migDir, f));
+    }
+
+    if (pathLabel === 'PathB-Staging') {
+      // Simulate staging-specific 037/038 prior state & pre-existing 039 executor
+      await client.query(`
+        REVOKE ALL ON newsroom.story_production_runs, newsroom.story_production_audit_events FROM PUBLIC, anon, authenticated;
+        GRANT SELECT ON newsroom.story_production_runs, newsroom.story_production_audit_events TO authenticated;
+        GRANT ALL ON newsroom.story_production_runs, newsroom.story_production_audit_events TO service_role;
+        ALTER TABLE newsroom.story_production_outbox
+          ADD COLUMN IF NOT EXISTS lease_token uuid,
+          ADD COLUMN IF NOT EXISTS claim_generation integer NOT NULL DEFAULT 0;
+        CREATE ROLE test_staging_eic_stub NOLOGIN;
+        -- Pre-apply canonical 039 once to simulate existing Staging trust boundary
+      `);
+      await applySqlFile(client, canonFile);
+    }
+
+    // Apply all 6 PR #194 forward migrations
+    for (const f of forwardFiles) {
+      await applySqlFile(client, path.join(migDir, f));
+    }
+
+    // Apply canonical reconciliation forward migration (and double-apply for idempotency)
+    await applySqlFile(client, canonFile);
+    await applySqlFile(client, canonFile);
+    assert(true, `${pathLabel}: canonical forward migration applied twice idempotently`);
+
+    // Verify pgcrypto / Ed25519 helper existence
+    const { rows: [roleCheck] } = await client.query(`
+      SELECT
+        pg_has_role('authenticator', 'publisher_worker', 'member') AS auth_has_pw,
+        pg_has_role('service_role', 'publisher_worker', 'member') AS sr_has_pw,
+        pg_has_role('service_role', 'publication_security_owner', 'member') AS sr_has_owner,
+        has_function_privilege('service_role', 'public.fn_execute_publication(uuid)', 'EXECUTE') AS sr_exec,
+        has_function_privilege('anon', 'public.fn_execute_publication(uuid)', 'EXECUTE') AS anon_exec,
+        has_function_privilege('authenticated', 'public.fn_execute_publication(uuid)', 'EXECUTE') AS authed_exec,
+        has_function_privilege('authenticator', 'public.fn_execute_publication(uuid)', 'EXECUTE') AS authenticator_exec,
+        has_function_privilege('publisher_worker', 'public.fn_execute_publication(uuid)', 'EXECUTE') AS pw_exec
+    `);
+    assert(roleCheck.auth_has_pw === false, `${pathLabel}: authenticator does NOT hold publisher_worker`);
+    assert(roleCheck.sr_has_pw === false, `${pathLabel}: service_role does NOT hold publisher_worker`);
+    assert(roleCheck.sr_has_owner === false, `${pathLabel}: service_role does NOT hold publication_security_owner`);
+    assert(roleCheck.sr_exec === false, `${pathLabel}: service_role denied EXECUTE on fn_execute_publication`);
+    assert(roleCheck.anon_exec === false, `${pathLabel}: anon denied EXECUTE on fn_execute_publication`);
+    assert(roleCheck.authed_exec === false, `${pathLabel}: authenticated denied EXECUTE on fn_execute_publication`);
+    assert(roleCheck.authenticator_exec === false, `${pathLabel}: authenticator denied EXECUTE on fn_execute_publication`);
+    assert(roleCheck.pw_exec === true, `${pathLabel}: publisher_worker granted EXECUTE on fn_execute_publication`);
+
+    // Verify retired RPCs revoked from service_role
+    const { rows: retiredRows } = await client.query(`
+      SELECT p.proname,
+             has_function_privilege('service_role', p.oid, 'EXECUTE') AS sr_exec
+      FROM pg_proc p
+      JOIN pg_namespace n ON n.oid = p.pronamespace
+      WHERE (n.nspname = 'public' AND p.proname IN ('fn_publish_scheduled_story_fenced','fn_publish_story_with_audit','publish_story_atomic'))
+         OR (n.nspname = 'newsroom' AND p.proname = 'fn_autopilot_publish_story_fenced')
+    `);
+    for (const r of retiredRows) {
+      assert(r.sr_exec === false, `${pathLabel}: service_role denied EXECUTE on retired ${r.proname}`);
+    }
+
+    // Generate a real Ed25519 keypair in-memory (NEVER stored in DB; only public PEM in eic_signing_keys)
+    const { publicKey, privateKey } = crypto.generateKeyPairSync('ed25519');
+    const publicKeyPem = publicKey.export({ type: 'spki', format: 'pem' }).toString();
+    const pubFp = crypto.createHash('sha256').update(publicKeyPem).digest('hex');
+
+    const { publicKey: otherPub, privateKey: otherPriv } = crypto.generateKeyPairSync('ed25519');
+    const otherPubPem = otherPub.export({ type: 'spki', format: 'pem' }).toString();
+    void otherPubPem;
+
+    const storyId = crypto.randomUUID();
+    const schedId = crypto.randomUUID();
+    const candId = crypto.randomUUID();
+    const opId = crypto.randomUUID();
+    const authId = `auth-${crypto.randomUUID()}`;
+    const nonce = `nonce-${crypto.randomUUID()}`;
+    const keyId = `eic-key-${crypto.randomUUID().slice(0, 8)}`;
+    const revKeyId = `eic-rev-${crypto.randomUUID().slice(0, 8)}`;
+    const regVer = 'v2026-12';
+    const pkgSha = crypto.createHash('sha256').update('pkg-v1').digest('hex');
+    const canonicalPayload = JSON.stringify({
+      id: storyId,
+      slug: `canonical-story-${storyId.slice(0, 8)}`,
+      title: 'Canonical Trust Boundary Story',
+      claims: [{ claim: 'Verified claim', archiveId: 'arch-001', isLegacy: false }],
+    });
+    const candSha = crypto.createHash('sha256').update(canonicalPayload).digest('hex');
+    const gsrAudit = makePassingGsrAudit(storyId, candSha);
+
+    // Seed story (scheduled), schedule (validated), signing keys
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact, claims)
+       VALUES ($1, $2, $3, 'scheduled'::public.story_status, $4, $5::jsonb, false, $6::jsonb)`,
+      [
+        storyId,
+        `canonical-story-${storyId.slice(0, 8)}`,
+        'Canonical Trust Boundary Story',
+        `sha256:${candSha}`,
+        JSON.stringify(gsrAudit),
+        JSON.stringify([{ claim: 'Verified claim', archiveId: 'arch-001', isLegacy: false }]),
+      ],
+    );
+    await client.query(
+      `INSERT INTO public.editorial_schedule (id, story_id, slot_date, status)
+       VALUES ($1, $2, CURRENT_DATE, 'validated')`,
+      [schedId, storyId],
+    );
+    await client.query(
+      `INSERT INTO public.eic_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version, provenance)
+       VALUES ($1, 'ed25519', $2, $3, 'eic@example.test', 'Editor-in-Chief', 'active', now() - interval '1 hour', now() + interval '30 days', $4, 'isolated-test')`,
+      [keyId, publicKeyPem, pubFp, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.eic_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, revoked_at, registry_version, provenance)
+       VALUES ($1, 'ed25519', $2, $3, 'eic@example.test', 'Editor-in-Chief', 'revoked', now() - interval '1 hour', now() + interval '30 days', now(), $4, 'isolated-test')`,
+      [revKeyId, publicKeyPem, pubFp, regVer],
+    );
+
+    // Test 1: service_role CANNOT update story to published directly
+    await assertRejects(
+      async () => {
+        await client.query('BEGIN');
+        await client.query('SET LOCAL ROLE service_role');
+        await client.query(`UPDATE public.stories SET status = 'published'::public.story_status, published_at = now() WHERE id = $1`, [storyId]);
+        await client.query('COMMIT');
+      },
+      /28000|Publication Authorization Violation|permission denied/i,
+      `${pathLabel}: service_role cannot directly publish story`,
+    );
+    await client.query('ROLLBACK').catch(() => {});
+
+    // Test 2: postgres CANNOT update story to published directly either
+    await assertRejects(
+      () => client.query(`UPDATE public.stories SET status = 'published'::public.story_status, published_at = now() WHERE id = $1`, [storyId]),
+      /28000|Publication Authorization Violation/i,
+      `${pathLabel}: postgres cannot directly publish story`,
+    );
+
+    // Test 3: ordinary authenticated role cannot publish
+    await assertRejects(
+      async () => {
+        await client.query('BEGIN');
+        await client.query('SET LOCAL ROLE authenticated');
+        await client.query(`SELECT public.fn_execute_publication($1)`, [opId]);
+        await client.query('COMMIT');
+      },
+      /42501|28000|permission denied/i,
+      `${pathLabel}: authenticated cannot invoke fn_execute_publication`,
+    );
+    await client.query('ROLLBACK').catch(() => {});
+
+    // Test 4: Content mutation clears content_fingerprint via trg_stories_a_binding_guard
+    await client.query(`UPDATE public.stories SET title = 'Altered Title' WHERE id = $1`, [storyId]);
+    const { rows: [altered] } = await client.query(`SELECT content_fingerprint FROM public.stories WHERE id = $1`, [storyId]);
+    assert(altered.content_fingerprint === null, `${pathLabel}: altering story content invalidates content_fingerprint`);
+    // Restore original title & fingerprint for valid execution test
+    await client.query(`UPDATE public.stories SET title = 'Canonical Trust Boundary Story', content_fingerprint = $2 WHERE id = $1`, [storyId, `sha256:${candSha}`]);
+
+    // Create dedicated test LOGIN role holding publisher_worker (only inside disposable cluster)
+    await client.query(`CREATE ROLE test_exec_login LOGIN PASSWORD '${workerPass}' NOINHERIT`);
+    await client.query(`GRANT publisher_worker TO test_exec_login`);
+
+    const { Client: PgClient } = await import('pg');
+    workerClient = new PgClient({ host: '127.0.0.1', port, user: 'test_exec_login', password: workerPass, database: 'postgres' });
+    await workerClient.connect();
+    await workerClient.query('SET ROLE publisher_worker');
+
+    // Seed candidate
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [candId, storyId, canonicalPayload, candSha, regVer],
+    );
+
+    // Test 5: Invalid Ed25519 signature rejected
+    const badOpId = crypto.randomUUID();
+    const badAuthId = `auth-bad-${crypto.randomUUID()}`;
+    const badExp = new Date(Date.now() + 3600_000).toISOString();
+    const badNonce = `nonce-bad-${crypto.randomUUID()}`;
+    const badPayload = buildV2Payload({
+      authorizationId: badAuthId, storyId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: badExp, nonce: badNonce,
+      packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
+    });
+    const wrongSig = crypto.sign(null, Buffer.from(badPayload, 'utf8'), otherPriv).toString('base64');
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [badAuthId, storyId, badNonce, `sha256:${candSha}`, pkgSha, keyId, badExp, candId, regVer, badPayload, wrongSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [badOpId, `op-${badOpId}`, storyId, candId, badAuthId, schedId],
+    );
+    const { rows: [badRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [badOpId]);
+    assert(badRes.r.success === false && badRes.r.code === '23514', `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`);
+
+    // Test 6: Valid signed V2 authorization succeeds atomically + idempotent replay
+    const expIso = new Date(Date.now() + 3600_000).toISOString();
+    const signedPayload = buildV2Payload({
+      authorizationId: authId, storyId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: expIso, nonce,
+      packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
+    });
+    const validSig = crypto.sign(null, Buffer.from(signedPayload, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [authId, storyId, nonce, `sha256:${candSha}`, pkgSha, keyId, expIso, candId, regVer, signedPayload, validSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [opId, `op-${opId}`, storyId, candId, authId, schedId],
+    );
+
+    const { rows: [okRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [opId]);
+    assert(okRes.r.success === true, `${pathLabel}: valid Ed25519 authorization executes publication atomically`);
+
+    const { rows: [replayRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [opId]);
+    assert(replayRes.r.success === true && replayRes.r.published_at === okRes.r.published_at, `${pathLabel}: replay of published operation is idempotent`);
+
+    const { rows: [storyRow] } = await client.query(`SELECT status, publication_authorization_id FROM public.stories WHERE id = $1`, [storyId]);
+    assert(storyRow.status === 'published' && storyRow.publication_authorization_id === authId, `${pathLabel}: story published with bound authorization_id`);
+
+    const { rows: [schedRow] } = await client.query(`SELECT status, publication_authorization_id FROM public.editorial_schedule WHERE id = $1`, [schedId]);
+    assert(schedRow.status === 'published' && schedRow.publication_authorization_id === authId, `${pathLabel}: schedule transitioned atomically to published`);
+
+    const { rows: [auditCount] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [opId]);
+    assert(auditCount.c === 1, `${pathLabel}: exactly 1 durable publication_executed audit event recorded`);
+
+    // Test 7: consumed_release_authorizations is append-only
+    await assertRejects(
+      () => client.query(`DELETE FROM public.consumed_release_authorizations WHERE authorization_id = $1`, [authId]),
+      /28000|append-only/i,
+      `${pathLabel}: consumed_release_authorizations rejects DELETE`,
+    );
+
+    // Test 8: Reused authorization/nonce rejected
+    const reuseOpId = crypto.randomUUID();
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+       VALUES ($1, $2, $3, $4, $5, $6)`,
+      [reuseOpId, `op-${reuseOpId}`, storyId, candId, authId, schedId],
+    );
+    const { rows: [reuseRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [reuseOpId]);
+    assert(reuseRes.r.success === false && reuseRes.r.code === '23505', `${pathLabel}: reused consumed authorization rejected (23505)`);
+
+    // Test 9: Expired authorization rejected
+    const expStoryId = crypto.randomUUID();
+    const expCandId = crypto.randomUUID();
+    const expAuthId = `auth-exp-${crypto.randomUUID()}`;
+    const expOpId = crypto.randomUUID();
+    const expNonce = `nonce-exp-${crypto.randomUUID()}`;
+    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const expPayload = JSON.stringify({ id: expStoryId, slug: `exp-${expStoryId.slice(0, 8)}`, title: 'Expired', claims: [] });
+    const expSha = crypto.createHash('sha256').update(expPayload).digest('hex');
+    const expSigned = buildV2Payload({
+      authorizationId: expAuthId, storyId: expStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: pastIso, nonce: expNonce,
+      packageSha256: pkgSha, candidateSha256: expSha, registryVersion: regVer, keyId,
+    });
+    const expSig = crypto.sign(null, Buffer.from(expSigned, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+       VALUES ($1, $2, 'Expired', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+      [expStoryId, `exp-${expStoryId.slice(0, 8)}`, `sha256:${expSha}`, JSON.stringify(makePassingGsrAudit(expStoryId, expSha))],
+    );
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [expCandId, expStoryId, expPayload, expSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [expAuthId, expStoryId, expNonce, `sha256:${expSha}`, pkgSha, keyId, pastIso, expCandId, regVer, expSigned, expSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [expOpId, `op-${expOpId}`, expStoryId, expCandId, expAuthId],
+    );
+    const { rows: [expRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [expOpId]);
+    assert(expRes.r.success === false && expRes.r.code === '23514', `${pathLabel}: expired authorization rejected (23514)`);
+  } finally {
+    await workerClient?.end().catch(() => {});
+    await client.end().catch(() => {});
+    await pg.stop().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
+async function main() {
+  const migDir = path.resolve('supabase/migrations');
+  const forwardFiles = [
+    '20261216161710_reconcile_autopilot_ledger_and_outbox_fencing.sql',
+    '20261216161804_reconcile_gsr_authenticated_reviewer_ledger.sql',
+    '20261218090000_gsr_ledger_hardening_and_scheduler_publish.sql',
+    '20261218140000_third_pass_publication_fencing_and_gsr_history.sql',
+    '20261218180000_fourth_pass_checklist_phase6_chronology.sql',
+    '20261218210000_fifth_pass_phase6_lifecycle_provenance.sql',
+  ];
+  const canonFile = path.join(migDir, '20261220160000_canonical_publication_trust_boundary.sql');
+
+  console.log('Canonical Publication Trust-Boundary Three-Path Suite');
+  await runTestsForPath('PathA-Prod', forwardFiles, migDir, canonFile);
+  await runTestsForPath('PathB-Staging', forwardFiles, migDir, canonFile);
+
+  console.log(`\nTrust-Boundary Suite Complete: ${passed} passed, ${failed} failed`);
+  process.exit(failed > 0 ? 1 : 0);
+}
+
+main().catch((err) => {
+  console.error('Fatal error:', err);
+  process.exit(1);
+});

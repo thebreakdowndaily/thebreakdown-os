@@ -1,0 +1,1280 @@
+-- =============================================================================
+-- 20261220160000_canonical_publication_trust_boundary.sql
+-- Canonical Publication Trust-Boundary Reconciliation (Production + Staging)
+--
+-- Establishes ONE canonical, database-enforced publication authority:
+--   Authenticated editorial reviewers
+--   -> Verified 7-phase GSR quorum (and unresolved-COI check when GSR ledger present)
+--   -> EIC Ed25519 signed release authorization
+--   -> Immutable publication candidate
+--   -> Durable publication operation
+--   -> Dedicated publication broker (publication_broker)
+--   -> Restricted publisher worker (publisher_worker)
+--   -> public.fn_execute_publication(uuid) [owned by publication_security_owner]
+--   -> Atomic publication, schedule transition, gate log & immutable audit
+--
+-- Idempotent & safe on BOTH:
+--   - Path A (Production baseline): no 039 yet; adds roles, tables, Ed25519
+--     verifier, triggers, canonical executor; neutralizes alternate RPCs.
+--   - Path B (Staging baseline): 039 already applied; preserves existing tables,
+--     roles, triggers & Ed25519 verifier; reconciles executor GSR check and
+--     neutralizes PR #194 / legacy direct-publication RPCs.
+--
+-- Does NOT seed any EIC identity, private key, or LOGIN credential.
+-- =============================================================================
+
+-- Ensure pgcrypto is available for Ed25519 SHA-512 & SHA-256 digests.
+DO $$
+BEGIN
+  IF NOT EXISTS (SELECT 1 FROM pg_extension WHERE extname = 'pgcrypto') THEN
+    CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+  END IF;
+EXCEPTION WHEN OTHERS THEN
+  NULL;
+END $$;
+
+-- ── 1. Restricted NOLOGIN roles (no credentials seeded) ─────────────────────
+DO $$
+DECLARE
+  v_role TEXT;
+BEGIN
+  FOREACH v_role IN ARRAY ARRAY[
+    'publication_security_owner',
+    'publisher_worker',
+    'publication_broker',
+    'eic_key_registry_admin'
+  ]
+  LOOP
+    IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
+      EXECUTE format('CREATE ROLE %I NOLOGIN NOINHERIT', v_role);
+    ELSE
+      EXECUTE format('ALTER ROLE %I NOLOGIN NOINHERIT', v_role);
+    END IF;
+  END LOOP;
+END $$;
+
+-- Close legacy 031 PostgREST impersonation path: authenticator must NEVER hold
+-- publisher_worker membership.
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator')
+     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker')
+     AND pg_has_role('authenticator', 'publisher_worker', 'member') THEN
+    REVOKE publisher_worker FROM authenticator;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+     AND pg_has_role('service_role', 'publisher_worker', 'member') THEN
+    REVOKE publisher_worker FROM service_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+     AND pg_has_role('service_role', 'publication_security_owner', 'member') THEN
+    REVOKE publication_security_owner FROM service_role;
+  END IF;
+END $$;
+
+-- ── 2. Trust-boundary binding columns on stories & editorial_schedule ───────
+ALTER TABLE public.stories
+  ADD COLUMN IF NOT EXISTS content_fingerprint TEXT,
+  ADD COLUMN IF NOT EXISTS content_revision INTEGER NOT NULL DEFAULT 1,
+  ADD COLUMN IF NOT EXISTS publication_authorization_id TEXT,
+  ADD COLUMN IF NOT EXISTS authorized_candidate_sha256 TEXT,
+  ADD COLUMN IF NOT EXISTS authorized_package_sha256 TEXT,
+  ADD COLUMN IF NOT EXISTS authorization_consumed_at TIMESTAMPTZ;
+
+DO $$
+BEGIN
+  IF to_regclass('public.editorial_schedule') IS NOT NULL THEN
+    ALTER TABLE public.editorial_schedule
+      ADD COLUMN IF NOT EXISTS publication_authorization_id TEXT,
+      ADD COLUMN IF NOT EXISTS published_by TEXT;
+  END IF;
+  IF to_regclass('public.publication_gate_log') IS NOT NULL THEN
+    ALTER TABLE public.publication_gate_log
+      ADD COLUMN IF NOT EXISTS operator_id TEXT;
+  END IF;
+END $$;
+
+-- ── 3. Trust-boundary tables (idempotent, RLS enabled, append-only) ─────────
+CREATE TABLE IF NOT EXISTS public.eic_signing_keys (
+  key_id TEXT PRIMARY KEY,
+  algorithm TEXT NOT NULL DEFAULT 'ed25519',
+  public_key_pem TEXT NOT NULL,
+  public_key_fingerprint TEXT NOT NULL,
+  owner_identity TEXT NOT NULL,
+  signer_role TEXT NOT NULL,
+  status TEXT NOT NULL DEFAULT 'active',
+  valid_from TIMESTAMPTZ NOT NULL,
+  expires_at TIMESTAMPTZ NOT NULL,
+  revoked_at TIMESTAMPTZ,
+  revocation_reason TEXT,
+  registry_version TEXT NOT NULL,
+  provenance TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_by TEXT NOT NULL DEFAULT current_user
+);
+
+CREATE TABLE IF NOT EXISTS public.publication_candidates (
+  candidate_id UUID PRIMARY KEY,
+  story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE RESTRICT,
+  canonical_payload TEXT NOT NULL,
+  candidate_sha256 TEXT NOT NULL,
+  registry_version TEXT NOT NULL,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  created_by TEXT NOT NULL DEFAULT current_user
+);
+
+CREATE TABLE IF NOT EXISTS public.verified_release_authorizations (
+  authorization_id TEXT PRIMARY KEY,
+  story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE RESTRICT,
+  nonce TEXT NOT NULL UNIQUE,
+  candidate_sha256 TEXT NOT NULL,
+  package_sha256 TEXT NOT NULL,
+  key_id TEXT NOT NULL REFERENCES public.eic_signing_keys(key_id) ON DELETE RESTRICT,
+  signer_identity TEXT NOT NULL,
+  decision TEXT NOT NULL,
+  verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  expires_at TIMESTAMPTZ NOT NULL,
+  is_revoked BOOLEAN NOT NULL DEFAULT false,
+  revoked_at TIMESTAMPTZ,
+  revoked_reason TEXT,
+  consumed_at TIMESTAMPTZ,
+  candidate_id UUID REFERENCES public.publication_candidates(candidate_id) ON DELETE RESTRICT,
+  signer_role TEXT,
+  registry_version TEXT,
+  authorization_payload TEXT,
+  authorization_payload_sha256 TEXT,
+  authorization_record JSONB,
+  signature TEXT,
+  consumer_operation_id UUID,
+  release_after TIMESTAMPTZ,
+  schedule_id UUID
+);
+
+ALTER TABLE public.verified_release_authorizations
+  ADD COLUMN IF NOT EXISTS release_after TIMESTAMPTZ,
+  ADD COLUMN IF NOT EXISTS schedule_id UUID;
+
+CREATE TABLE IF NOT EXISTS public.consumed_release_authorizations (
+  authorization_id TEXT PRIMARY KEY,
+  story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE RESTRICT,
+  nonce TEXT NOT NULL UNIQUE,
+  candidate_sha256 TEXT NOT NULL,
+  package_sha256 TEXT NOT NULL,
+  consumed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  consumed_by TEXT NOT NULL,
+  operation_id UUID,
+  executor_role TEXT,
+  key_id TEXT
+);
+
+CREATE TABLE IF NOT EXISTS public.publication_operations (
+  operation_id UUID PRIMARY KEY,
+  operation_key TEXT NOT NULL UNIQUE,
+  story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE RESTRICT,
+  candidate_id UUID NOT NULL REFERENCES public.publication_candidates(candidate_id) ON DELETE RESTRICT,
+  authorization_id TEXT NOT NULL REFERENCES public.verified_release_authorizations(authorization_id) ON DELETE RESTRICT,
+  schedule_id UUID,
+  intent TEXT NOT NULL DEFAULT 'publish',
+  status TEXT NOT NULL DEFAULT 'pending',
+  attempt_count INTEGER NOT NULL DEFAULT 0,
+  created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  completed_at TIMESTAMPTZ,
+  published_at TIMESTAMPTZ,
+  failure_code TEXT,
+  failure_detail TEXT,
+  result JSONB
+);
+
+CREATE TABLE IF NOT EXISTS public.publication_audit_events (
+  id BIGSERIAL PRIMARY KEY,
+  occurred_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+  event_type TEXT NOT NULL,
+  actor_role TEXT NOT NULL,
+  session_role TEXT NOT NULL,
+  story_id UUID,
+  operation_id UUID,
+  authorization_id TEXT,
+  candidate_sha256 TEXT,
+  detail JSONB NOT NULL DEFAULT '{}'::jsonb
+);
+
+ALTER TABLE public.eic_signing_keys ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.publication_candidates ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.verified_release_authorizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.consumed_release_authorizations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.publication_operations ENABLE ROW LEVEL SECURITY;
+ALTER TABLE public.publication_audit_events ENABLE ROW LEVEL SECURITY;
+
+-- Table ownership -> publication_security_owner (so SECURITY DEFINER executor
+-- owns and updates them cleanly without superuser).
+ALTER TABLE public.eic_signing_keys OWNER TO publication_security_owner;
+ALTER TABLE public.publication_candidates OWNER TO publication_security_owner;
+ALTER TABLE public.verified_release_authorizations OWNER TO publication_security_owner;
+ALTER TABLE public.consumed_release_authorizations OWNER TO publication_security_owner;
+ALTER TABLE public.publication_operations OWNER TO publication_security_owner;
+ALTER TABLE public.publication_audit_events OWNER TO publication_security_owner;
+
+-- Schema USAGE for restricted roles (no CREATE).
+GRANT USAGE ON SCHEMA public TO publication_security_owner, publisher_worker, publication_broker, eic_key_registry_admin;
+GRANT USAGE, SELECT ON SEQUENCE public.publication_audit_events_id_seq TO publication_security_owner;
+
+-- Revoke broad public/anon/authenticated/service_role mutation privileges on
+-- trust-boundary tables; grant strictly least-privilege access.
+REVOKE ALL ON TABLE
+  public.eic_signing_keys,
+  public.publication_candidates,
+  public.verified_release_authorizations,
+  public.consumed_release_authorizations,
+  public.publication_operations,
+  public.publication_audit_events
+FROM PUBLIC, anon, authenticated, service_role;
+
+GRANT SELECT ON TABLE
+  public.eic_signing_keys,
+  public.publication_candidates,
+  public.consumed_release_authorizations,
+  public.publication_operations
+TO service_role;
+
+GRANT SELECT, INSERT ON TABLE public.eic_signing_keys TO eic_key_registry_admin;
+
+GRANT SELECT ON TABLE
+  public.eic_signing_keys,
+  public.consumed_release_authorizations,
+  public.publication_audit_events
+TO publication_broker;
+GRANT SELECT, INSERT ON TABLE
+  public.publication_candidates,
+  public.verified_release_authorizations,
+  public.publication_operations
+TO publication_broker;
+
+GRANT SELECT ON TABLE
+  public.eic_signing_keys,
+  public.publication_candidates,
+  public.verified_release_authorizations,
+  public.consumed_release_authorizations,
+  public.publication_operations
+TO publisher_worker;
+
+GRANT ALL ON TABLE
+  public.eic_signing_keys,
+  public.publication_candidates,
+  public.verified_release_authorizations,
+  public.consumed_release_authorizations,
+  public.publication_operations,
+  public.publication_audit_events
+TO publication_security_owner;
+
+-- Allow publication_security_owner to read/update stories, editorial_schedule,
+-- and insert publication_gate_log for atomic executor commits.
+GRANT SELECT, UPDATE ON TABLE public.stories TO publication_security_owner;
+DROP POLICY IF EXISTS publication_security_owner_select_stories ON public.stories;
+CREATE POLICY publication_security_owner_select_stories ON public.stories
+  FOR SELECT TO publication_security_owner USING (true);
+DROP POLICY IF EXISTS publication_security_owner_update_stories ON public.stories;
+CREATE POLICY publication_security_owner_update_stories ON public.stories
+  FOR UPDATE TO publication_security_owner USING (true) WITH CHECK (true);
+
+DO $$
+BEGIN
+  IF to_regclass('public.editorial_schedule') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT, UPDATE ON TABLE public.editorial_schedule TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_schedule ON public.editorial_schedule';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_schedule ON public.editorial_schedule FOR SELECT TO publication_security_owner USING (true)';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_update_schedule ON public.editorial_schedule';
+    EXECUTE 'CREATE POLICY publication_security_owner_update_schedule ON public.editorial_schedule FOR UPDATE TO publication_security_owner USING (true) WITH CHECK (true)';
+  END IF;
+  IF to_regclass('public.publication_gate_log') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT, INSERT ON TABLE public.publication_gate_log TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gate_log ON public.publication_gate_log';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_gate_log ON public.publication_gate_log FOR SELECT TO publication_security_owner USING (true)';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_insert_gate_log ON public.publication_gate_log';
+    EXECUTE 'CREATE POLICY publication_security_owner_insert_gate_log ON public.publication_gate_log FOR INSERT TO publication_security_owner WITH CHECK (true)';
+  END IF;
+  IF to_regclass('newsroom.gsr_review_events') IS NOT NULL THEN
+    EXECUTE 'GRANT USAGE ON SCHEMA newsroom TO publication_security_owner';
+    EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_review_events TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_events ON newsroom.gsr_review_events';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_events ON newsroom.gsr_review_events FOR SELECT TO publication_security_owner USING (true)';
+  END IF;
+END $$;
+
+-- ── 4. Pure PL/pgSQL Ed25519 signature verifier (idempotent) ────────────────
+CREATE OR REPLACE FUNCTION public.fn_ed25519_decode_signature(p_sig text)
+ RETURNS bytea
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_t   TEXT;
+  v_raw BYTEA;
+BEGIN
+  IF p_sig IS NULL THEN RETURN NULL; END IF;
+  v_t := btrim(p_sig);
+  IF v_t ~ '^[0-9a-fA-F]{128}$' THEN
+    v_raw := decode(v_t, 'hex');
+  ELSE
+    BEGIN
+      v_raw := decode(v_t, 'base64');
+    EXCEPTION WHEN OTHERS THEN
+      RETURN NULL;
+    END;
+  END IF;
+  IF octet_length(v_raw) <> 64 THEN RETURN NULL; END IF;
+  RETURN v_raw;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_decode_spki_pem(p_pem text)
+ RETURNS bytea
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_b64 TEXT;
+  v_der BYTEA;
+BEGIN
+  IF p_pem IS NULL THEN RETURN NULL; END IF;
+  v_b64 := regexp_replace(p_pem, '-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|[[:space:]]+', '', 'g');
+  IF length(v_b64) = 0 THEN RETURN NULL; END IF;
+  BEGIN
+    v_der := decode(v_b64, 'base64');
+  EXCEPTION WHEN OTHERS THEN
+    RETURN NULL;
+  END;
+  IF octet_length(v_der) <> 44 THEN RETURN NULL; END IF;
+  IF substring(v_der FROM 1 FOR 12) <> decode('302a300506032b6570032100', 'hex') THEN
+    RETURN NULL;
+  END IF;
+  RETURN substring(v_der FROM 13 FOR 32);
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_le_bytes_to_num(p_bytes bytea)
+ RETURNS numeric
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_acc NUMERIC := 0;
+  v_len INT := octet_length(p_bytes);
+  v_i   INT;
+BEGIN
+  IF p_bytes IS NULL OR v_len = 0 THEN RETURN 0; END IF;
+  FOR v_i IN REVERSE (v_len - 1)..0 LOOP
+    v_acc := v_acc * 256 + get_byte(p_bytes, v_i);
+  END LOOP;
+  RETURN v_acc;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_mod_pow(p_base numeric, p_exp numeric, p_mod numeric)
+ RETURNS numeric
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_res NUMERIC := 1;
+  v_b   NUMERIC := ((p_base % p_mod) + p_mod) % p_mod;
+  v_e   NUMERIC := p_exp;
+BEGIN
+  WHILE v_e > 0 LOOP
+    IF (v_e % 2) = 1 THEN v_res := (v_res * v_b) % p_mod; END IF;
+    v_b := (v_b * v_b) % p_mod;
+    v_e := div(v_e, 2);
+  END LOOP;
+  RETURN v_res;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_point_add(p_a numeric[], p_b numeric[])
+ RETURNS numeric[]
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  c_p  CONSTANT NUMERIC := 57896044618658097711785492504343953926634992332820282019728792003956564819949;
+  c_2d CONSTANT NUMERIC := 16295367250680780974490674513165176452449235426866156013048779062215315747161;
+  v_a NUMERIC; v_b NUMERIC; v_c NUMERIC; v_d NUMERIC;
+  v_e NUMERIC; v_f NUMERIC; v_g NUMERIC; v_h NUMERIC;
+BEGIN
+  v_a := ((((p_a[2] - p_a[1]) + c_p) % c_p) * (((p_b[2] - p_b[1]) + c_p) % c_p)) % c_p;
+  v_b := (((p_a[2] + p_a[1]) % c_p) * ((p_b[2] + p_b[1]) % c_p)) % c_p;
+  v_c := ((((p_a[4] * p_b[4]) % c_p) * c_2d)) % c_p;
+  v_d := (((p_a[3] * p_b[3]) % c_p) * 2) % c_p;
+  v_e := ((v_b - v_a) + c_p) % c_p;
+  v_f := ((v_d - v_c) + c_p) % c_p;
+  v_g := (v_d + v_c) % c_p;
+  v_h := (v_b + v_a) % c_p;
+  RETURN ARRAY[(v_e * v_f) % c_p, (v_g * v_h) % c_p, (v_f * v_g) % c_p, (v_e * v_h) % c_p];
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_scalar_mul(p_k numeric, p_pt numeric[])
+ RETURNS numeric[]
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_q NUMERIC[] := ARRAY[0::NUMERIC, 1::NUMERIC, 1::NUMERIC, 0::NUMERIC];
+  v_p NUMERIC[] := p_pt;
+  v_k NUMERIC := p_k;
+BEGIN
+  WHILE v_k > 0 LOOP
+    IF (v_k % 2) = 1 THEN v_q := public.fn_ed25519_point_add(v_q, v_p); END IF;
+    v_p := public.fn_ed25519_point_add(v_p, v_p);
+    v_k := div(v_k, 2);
+  END LOOP;
+  RETURN v_q;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_point_decompress(p_enc bytea)
+ RETURNS numeric[]
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  c_p       CONSTANT NUMERIC := 57896044618658097711785492504343953926634992332820282019728792003956564819949;
+  c_d       CONSTANT NUMERIC := 37095705934669439343138083508754565189542113879843219016388785533085940283555;
+  c_sqrt_m1 CONSTANT NUMERIC := 19681161376707505956807079304988542015446066515923890162744021073123829784752;
+  c_p5_8    CONSTANT NUMERIC := 7237005577332262213973186563042994240829374041602535252466099000494570602493;
+  v_sign INT; v_last INT; v_y NUMERIC := 0; v_i INT;
+  v_y2 NUMERIC; v_u NUMERIC; v_v NUMERIC; v_v3 NUMERIC; v_v7 NUMERIC; v_x NUMERIC; v_vx2 NUMERIC;
+BEGIN
+  IF p_enc IS NULL OR octet_length(p_enc) <> 32 THEN RETURN NULL; END IF;
+  v_last := get_byte(p_enc, 31);
+  v_sign := (v_last & 128) >> 7;
+  v_y := v_last & 127;
+  FOR v_i IN REVERSE 30..0 LOOP v_y := v_y * 256 + get_byte(p_enc, v_i); END LOOP;
+  IF v_y >= c_p THEN RETURN NULL; END IF;
+  v_y2 := (v_y * v_y) % c_p;
+  v_u := ((v_y2 - 1) % c_p + c_p) % c_p;
+  v_v := (c_d * v_y2 + 1) % c_p;
+  IF v_v = 0 THEN RETURN NULL; END IF;
+  v_v3 := (((v_v * v_v) % c_p) * v_v) % c_p;
+  v_v7 := (v_v3 * ((((v_v * v_v) % c_p) * ((v_v * v_v) % c_p)) % c_p)) % c_p;
+  v_x := (((v_u * v_v3) % c_p) * public.fn_ed25519_mod_pow((v_u * v_v7) % c_p, c_p5_8, c_p)) % c_p;
+  v_vx2 := (v_v * ((v_x * v_x) % c_p)) % c_p;
+  IF v_vx2 <> v_u THEN
+    IF v_vx2 = (c_p - v_u) % c_p THEN v_x := (v_x * c_sqrt_m1) % c_p; ELSE RETURN NULL; END IF;
+  END IF;
+  IF v_x = 0 AND v_sign = 1 THEN RETURN NULL; END IF;
+  IF (v_x % 2) <> v_sign THEN v_x := (c_p - v_x) % c_p; END IF;
+  RETURN ARRAY[v_x, v_y, 1::NUMERIC, (v_x * v_y) % c_p];
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_ed25519_is_prime_subgroup_point(p_pt numeric[])
+ RETURNS boolean
+ LANGUAGE plpgsql
+ IMMUTABLE
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  c_p CONSTANT NUMERIC := 57896044618658097711785492504343953926634992332820282019728792003956564819949;
+  c_l CONSTANT NUMERIC := 7237005577332262213973186563042994240857116359379907606001950938285454250989;
+  v_lp NUMERIC[];
+BEGIN
+  IF p_pt IS NULL THEN RETURN FALSE; END IF;
+  IF (p_pt[1] % c_p) = 0 AND (((p_pt[2] - p_pt[3]) % c_p + c_p) % c_p) = 0 THEN RETURN FALSE; END IF;
+  v_lp := public.fn_ed25519_scalar_mul(c_l, p_pt);
+  RETURN (v_lp[1] % c_p) = 0 AND (((v_lp[2] - v_lp[3]) % c_p + c_p) % c_p) = 0;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.fn_verify_ed25519(p_message bytea, p_signature_text text, p_public_key_pem text)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ IMMUTABLE SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'extensions', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  c_p  CONSTANT NUMERIC := 57896044618658097711785492504343953926634992332820282019728792003956564819949;
+  c_l  CONSTANT NUMERIC := 7237005577332262213973186563042994240857116359379907606001950938285454250989;
+  c_bx CONSTANT NUMERIC := 15112221349535400772501151409588531511454012693041857206046113283949847762202;
+  c_by CONSTANT NUMERIC := 46316835694926478169428394003475163141307993866256225615783033603165251855960;
+  c_bt CONSTANT NUMERIC := 46827403850823179245072216630277197565144205554125654976674165829533817101731;
+  v_pk BYTEA; v_sig BYTEA; v_r_bytes BYTEA; v_s_bytes BYTEA; v_s NUMERIC;
+  v_a_pt NUMERIC[]; v_r_pt NUMERIC[]; v_h BYTEA; v_k NUMERIC;
+  v_sb NUMERIC[]; v_ka NUMERIC[]; v_rhs NUMERIC[];
+BEGIN
+  IF p_message IS NULL THEN RETURN FALSE; END IF;
+  v_pk := public.fn_ed25519_decode_spki_pem(p_public_key_pem);
+  IF v_pk IS NULL THEN RETURN FALSE; END IF;
+  v_sig := public.fn_ed25519_decode_signature(p_signature_text);
+  IF v_sig IS NULL THEN RETURN FALSE; END IF;
+  v_r_bytes := substring(v_sig FROM 1 FOR 32);
+  v_s_bytes := substring(v_sig FROM 33 FOR 32);
+  v_s := public.fn_ed25519_le_bytes_to_num(v_s_bytes);
+  IF v_s >= c_l THEN RETURN FALSE; END IF;
+  v_a_pt := public.fn_ed25519_point_decompress(v_pk);
+  IF NOT public.fn_ed25519_is_prime_subgroup_point(v_a_pt) THEN RETURN FALSE; END IF;
+  v_r_pt := public.fn_ed25519_point_decompress(v_r_bytes);
+  IF NOT public.fn_ed25519_is_prime_subgroup_point(v_r_pt) THEN RETURN FALSE; END IF;
+  v_h := digest(v_r_bytes || v_pk || p_message, 'sha512');
+  v_k := public.fn_ed25519_le_bytes_to_num(v_h) % c_l;
+  v_sb := public.fn_ed25519_scalar_mul(v_s, ARRAY[c_bx, c_by, 1::NUMERIC, c_bt]);
+  v_ka := public.fn_ed25519_scalar_mul(v_k, v_a_pt);
+  v_rhs := public.fn_ed25519_point_add(v_r_pt, v_ka);
+  RETURN (((v_sb[1] * v_rhs[3] - v_rhs[1] * v_sb[3]) % c_p + c_p) % c_p) = 0
+     AND (((v_sb[2] * v_rhs[3] - v_rhs[2] * v_sb[3]) % c_p + c_p) % c_p) = 0;
+END;
+$function$;
+
+ALTER FUNCTION public.fn_ed25519_decode_signature(text) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_decode_spki_pem(text) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_le_bytes_to_num(bytea) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_mod_pow(numeric, numeric, numeric) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_point_add(numeric[], numeric[]) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_scalar_mul(numeric, numeric[]) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_point_decompress(bytea) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_ed25519_is_prime_subgroup_point(numeric[]) OWNER TO publication_security_owner;
+ALTER FUNCTION public.fn_verify_ed25519(bytea, text, text) OWNER TO publication_security_owner;
+
+CREATE OR REPLACE FUNCTION public.fn_verify_release_authorization_crypto(
+  p_auth public.verified_release_authorizations,
+  p_key public.eic_signing_keys,
+  p_cand public.publication_candidates
+)
+ RETURNS boolean
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'extensions', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_now         TIMESTAMPTZ := clock_timestamp();
+  v_lines       TEXT[];
+  v_payload_exp TIMESTAMPTZ;
+  v_cand_digest TEXT;
+BEGIN
+  IF p_key.key_id IS NULL OR p_key.algorithm IS DISTINCT FROM 'ed25519' THEN
+    RAISE EXCEPTION 'Gate Violation: registered key % is missing or does not use ed25519.', COALESCE(p_auth.key_id, '(null)')
+      USING ERRCODE = '23514';
+  END IF;
+  IF p_key.status <> 'active' OR p_key.revoked_at IS NOT NULL THEN
+    RAISE EXCEPTION 'Gate Violation: signing key % is not active.', p_key.key_id USING ERRCODE = '23514';
+  END IF;
+  IF v_now < p_key.valid_from OR v_now >= p_key.expires_at THEN
+    RAISE EXCEPTION 'Gate Violation: signing key % is outside its validity window.', p_key.key_id USING ERRCODE = '23514';
+  END IF;
+  IF p_key.signer_role IS NULL OR p_key.signer_role !~* 'editor[- ]in[- ]chief|^eic$' THEN
+    RAISE EXCEPTION 'Gate Violation: signing key % does not hold Editor-in-Chief role.', p_key.key_id USING ERRCODE = '23514';
+  END IF;
+  IF lower(btrim(COALESCE(p_key.owner_identity, ''))) <> lower(btrim(COALESCE(p_auth.signer_identity, ''))) THEN
+    RAISE EXCEPTION 'Gate Violation: signer_identity % does not match registered key % owner %.',
+      COALESCE(p_auth.signer_identity, '(null)'), p_key.key_id, COALESCE(p_key.owner_identity, '(null)')
+      USING ERRCODE = '23514';
+  END IF;
+  IF p_auth.authorization_payload IS NULL OR length(p_auth.authorization_payload) = 0 THEN
+    RAISE EXCEPTION 'Gate Violation: authorization % has no stored canonical signed payload.', p_auth.authorization_id USING ERRCODE = '23514';
+  END IF;
+  IF p_auth.signature IS NULL OR length(btrim(p_auth.signature)) = 0 THEN
+    RAISE EXCEPTION 'Gate Violation: authorization % has no cryptographic signature.', p_auth.authorization_id USING ERRCODE = '23514';
+  END IF;
+
+  v_lines := string_to_array(p_auth.authorization_payload, E'\n');
+  IF v_lines[1] NOT IN ('TB_AUTH_ED25519_V2', 'TB_AUTH_ED25519_V3') THEN
+    RAISE EXCEPTION 'Gate Violation: authorization % payload protocol header % is unsupported.',
+      p_auth.authorization_id, COALESCE(v_lines[1], '(null)') USING ERRCODE = '23514';
+  END IF;
+  IF (v_lines[1] = 'TB_AUTH_ED25519_V2' AND COALESCE(array_length(v_lines, 1), 0) < 18)
+     OR (v_lines[1] = 'TB_AUTH_ED25519_V3' AND COALESCE(array_length(v_lines, 1), 0) < 21) THEN
+    RAISE EXCEPTION 'Gate Violation: canonical signed payload for authorization % is truncated.', p_auth.authorization_id USING ERRCODE = '23514';
+  END IF;
+
+  v_cand_digest := lower(p_cand.candidate_sha256);
+  BEGIN
+    v_payload_exp := (v_lines[9])::timestamptz;
+  EXCEPTION WHEN OTHERS THEN
+    RAISE EXCEPTION 'Gate Violation: canonical signed payload for authorization % has invalid expiresAt timestamp.', p_auth.authorization_id USING ERRCODE = '23514';
+  END;
+
+  IF v_lines[2] IS DISTINCT FROM p_auth.authorization_id
+     OR v_lines[3] IS DISTINCT FROM p_auth.story_id::text
+     OR v_lines[4] IS DISTINCT FROM 'authorize_release'
+     OR btrim(v_lines[5]) IS DISTINCT FROM btrim(p_auth.signer_identity)
+     OR btrim(v_lines[7]) IS DISTINCT FROM btrim(p_auth.signer_role)
+     OR v_payload_exp IS DISTINCT FROM p_auth.expires_at
+     OR v_lines[10] IS DISTINCT FROM p_auth.nonce
+     OR v_lines[14] IS DISTINCT FROM p_auth.package_sha256
+     OR lower(regexp_replace(COALESCE(v_lines[15], ''), '^sha256:', '', 'i')) <> v_cand_digest
+     OR v_lines[16] IS DISTINCT FROM p_key.registry_version
+     OR v_lines[18] IS DISTINCT FROM p_key.key_id THEN
+    RAISE EXCEPTION 'Gate Violation: canonical signed payload does not match authorization/candidate/key bindings for %.',
+      p_auth.authorization_id USING ERRCODE = '23514';
+  END IF;
+
+  IF v_lines[1] = 'TB_AUTH_ED25519_V3' THEN
+    BEGIN
+      IF NULLIF(v_lines[19], '')::timestamptz IS DISTINCT FROM p_auth.release_after
+         OR NULLIF(v_lines[20], '')::uuid IS DISTINCT FROM p_auth.schedule_id THEN
+        RAISE EXCEPTION 'Gate Violation: canonical signed V3 payload release_after/schedule_id mismatch for %.',
+          p_auth.authorization_id USING ERRCODE = '23514';
+      END IF;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE EXCEPTION 'Gate Violation: canonical signed V3 payload embargo/schedule binding invalid for % (%).',
+        p_auth.authorization_id, SQLERRM USING ERRCODE = '23514';
+    END;
+  END IF;
+
+  IF NOT public.fn_verify_ed25519(
+    convert_to(p_auth.authorization_payload, 'UTF8'),
+    p_auth.signature,
+    p_key.public_key_pem
+  ) THEN
+    RAISE EXCEPTION 'Gate Violation: Ed25519 cryptographic signature verification failed for authorization %.',
+      p_auth.authorization_id USING ERRCODE = '23514';
+  END IF;
+
+  RETURN TRUE;
+END;
+$function$;
+
+ALTER FUNCTION public.fn_verify_release_authorization_crypto(
+  public.verified_release_authorizations,
+  public.eic_signing_keys,
+  public.publication_candidates
+) OWNER TO publication_security_owner;
+
+REVOKE ALL ON FUNCTION public.fn_verify_release_authorization_crypto(
+  public.verified_release_authorizations,
+  public.eic_signing_keys,
+  public.publication_candidates
+) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+
+-- ── 5. Canonical Sole Publication Executor: public.fn_execute_publication ───
+CREATE OR REPLACE FUNCTION public.fn_execute_publication(p_operation_id uuid)
+ RETURNS jsonb
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_now          TIMESTAMPTZ := now();
+  v_op           public.publication_operations%ROWTYPE;
+  v_story        public.stories%ROWTYPE;
+  v_sched        public.editorial_schedule%ROWTYPE;
+  v_auth         public.verified_release_authorizations%ROWTYPE;
+  v_cand         public.publication_candidates%ROWTYPE;
+  v_key          public.eic_signing_keys%ROWTYPE;
+  v_payload      JSONB;
+  v_digest       TEXT;
+  v_audit        JSONB;
+  v_claim        JSONB;
+  v_archive      TEXT;
+  v_is_legacy    BOOLEAN;
+  v_phase_key    TEXT;
+  v_gate_checks  JSONB;
+  v_triggered_by TEXT;
+  v_coi_count    INT := 0;
+  v_result       JSONB;
+BEGIN
+  -- Structural invocation guard: PostgREST terminates as `authenticator` and
+  -- switches to `anon`/`authenticated`/`service_role`. None of those roles
+  -- (nor postgres/supabase_admin) may execute publication directly.
+  IF session_user IN ('anon', 'authenticated', 'authenticator', 'service_role',
+                      'supabase_admin', 'postgres', 'supabase_auth_admin') THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: session role % may not execute publication.', session_user
+      USING ERRCODE = '28000';
+  END IF;
+
+  IF session_user <> 'publisher_worker'
+     AND NOT pg_has_role(session_user, 'publisher_worker', 'member') THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: session role % lacks publisher_worker membership.', session_user
+      USING ERRCODE = '28000';
+  END IF;
+
+  SELECT * INTO v_op
+    FROM public.publication_operations
+   WHERE operation_id = p_operation_id
+     FOR UPDATE;
+
+  IF NOT FOUND THEN
+    RAISE EXCEPTION 'Publication Operation Error: operation % does not exist.', p_operation_id
+      USING ERRCODE = 'P0002';
+  END IF;
+
+  IF v_op.status = 'published' THEN RETURN v_op.result; END IF;
+  IF v_op.status = 'rejected' THEN RETURN v_op.result; END IF;
+  IF v_op.status <> 'pending' THEN
+    RAISE EXCEPTION 'Publication Operation Error: operation % is in unsupported state %.', p_operation_id, v_op.status
+      USING ERRCODE = '28000';
+  END IF;
+
+  UPDATE public.publication_operations
+     SET attempt_count = attempt_count + 1
+   WHERE operation_id = p_operation_id;
+
+  BEGIN
+    SELECT * INTO v_auth
+      FROM public.verified_release_authorizations
+     WHERE authorization_id = v_op.authorization_id
+       FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Gate Violation: release authorization % does not exist.', v_op.authorization_id USING ERRCODE = '23514';
+    END IF;
+    IF v_auth.story_id <> v_op.story_id THEN
+      RAISE EXCEPTION 'Gate Violation: authorization % is bound to story %, not %.', v_auth.authorization_id, v_auth.story_id, v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF v_auth.consumed_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Gate Violation: authorization % was already consumed at %.', v_auth.authorization_id, v_auth.consumed_at USING ERRCODE = '23505';
+    END IF;
+    IF v_auth.is_revoked IS TRUE THEN
+      RAISE EXCEPTION 'Gate Violation: authorization % is revoked (%).', v_auth.authorization_id, COALESCE(v_auth.revoked_reason, 'no reason recorded') USING ERRCODE = '23514';
+    END IF;
+    IF v_auth.expires_at <= v_now THEN
+      RAISE EXCEPTION 'Gate Violation: authorization % expired at %.', v_auth.authorization_id, v_auth.expires_at USING ERRCODE = '23514';
+    END IF;
+    IF EXISTS (SELECT 1 FROM public.consumed_release_authorizations
+                WHERE authorization_id = v_auth.authorization_id OR nonce = v_auth.nonce) THEN
+      RAISE EXCEPTION 'Gate Violation: authorization % or nonce % has already been consumed.', v_auth.authorization_id, v_auth.nonce USING ERRCODE = '23505';
+    END IF;
+
+    SELECT * INTO v_cand
+      FROM public.publication_candidates
+     WHERE candidate_id = v_op.candidate_id;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Gate Violation: candidate snapshot % does not exist.', v_op.candidate_id USING ERRCODE = '23514';
+    END IF;
+    IF v_cand.story_id <> v_op.story_id OR v_auth.candidate_id IS DISTINCT FROM v_cand.candidate_id THEN
+      RAISE EXCEPTION 'Gate Violation: operation binds mismatched candidate/authorization/story.' USING ERRCODE = '23514';
+    END IF;
+
+    v_digest := lower(v_cand.candidate_sha256);
+    IF lower(regexp_replace(v_auth.candidate_sha256, '^sha256:', '', 'i')) <> v_digest THEN
+      RAISE EXCEPTION 'Gate Violation: authorization digest does not match the immutable candidate snapshot.' USING ERRCODE = '23514';
+    END IF;
+
+    SELECT * INTO v_key
+      FROM public.eic_signing_keys
+     WHERE key_id = v_auth.key_id
+       FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Gate Violation: signing key % is not registered.', v_auth.key_id USING ERRCODE = '23514';
+    END IF;
+    IF v_key.status <> 'active' OR v_key.revoked_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Gate Violation: signing key % is not active.', v_auth.key_id USING ERRCODE = '23514';
+    END IF;
+    IF v_now < v_key.valid_from OR v_now >= v_key.expires_at THEN
+      RAISE EXCEPTION 'Gate Violation: signing key % is outside its validity window.', v_auth.key_id USING ERRCODE = '23514';
+    END IF;
+    IF v_key.registry_version <> v_auth.registry_version OR v_cand.registry_version <> v_auth.registry_version THEN
+      RAISE EXCEPTION 'Gate Violation: registry version mismatch between key, authorization and candidate.' USING ERRCODE = '23514';
+    END IF;
+
+    PERFORM public.fn_verify_release_authorization_crypto(v_auth, v_key, v_cand);
+
+    SELECT * INTO v_story
+      FROM public.stories
+     WHERE id = v_op.story_id
+       FOR UPDATE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Gate Violation: story % does not exist.', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF COALESCE(v_story.is_test_artifact, false) OR v_story.slug LIKE 'test-%' THEN
+      RAISE EXCEPTION 'Gate Violation: story % is a quarantined test artifact.', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF v_story.status <> 'scheduled'::public.story_status THEN
+      RAISE EXCEPTION 'Gate Violation: story % is in status %; only scheduled stories are publication-eligible.', v_op.story_id, v_story.status USING ERRCODE = '23514';
+    END IF;
+    IF v_story.content_fingerprint IS NULL THEN
+      RAISE EXCEPTION 'Gate Violation: story % has no live candidate binding (fingerprint cleared or never registered).', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF lower(regexp_replace(v_story.content_fingerprint, '^sha256:', '', 'i')) <> v_digest THEN
+      RAISE EXCEPTION 'Gate Violation: story % no longer matches the authorized candidate digest.', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+
+    -- 7-Phase Gold Standard Review validation
+    v_audit := v_story.gold_standard_audit;
+    IF v_audit IS NULL THEN
+      RAISE EXCEPTION 'Gate Violation: story % has no Gold Standard Review audit.', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF COALESCE((v_audit->>'overallPassed')::boolean, false) IS NOT TRUE THEN
+      RAISE EXCEPTION 'Gate Violation: story % has not passed the 7-Phase Gold Standard Review.', v_op.story_id USING ERRCODE = '23514';
+    END IF;
+    IF (v_audit->>'storyId') IS DISTINCT FROM v_op.story_id::text THEN
+      RAISE EXCEPTION 'Gate Violation: Gold Standard audit is bound to a different story.' USING ERRCODE = '23514';
+    END IF;
+    IF lower(regexp_replace(COALESCE(v_audit->>'contentFingerprint', ''), '^sha256:', '', 'i')) <> v_digest THEN
+      RAISE EXCEPTION 'Gate Violation: Gold Standard audit fingerprint does not match the authorized candidate.' USING ERRCODE = '23514';
+    END IF;
+    IF COALESCE((v_audit->>'completedPhasesCount')::int, -1) <> 7 THEN
+      RAISE EXCEPTION 'Gate Violation: Gold Standard audit does not record all 7 completed phases.' USING ERRCODE = '23514';
+    END IF;
+
+    FOREACH v_phase_key IN ARRAY ARRAY[
+      'phase1ExpertReview', 'phase2ReaderReview', 'phase3EvidenceAudit',
+      'phase4BiasAudit', 'phase5VisualAudit', 'phase6KnowledgeDensityAudit',
+      'phase7DefensibilityAudit'
+    ]
+    LOOP
+      IF COALESCE((v_audit->'phases'->v_phase_key->>'passed')::boolean, false) IS NOT TRUE THEN
+        RAISE EXCEPTION 'Gate Violation: Gold Standard phase % has not passed.', v_phase_key USING ERRCODE = '23514';
+      END IF;
+      IF COALESCE((v_audit->'phases'->v_phase_key->>'blockingIssuesCount')::int, -1) <> 0 THEN
+        RAISE EXCEPTION 'Gate Violation: Gold Standard phase % has blocking issues.', v_phase_key USING ERRCODE = '23514';
+      END IF;
+    END LOOP;
+
+    -- Unresolved COI check against authenticated GSR ledger (when present)
+    IF to_regclass('newsroom.gsr_review_events') IS NOT NULL THEN
+      SELECT count(*) INTO v_coi_count
+        FROM newsroom.gsr_review_events e
+       WHERE e.story_id = v_op.story_id
+         AND e.conflict_of_interest_declared = true
+         AND e.event_kind = 'submitted'
+         AND NOT EXISTS (
+           SELECT 1
+             FROM newsroom.gsr_review_events s
+            WHERE s.superseded_event_id = e.id
+              AND s.event_kind IN ('superseded', 'revoked')
+         );
+      IF v_coi_count > 0 THEN
+        RAISE EXCEPTION 'Gate Violation: story % has % unresolved conflict-of-interest review event(s).', v_op.story_id, v_coi_count
+          USING ERRCODE = '23514';
+      END IF;
+    END IF;
+
+    IF v_op.schedule_id IS NOT NULL THEN
+      SELECT * INTO v_sched
+        FROM public.editorial_schedule
+       WHERE id = v_op.schedule_id
+         FOR UPDATE;
+      IF NOT FOUND THEN
+        RAISE EXCEPTION 'Gate Violation: schedule % does not exist.', v_op.schedule_id USING ERRCODE = '23514';
+      END IF;
+      IF v_sched.story_id <> v_op.story_id THEN
+        RAISE EXCEPTION 'Gate Violation: schedule % references story %, not %.', v_sched.id, v_sched.story_id, v_op.story_id USING ERRCODE = '23514';
+      END IF;
+      IF v_sched.status <> 'validated' THEN
+        RAISE EXCEPTION 'Gate Violation: schedule % must be validated before publication (current %).', v_sched.id, v_sched.status USING ERRCODE = '23514';
+      END IF;
+    END IF;
+
+    v_payload := v_cand.canonical_payload::jsonb;
+    IF jsonb_typeof(v_payload->'claims') = 'array' THEN
+      FOR v_claim IN SELECT * FROM jsonb_array_elements(v_payload->'claims')
+      LOOP
+        v_is_legacy := COALESCE((v_claim->>'isLegacy')::boolean, false);
+        v_archive := v_claim->>'archiveId';
+        IF NOT v_is_legacy AND (v_archive IS NULL OR length(btrim(v_archive)) = 0) THEN
+          RAISE EXCEPTION 'Gate Violation: non-legacy claim "%" lacks an Evidence Vault archiveId.',
+            COALESCE(v_claim->>'claim', 'Unnamed Claim') USING ERRCODE = '23514';
+        END IF;
+      END LOOP;
+    END IF;
+
+    -- ── Single-transaction atomic commit ─────────────────────────────────────
+    INSERT INTO public.consumed_release_authorizations (
+      authorization_id, story_id, nonce, candidate_sha256, package_sha256,
+      consumed_at, consumed_by, operation_id, executor_role, key_id
+    ) VALUES (
+      v_auth.authorization_id, v_auth.story_id, v_auth.nonce, v_auth.candidate_sha256,
+      v_auth.package_sha256, v_now,
+      v_auth.signer_identity || ' via ' || session_user,
+      v_op.operation_id, session_user, v_auth.key_id
+    );
+
+    UPDATE public.verified_release_authorizations
+       SET consumed_at = v_now,
+           consumer_operation_id = v_op.operation_id
+     WHERE authorization_id = v_auth.authorization_id;
+
+    UPDATE public.stories
+       SET status                       = 'published'::public.story_status,
+           published_at                 = v_now,
+           updated_at                   = v_now,
+           updated_by                   = NULL,
+           content_fingerprint          = 'sha256:' || v_digest,
+           publication_authorization_id = v_auth.authorization_id,
+           authorized_candidate_sha256  = v_auth.candidate_sha256,
+           authorized_package_sha256    = v_auth.package_sha256,
+           authorization_consumed_at    = v_now
+     WHERE id = v_op.story_id;
+
+    IF v_op.schedule_id IS NOT NULL THEN
+      UPDATE public.editorial_schedule
+         SET status = 'published',
+             published_at = v_now,
+             updated_at = v_now,
+             publication_authorization_id = v_auth.authorization_id,
+             published_by = v_auth.signer_identity
+       WHERE id = v_op.schedule_id;
+    END IF;
+
+    v_triggered_by := CASE WHEN v_op.schedule_id IS NOT NULL THEN 'cron' ELSE 'manual' END;
+    v_gate_checks := jsonb_build_array(
+      jsonb_build_object('name', 'immutable_candidate_snapshot', 'passed', true, 'candidate_id', v_cand.candidate_id, 'candidate_sha256', v_digest),
+      jsonb_build_object('name', 'quarantine_check', 'passed', true),
+      jsonb_build_object('name', 'workflow_stage_check', 'passed', true, 'prior_stage', v_story.status),
+      jsonb_build_object('name', 'gold_standard_review', 'passed', true, 'completed_phases', 7),
+      jsonb_build_object('name', 'candidate_fingerprint_binding', 'passed', true, 'fingerprint', v_story.content_fingerprint),
+      jsonb_build_object('name', 'evidence_vault_archive_ids', 'passed', true),
+      jsonb_build_object('name', 'human_eic_authorization', 'passed', true, 'authorization_id', v_auth.authorization_id, 'key_id', v_auth.key_id, 'signer', v_auth.signer_identity),
+      jsonb_build_object('name', 'key_revocation_window', 'passed', true, 'registry_version', v_key.registry_version),
+      jsonb_build_object('name', 'schedule_consistency', 'passed', true, 'schedule_id', v_op.schedule_id),
+      jsonb_build_object('name', 'executor_attribution', 'passed', true, 'executor_role', session_user)
+    );
+
+    IF to_regclass('public.publication_gate_log') IS NOT NULL THEN
+      INSERT INTO public.publication_gate_log (
+        story_id, schedule_id, gate_result, checks, checked_at, published_at,
+        triggered_by, operator_id
+      ) VALUES (
+        v_op.story_id, v_op.schedule_id, 'pass', v_gate_checks, v_now, v_now,
+        v_triggered_by, v_auth.signer_identity
+      );
+    END IF;
+
+    v_result := jsonb_build_object(
+      'success', true,
+      'operation_id', v_op.operation_id,
+      'operation_key', v_op.operation_key,
+      'story_id', v_op.story_id,
+      'schedule_id', v_op.schedule_id,
+      'published_at', v_now,
+      'authorization_id', v_auth.authorization_id,
+      'candidate_id', v_cand.candidate_id,
+      'candidate_sha256', v_digest,
+      'human_authorizer', v_auth.signer_identity,
+      'executor_role', session_user,
+      'triggered_by', v_triggered_by
+    );
+
+    UPDATE public.publication_operations
+       SET status = 'published',
+           completed_at = v_now,
+           published_at = v_now,
+           result = v_result
+     WHERE operation_id = v_op.operation_id;
+
+    INSERT INTO public.publication_audit_events (
+      event_type, actor_role, session_role, story_id, operation_id,
+      authorization_id, candidate_sha256, detail
+    ) VALUES (
+      'publication_executed', 'publisher_worker', session_user, v_op.story_id,
+      v_op.operation_id, v_auth.authorization_id, v_digest,
+      jsonb_build_object(
+        'candidate_id', v_cand.candidate_id,
+        'schedule_id', v_op.schedule_id,
+        'human_authorizer', v_auth.signer_identity,
+        'key_id', v_auth.key_id,
+        'registry_version', v_key.registry_version
+      )
+    );
+
+    RETURN v_result;
+  EXCEPTION
+    WHEN SQLSTATE '23514' OR SQLSTATE '23505' OR SQLSTATE '22P02'
+      OR SQLSTATE 'P0002' OR SQLSTATE '23503' THEN
+      v_result := jsonb_build_object(
+        'success', false,
+        'operation_id', v_op.operation_id,
+        'operation_key', v_op.operation_key,
+        'story_id', v_op.story_id,
+        'schedule_id', v_op.schedule_id,
+        'code', SQLSTATE,
+        'detail', SQLERRM,
+        'rejected_at', v_now
+      );
+
+      UPDATE public.publication_operations
+         SET status = 'rejected',
+             completed_at = v_now,
+             failure_code = SQLSTATE,
+             failure_detail = SQLERRM,
+             result = v_result
+       WHERE operation_id = v_op.operation_id;
+
+      IF to_regclass('public.publication_gate_log') IS NOT NULL THEN
+        INSERT INTO public.publication_gate_log (
+          story_id, schedule_id, gate_result, checks, checked_at, published_at,
+          triggered_by, operator_id
+        ) VALUES (
+          v_op.story_id, v_op.schedule_id, 'fail',
+          jsonb_build_array(jsonb_build_object(
+            'name', 'publication_gate', 'passed', false,
+            'code', SQLSTATE, 'detail', SQLERRM
+          )),
+          v_now, NULL,
+          CASE WHEN v_op.schedule_id IS NOT NULL THEN 'cron' ELSE 'manual' END,
+          v_auth.signer_identity
+        );
+      END IF;
+
+      INSERT INTO public.publication_audit_events (
+        event_type, actor_role, session_role, story_id, operation_id,
+        authorization_id, candidate_sha256, detail
+      ) VALUES (
+        'publication_rejected', 'publisher_worker', session_user, v_op.story_id,
+        v_op.operation_id, v_op.authorization_id, NULL,
+        jsonb_build_object('code', SQLSTATE, 'detail', SQLERRM)
+      );
+
+      RETURN v_result;
+  END;
+END;
+$function$;
+
+ALTER FUNCTION public.fn_execute_publication(uuid) OWNER TO publication_security_owner;
+REVOKE ALL ON FUNCTION public.fn_execute_publication(uuid) FROM PUBLIC, anon, authenticated, service_role, publication_broker;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_execute_publication(uuid) FROM authenticator';
+  END IF;
+END $$;
+GRANT EXECUTE ON FUNCTION public.fn_execute_publication(uuid) TO publisher_worker;
+
+-- ── 6. Hard publication fence & binding triggers (039 semantics) ────────────
+CREATE OR REPLACE FUNCTION public.trg_consumed_release_authorizations_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_catalog', 'pg_temp'
+AS $function$
+BEGIN
+  RAISE EXCEPTION 'Consumed Authorization Violation: consumed_release_authorizations is append-only (% rejected).', TG_OP
+    USING ERRCODE = '28000';
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.trg_stories_publication_binding_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_content_changed BOOLEAN;
+BEGIN
+  IF TG_OP <> 'UPDATE' THEN RETURN NEW; END IF;
+
+  v_content_changed :=
+       NEW.slug IS DISTINCT FROM OLD.slug
+    OR NEW.title IS DISTINCT FROM OLD.title
+    OR NEW.headline IS DISTINCT FROM OLD.headline
+    OR NEW.summary IS DISTINCT FROM OLD.summary
+    OR NEW.hero_image IS DISTINCT FROM OLD.hero_image
+    OR NEW.author IS DISTINCT FROM OLD.author
+    OR NEW.category IS DISTINCT FROM OLD.category
+    OR NEW.tags IS DISTINCT FROM OLD.tags
+    OR NEW.blocks IS DISTINCT FROM OLD.blocks
+    OR NEW.sources IS DISTINCT FROM OLD.sources
+    OR NEW.claims IS DISTINCT FROM OLD.claims
+    OR NEW.timeline IS DISTINCT FROM OLD.timeline
+    OR NEW.faq IS DISTINCT FROM OLD.faq
+    OR NEW.charts IS DISTINCT FROM OLD.charts
+    OR NEW.gold_standard_audit IS DISTINCT FROM OLD.gold_standard_audit
+    OR NEW.is_test_artifact IS DISTINCT FROM OLD.is_test_artifact;
+
+  IF OLD.status = 'published'::public.story_status
+     AND NEW.status = 'published'::public.story_status THEN
+    IF v_content_changed THEN
+      RAISE EXCEPTION 'Publication Freeze Violation: published story % content is immutable; retract and re-authorize before changing it.', OLD.id
+        USING ERRCODE = '23514';
+    END IF;
+    IF NEW.content_fingerprint IS NULL AND OLD.content_fingerprint IS NOT NULL THEN
+      NEW.content_fingerprint := OLD.content_fingerprint;
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF OLD.content_fingerprint IS NOT NULL AND current_user <> 'publication_security_owner' THEN
+    IF v_content_changed THEN
+      NEW.content_fingerprint := NULL;
+    ELSIF NEW.content_fingerprint IS NULL THEN
+      NEW.content_fingerprint := OLD.content_fingerprint;
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.trg_stories_publication_fence()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_transition BOOLEAN := FALSE;
+BEGIN
+  IF NEW.status = 'published'::public.story_status THEN
+    IF TG_OP = 'INSERT' THEN v_transition := TRUE;
+    ELSIF OLD.status IS DISTINCT FROM 'published'::public.story_status THEN v_transition := TRUE;
+    END IF;
+  END IF;
+  IF NOT v_transition THEN RETURN NEW; END IF;
+
+  IF current_user <> 'publication_security_owner' THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: role % may not set story % to published. Publication must execute through public.fn_execute_publication.', current_user, COALESCE(NEW.id::text, '<new>')
+      USING ERRCODE = '28000';
+  END IF;
+
+  IF NEW.publication_authorization_id IS NULL
+     OR NOT EXISTS (
+       SELECT 1 FROM public.consumed_release_authorizations c
+        WHERE c.authorization_id = NEW.publication_authorization_id
+          AND c.story_id = NEW.id
+     ) THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: story % cannot be published without a consumed release authorization.', COALESCE(NEW.id::text, '<new>')
+      USING ERRCODE = '28000';
+  END IF;
+
+  IF NEW.authorized_candidate_sha256 IS NULL
+     OR NEW.content_fingerprint IS NULL
+     OR lower(regexp_replace(NEW.authorized_candidate_sha256, '^sha256:', '', 'i'))
+        <> lower(regexp_replace(NEW.content_fingerprint, '^sha256:', '', 'i')) THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: story % is not bound to the authorized candidate digest.', COALESCE(NEW.id::text, '<new>')
+      USING ERRCODE = '28000';
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+CREATE OR REPLACE FUNCTION public.trg_editorial_schedule_publication_fence()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SET search_path TO 'public', 'pg_catalog', 'pg_temp'
+AS $function$
+DECLARE
+  v_story public.stories%ROWTYPE;
+BEGIN
+  IF TG_OP = 'UPDATE' AND OLD.status = 'published' THEN
+    IF NEW.status IS DISTINCT FROM 'published' THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: schedule % is already published and is terminal.', OLD.id USING ERRCODE = '28000';
+    END IF;
+    RETURN NEW;
+  END IF;
+
+  IF TG_OP = 'INSERT' OR OLD.status IS DISTINCT FROM 'published' THEN
+    IF NEW.status IS DISTINCT FROM 'published' THEN RETURN NEW; END IF;
+    IF current_user <> 'publication_security_owner' THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: role % may not set schedule % to published.', current_user, COALESCE(NEW.id::text, '<new>') USING ERRCODE = '28000';
+    END IF;
+    IF TG_OP = 'INSERT' THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: a schedule cannot be inserted directly in published state.' USING ERRCODE = '23514';
+    END IF;
+    IF OLD.status <> 'validated' THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: schedule % must be validated before publication (current status %).', OLD.id, OLD.status USING ERRCODE = '23514';
+    END IF;
+    SELECT * INTO v_story FROM public.stories WHERE id = NEW.story_id;
+    IF NOT FOUND OR v_story.status <> 'published'::public.story_status THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: story % is not published; schedule % cannot be marked published.', NEW.story_id, NEW.id USING ERRCODE = '23514';
+    END IF;
+    IF NEW.publication_authorization_id IS NULL
+       OR v_story.publication_authorization_id IS DISTINCT FROM NEW.publication_authorization_id THEN
+      RAISE EXCEPTION 'Schedule Publication Violation: schedule % authorization does not match the published story authorization.', NEW.id USING ERRCODE = '23514';
+    END IF;
+  END IF;
+
+  RETURN NEW;
+END;
+$function$;
+
+ALTER FUNCTION public.trg_stories_publication_binding_guard() OWNER TO publication_security_owner;
+ALTER FUNCTION public.trg_stories_publication_fence() OWNER TO publication_security_owner;
+ALTER FUNCTION public.trg_editorial_schedule_publication_fence() OWNER TO publication_security_owner;
+
+DROP TRIGGER IF EXISTS trg_consumed_release_authorizations_append_only ON public.consumed_release_authorizations;
+CREATE TRIGGER trg_consumed_release_authorizations_append_only
+  BEFORE UPDATE OR DELETE ON public.consumed_release_authorizations
+  FOR EACH ROW EXECUTE FUNCTION public.trg_consumed_release_authorizations_guard();
+
+DROP TRIGGER IF EXISTS trg_stories_a_binding_guard ON public.stories;
+CREATE TRIGGER trg_stories_a_binding_guard
+  BEFORE UPDATE ON public.stories
+  FOR EACH ROW EXECUTE FUNCTION public.trg_stories_publication_binding_guard();
+
+DROP TRIGGER IF EXISTS trg_stories_b_publication_fence ON public.stories;
+CREATE TRIGGER trg_stories_b_publication_fence
+  BEFORE INSERT OR UPDATE ON public.stories
+  FOR EACH ROW EXECUTE FUNCTION public.trg_stories_publication_fence();
+
+DO $$
+BEGIN
+  IF to_regclass('public.editorial_schedule') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS trg_editorial_schedule_publication_fence ON public.editorial_schedule;
+    CREATE TRIGGER trg_editorial_schedule_publication_fence
+      BEFORE INSERT OR UPDATE ON public.editorial_schedule
+      FOR EACH ROW EXECUTE FUNCTION public.trg_editorial_schedule_publication_fence();
+  END IF;
+END $$;
+
+-- ── 7. Neutralize ALL alternate direct-publication RPCs ─────────────────────
+-- No second publication authority may remain executable by service_role,
+-- anon, authenticated, or publisher_worker.
+DO $$
+BEGIN
+  IF to_regprocedure('public.fn_publish_scheduled_story_fenced(uuid,uuid,text,integer,timestamptz,uuid,jsonb,text)') IS NOT NULL THEN
+    EXECUTE 'DROP FUNCTION public.fn_publish_scheduled_story_fenced(uuid,uuid,text,integer,timestamptz,uuid,jsonb,text)';
+    EXECUTE $f$
+      CREATE FUNCTION public.fn_publish_scheduled_story_fenced(
+        p_schedule_id uuid, p_story_id uuid, p_claim_fence text,
+        p_expected_story_version integer, p_published_at timestamptz DEFAULT now(),
+        p_updated_by uuid DEFAULT NULL, p_gold_standard_audit jsonb DEFAULT NULL,
+        p_content_fingerprint text DEFAULT NULL
+      ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN
+        RAISE EXCEPTION 'Publication Authorization Violation: public.fn_publish_scheduled_story_fenced is retired. Route publication through public.fn_execute_publication(uuid).'
+          USING ERRCODE = '28000';
+      END;
+      $b$;
+    $f$;
+    REVOKE ALL ON FUNCTION public.fn_publish_scheduled_story_fenced(uuid,uuid,text,integer,timestamptz,uuid,jsonb,text) FROM PUBLIC, anon, authenticated, service_role, publisher_worker;
+  END IF;
+
+  IF to_regprocedure('newsroom.fn_autopilot_publish_story_fenced(uuid,integer,uuid,uuid,integer,text,timestamptz,uuid,jsonb,text,jsonb,jsonb,timestamptz)') IS NOT NULL THEN
+    EXECUTE 'DROP FUNCTION newsroom.fn_autopilot_publish_story_fenced(uuid,integer,uuid,uuid,integer,text,timestamptz,uuid,jsonb,text,jsonb,jsonb,timestamptz)';
+    EXECUTE $f$
+      CREATE FUNCTION newsroom.fn_autopilot_publish_story_fenced(
+        p_run_id uuid, p_expected_run_version integer, p_claim_token uuid,
+        p_story_id uuid, p_expected_story_version integer, p_content_fingerprint text,
+        p_published_at timestamptz, p_updated_by uuid DEFAULT NULL, p_gold_standard_audit jsonb DEFAULT NULL,
+        p_actor_id text DEFAULT NULL, p_payload jsonb DEFAULT '{}'::jsonb, p_outbox_effects jsonb DEFAULT '[]'::jsonb, p_now timestamptz DEFAULT NULL
+      ) RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN
+        RAISE EXCEPTION 'Publication Authorization Violation: newsroom.fn_autopilot_publish_story_fenced is retired. Route publication through public.fn_execute_publication(uuid).'
+          USING ERRCODE = '28000';
+      END;
+      $b$;
+    $f$;
+    REVOKE ALL ON FUNCTION newsroom.fn_autopilot_publish_story_fenced(uuid,integer,uuid,uuid,integer,text,timestamptz,uuid,jsonb,text,jsonb,jsonb,timestamptz) FROM PUBLIC, anon, authenticated, service_role, publisher_worker;
+  END IF;
+
+  IF to_regprocedure('public.fn_publish_story_with_audit(uuid)') IS NOT NULL THEN
+    EXECUTE $f$
+      CREATE OR REPLACE FUNCTION public.fn_publish_story_with_audit(p_story_id uuid)
+      RETURNS void LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN
+        RAISE EXCEPTION 'Publication Authorization Violation: public.fn_publish_story_with_audit is retired. Route publication through public.fn_execute_publication(uuid).'
+          USING ERRCODE = '28000';
+      END;
+      $b$;
+    $f$;
+    REVOKE ALL ON FUNCTION public.fn_publish_story_with_audit(uuid) FROM PUBLIC, anon, authenticated, service_role, publisher_worker;
+  END IF;
+
+  IF to_regprocedure('public.publish_story_atomic(uuid,uuid,integer)') IS NOT NULL THEN
+    EXECUTE $f$
+      CREATE OR REPLACE FUNCTION public.publish_story_atomic(p_story_id uuid, p_actor_id uuid DEFAULT NULL, p_expected_version integer DEFAULT NULL)
+      RETURNS jsonb LANGUAGE plpgsql SECURITY DEFINER SET search_path = pg_catalog, pg_temp AS $b$
+      BEGIN
+        RAISE EXCEPTION 'Publication Authorization Violation: public.publish_story_atomic is retired. Route publication through public.fn_execute_publication(uuid).'
+          USING ERRCODE = '28000';
+      END;
+      $b$;
+    $f$;
+    REVOKE ALL ON FUNCTION public.publish_story_atomic(uuid,uuid,integer) FROM PUBLIC, anon, authenticated, service_role, publisher_worker;
+  END IF;
+END $$;
