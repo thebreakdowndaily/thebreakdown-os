@@ -176,6 +176,8 @@ async function seedAuthenticatedGsrQuorum(
   const includeP6 = opts.includePhase6Evidence ?? true;
   const phaseCount = opts.phaseCount ?? 7;
   const fp = `sha256:${candSha}`;
+  const { rows: [curStory] } = await client.query(`SELECT COALESCE(content_revision, 1) AS rev FROM public.stories WHERE id = $1`, [storyId]);
+  const rev = Number(curStory.rev);
 
   const adminId = crypto.randomUUID();
   const exp1Id = crypto.randomUUID();
@@ -198,8 +200,8 @@ async function seedAuthenticatedGsrQuorum(
     const a1 = crypto.randomUUID();
     await client.query(
       `INSERT INTO newsroom.gsr_review_assignments (id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
-       VALUES ($1, $2, $3, $4, $5, $6, $7, 1, 'assigned')`,
-      [a1, storyId, p, prof1, exp1Id, adminId, fp],
+       VALUES ($1, $2, $3, $4, $5, $6, $7, $8, 'assigned')`,
+      [a1, storyId, p, prof1, exp1Id, adminId, fp, rev],
     );
     // Authenticate as exp1Id via JWT claims so fn_gsr_bind_review_event enforces real reviewer identity
     await client.query('BEGIN');
@@ -207,24 +209,24 @@ async function seedAuthenticatedGsrQuorum(
     await client.query('SET LOCAL ROLE authenticated');
     await client.query(
       `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, conflict_of_interest_declared)
-       VALUES ($1, $2, $3, $4, $5, 'external_expert', $6, 1, 'pass', 'submitted', $7::jsonb, false)`,
-      [a1, storyId, p, exp1Id, prof1, fp, JSON.stringify(makeFullPhaseCriteria(p))],
+       VALUES ($1, $2, $3, $4, $5, 'external_expert', $6, $7, 'pass', 'submitted', $8::jsonb, false)`,
+      [a1, storyId, p, exp1Id, prof1, fp, rev, JSON.stringify(makeFullPhaseCriteria(p))],
     );
     await client.query('COMMIT');
     if (p === 1 && includeSecond) {
       const a2 = crypto.randomUUID();
       await client.query(
         `INSERT INTO newsroom.gsr_review_assignments (id, story_id, phase_id, reviewer_profile_id, reviewer_user_id, assigned_by_user_id, content_fingerprint, reviewed_version, status)
-         VALUES ($1, $2, 1, $3, $4, $5, $6, 1, 'assigned')`,
-        [a2, storyId, prof2, exp2Id, adminId, fp],
+         VALUES ($1, $2, 1, $3, $4, $5, $6, $7, 'assigned')`,
+        [a2, storyId, prof2, exp2Id, adminId, fp, rev],
       );
       await client.query('BEGIN');
       await client.query(`SELECT set_config('request.jwt.claims', $1, true)`, [JSON.stringify({ sub: exp2Id, role: 'authenticated' })]);
       await client.query('SET LOCAL ROLE authenticated');
       await client.query(
         `INSERT INTO newsroom.gsr_review_events (assignment_id, story_id, phase_id, reviewer_user_id, reviewer_profile_id, profile_type, content_fingerprint, reviewed_version, decision, event_kind, criteria_responses, conflict_of_interest_declared)
-         VALUES ($1, $2, 1, $3, $4, 'external_expert', $5, 1, 'pass', 'submitted', $6::jsonb, false)`,
-        [a2, storyId, exp2Id, prof2, fp, JSON.stringify(makeFullPhaseCriteria(1))],
+         VALUES ($1, $2, 1, $3, $4, 'external_expert', $5, $6, 'pass', 'submitted', $7::jsonb, false)`,
+        [a2, storyId, exp2Id, prof2, fp, rev, JSON.stringify(makeFullPhaseCriteria(1))],
       );
       await client.query('COMMIT');
     }
@@ -661,6 +663,147 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     );
     const { rows: [expRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [expOpId]);
     assert(expRes.r.success === false && expRes.r.code === '23514', `${pathLabel}: expired authorization rejected (23514)`);
+
+    // Test 10 (P0.2): Edit hero_image_alt -> restore content_fingerprint -> rejected (23514)
+    const altStoryId = crypto.randomUUID();
+    const altCandId = crypto.randomUUID();
+    const altOpId = crypto.randomUUID();
+    const altAuthId = `auth-alt-${crypto.randomUUID()}`;
+    const altNonce = `nonce-alt-${crypto.randomUUID()}`;
+    const altExp = new Date(Date.now() + 3600_000).toISOString();
+    const altPayloadJson = JSON.stringify({
+      id: altStoryId,
+      slug: `alt-${altStoryId.slice(0, 8)}`,
+      title: 'Hero Alt Test',
+      heroImageAlt: 'Original alt text',
+      heroImageIsDecorative: false,
+      claims: [],
+    });
+    const altSha = crypto.createHash('sha256').update(altPayloadJson).digest('hex');
+    const altSigned = buildV2Payload({
+      authorizationId: altAuthId, storyId: altStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: altExp, nonce: altNonce,
+      packageSha256: pkgSha, candidateSha256: altSha, registryVersion: regVer, keyId,
+    });
+    const altSig = crypto.sign(null, Buffer.from(altSigned, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, hero_image_alt, hero_image_is_decorative, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+       VALUES ($1, $2, 'Hero Alt Test', 'Original alt text', false, 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+      [altStoryId, `alt-${altStoryId.slice(0, 8)}`, `sha256:${altSha}`, JSON.stringify(makePassingGsrAudit(altStoryId, altSha))],
+    );
+    await seedAuthenticatedGsrQuorum(client, altStoryId, altSha);
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [altCandId, altStoryId, altPayloadJson, altSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [altAuthId, altStoryId, altNonce, `sha256:${altSha}`, pkgSha, keyId, altExp, altCandId, regVer, altSigned, altSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [altOpId, `op-${altOpId}`, altStoryId, altCandId, altAuthId],
+    );
+    // Tamper hero_image_alt AND restore original content_fingerprint
+    await client.query(`UPDATE public.stories SET hero_image_alt = 'Tampered alt text' WHERE id = $1`, [altStoryId]);
+    await client.query(`UPDATE public.stories SET content_fingerprint = $2 WHERE id = $1`, [altStoryId, `sha256:${altSha}`]);
+    const { rows: [altRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [altOpId]);
+    assert(altRes.r.success === false && altRes.r.code === '23514', `${pathLabel}: hero_image_alt tampering with restored fingerprint rejected (23514)`);
+
+    // Test 11 (P0.2): Edit title then restore EXACT original title + fingerprint -> old reviewed_version reviews STILL rejected
+    const revStoryId = crypto.randomUUID();
+    const revCandId = crypto.randomUUID();
+    const revOpId = crypto.randomUUID();
+    const revAuthId = `auth-rev-${crypto.randomUUID()}`;
+    const revNonce = `nonce-rev-${crypto.randomUUID()}`;
+    const revExp = new Date(Date.now() + 3600_000).toISOString();
+    const revPayloadJson = JSON.stringify({
+      id: revStoryId,
+      slug: `rev-${revStoryId.slice(0, 8)}`,
+      title: 'Stable Original Title',
+      claims: [],
+    });
+    const revSha = crypto.createHash('sha256').update(revPayloadJson).digest('hex');
+    const revSigned = buildV2Payload({
+      authorizationId: revAuthId, storyId: revStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: revExp, nonce: revNonce,
+      packageSha256: pkgSha, candidateSha256: revSha, registryVersion: regVer, keyId,
+    });
+    const revSig = crypto.sign(null, Buffer.from(revSigned, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+       VALUES ($1, $2, 'Stable Original Title', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+      [revStoryId, `rev-${revStoryId.slice(0, 8)}`, `sha256:${revSha}`, JSON.stringify(makePassingGsrAudit(revStoryId, revSha))],
+    );
+    await seedAuthenticatedGsrQuorum(client, revStoryId, revSha); // rev 1
+    await client.query(`UPDATE public.stories SET title = 'Temporary Edit' WHERE id = $1`, [revStoryId]); // rev 2
+    await client.query(`UPDATE public.stories SET title = 'Stable Original Title', content_fingerprint = $2 WHERE id = $1`, [revStoryId, `sha256:${revSha}`]); // rev 3
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [revCandId, revStoryId, revPayloadJson, revSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [revAuthId, revStoryId, revNonce, `sha256:${revSha}`, pkgSha, keyId, revExp, revCandId, regVer, revSigned, revSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [revOpId, `op-${revOpId}`, revStoryId, revCandId, revAuthId],
+    );
+    const { rows: [revRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [revOpId]);
+    assert(revRes.r.success === false && revRes.r.code === '23514', `${pathLabel}: stale rev-1 GSR reviews rejected after edit+restore to rev-3 (23514)`);
+
+    // Test 12 (P0.2): Missing required GSR infrastructure fails closed (23514) with 0 audit-success events
+    const missStoryId = crypto.randomUUID();
+    const missCandId = crypto.randomUUID();
+    const missOpId = crypto.randomUUID();
+    const missAuthId = `auth-miss-${crypto.randomUUID()}`;
+    const missNonce = `nonce-miss-${crypto.randomUUID()}`;
+    const missExp = new Date(Date.now() + 3600_000).toISOString();
+    const missPayloadJson = JSON.stringify({ id: missStoryId, slug: `miss-${missStoryId.slice(0, 8)}`, title: 'Missing Infra', claims: [] });
+    const missSha = crypto.createHash('sha256').update(missPayloadJson).digest('hex');
+    const missSigned = buildV2Payload({
+      authorizationId: missAuthId, storyId: missStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: missExp, nonce: missNonce,
+      packageSha256: pkgSha, candidateSha256: missSha, registryVersion: regVer, keyId,
+    });
+    const missSig = crypto.sign(null, Buffer.from(missSigned, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+       VALUES ($1, $2, 'Missing Infra', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+      [missStoryId, `miss-${missStoryId.slice(0, 8)}`, `sha256:${missSha}`, JSON.stringify(makePassingGsrAudit(missStoryId, missSha))],
+    );
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [missCandId, missStoryId, missPayloadJson, missSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [missAuthId, missStoryId, missNonce, `sha256:${missSha}`, pkgSha, keyId, missExp, missCandId, regVer, missSigned, missSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [missOpId, `op-${missOpId}`, missStoryId, missCandId, missAuthId],
+    );
+    await client.query(`DROP FUNCTION newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb)`);
+    const { rows: [missRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [missOpId]);
+    assert(
+      missRes.r.success === false &&
+        missRes.r.code === '23514' &&
+        /required authenticated GSR ledger infrastructure is missing/i.test(String(missRes.r.detail ?? '')),
+      `${pathLabel}: missing GSR rubric function fails closed (23514) with clear rejection`,
+    );
+    const { rows: [missAudit] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [missOpId]);
+    assert(missAudit.c === 0, `${pathLabel}: zero publication_executed audit rows when GSR infrastructure missing`);
   } finally {
     await workerClient?.end().catch(() => {});
     await client.end().catch(() => {});

@@ -307,6 +307,14 @@ BEGIN
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_profiles ON newsroom.gsr_reviewer_profiles';
     EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_profiles ON newsroom.gsr_reviewer_profiles FOR SELECT TO publication_security_owner USING (true)';
   END IF;
+  IF to_regclass('newsroom.gsr_review_assignments') IS NOT NULL THEN
+    EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_review_assignments TO publication_security_owner';
+    EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_assignments ON newsroom.gsr_review_assignments';
+    EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_assignments ON newsroom.gsr_review_assignments FOR SELECT TO publication_security_owner USING (true)';
+  END IF;
+  IF to_regprocedure('newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb)') IS NOT NULL THEN
+    EXECUTE 'GRANT EXECUTE ON FUNCTION newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb) TO publication_security_owner';
+  END IF;
   IF to_regclass('newsroom.gsr_phase6_machine_evidence') IS NOT NULL THEN
     EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_phase6_machine_evidence TO publication_security_owner';
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence';
@@ -811,6 +819,8 @@ DECLARE
   v_p1_experts   INT := 0;
   v_p6_ev_count  INT := 0;
   v_norm_fp      TEXT;
+  v_gsr_ev       RECORD;
+  v_valid_phases SMALLINT[] := ARRAY[]::smallint[];
   v_result       JSONB;
 BEGIN
   -- Structural invocation guard: PostgREST terminates as `authenticator` and
@@ -935,8 +945,9 @@ BEGIN
       RAISE EXCEPTION 'Gate Violation: story % no longer matches the authorized candidate digest.', v_op.story_id USING ERRCODE = '23514';
     END IF;
 
-    -- Independently compare persisted story content against the immutable
-    -- canonical candidate payload (blocks edit-then-restore-fingerprint attacks).
+    -- Independently compare EVERY editorial field of the persisted story row
+    -- against the immutable canonical candidate payload (100% parity with
+    -- trg_stories_publication_binding_guard & bump_story_content_revision).
     v_payload := v_cand.canonical_payload::jsonb;
     IF (v_payload ? 'slug') AND v_story.slug IS DISTINCT FROM (v_payload->>'slug') THEN
       RAISE EXCEPTION 'Gate Violation: story slug does not match immutable candidate payload.' USING ERRCODE = '23514';
@@ -950,6 +961,24 @@ BEGIN
     IF (v_payload ? 'summary') AND COALESCE(v_story.summary, '') IS DISTINCT FROM COALESCE(v_payload->>'summary', '') THEN
       RAISE EXCEPTION 'Gate Violation: story summary does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
+    IF (v_payload ? 'heroImage') AND COALESCE(v_story.hero_image, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImage', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story hero_image does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'heroImageAlt') AND COALESCE(v_story.hero_image_alt, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImageAlt', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story hero_image_alt does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'heroImageIsDecorative') AND COALESCE(v_story.hero_image_is_decorative, false) IS DISTINCT FROM COALESCE((v_payload->>'heroImageIsDecorative')::boolean, false) THEN
+      RAISE EXCEPTION 'Gate Violation: story hero_image_is_decorative does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'author') AND COALESCE(v_story.author, '') IS DISTINCT FROM COALESCE(v_payload->>'author', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story author does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'category') AND COALESCE(v_story.category, '') IS DISTINCT FROM COALESCE(v_payload->>'category', '') THEN
+      RAISE EXCEPTION 'Gate Violation: story category does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'tags') AND COALESCE(to_jsonb(v_story.tags), '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'tags', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story tags do not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
     IF (v_payload ? 'blocks') AND COALESCE(v_story.blocks, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'blocks', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story blocks do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
@@ -958,6 +987,15 @@ BEGIN
     END IF;
     IF (v_payload ? 'claims') AND COALESCE(v_story.claims, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'claims', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story claims do not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'timeline') AND COALESCE(v_story.timeline, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'timeline', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story timeline does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'faq') AND COALESCE(v_story.faq, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'faq', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story faq does not match immutable candidate payload.' USING ERRCODE = '23514';
+    END IF;
+    IF (v_payload ? 'charts') AND COALESCE(v_story.charts, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'charts', '[]'::jsonb) THEN
+      RAISE EXCEPTION 'Gate Violation: story charts do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
 
     -- 7-Phase Gold Standard Review validation (JSON structure)
@@ -996,51 +1034,79 @@ BEGIN
       END IF;
     END LOOP;
 
-    -- Real authenticated GSR ledger quorum verification (JSON overallPassed
-    -- alone CANNOT authorize publication when the ledger tables exist).
-    IF to_regclass('newsroom.gsr_review_events') IS NOT NULL THEN
-      v_norm_fp := v_digest;
+    -- FAIL-CLOSED: Required GSR ledger infrastructure must exist; never silently bypass.
+    IF to_regclass('newsroom.gsr_review_events') IS NULL
+       OR to_regclass('newsroom.gsr_review_assignments') IS NULL
+       OR to_regclass('newsroom.gsr_reviewer_profiles') IS NULL
+       OR to_regclass('newsroom.gsr_phase6_machine_evidence') IS NULL
+       OR to_regprocedure('newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb)') IS NULL THEN
+      RAISE EXCEPTION 'Gate Violation: required authenticated GSR ledger infrastructure is missing.'
+        USING ERRCODE = '23514';
+    END IF;
 
-      -- 1) Reject unresolved COI declarations
-      SELECT count(*) INTO v_coi_count
-        FROM newsroom.gsr_review_events e
-       WHERE e.story_id = v_op.story_id
-         AND e.conflict_of_interest_declared = true
-         AND e.event_kind = 'submitted'
-         AND NOT EXISTS (
-           SELECT 1
-             FROM newsroom.gsr_review_events s
-            WHERE s.superseded_event_id = e.id
-              AND s.event_kind IN ('superseded', 'revoked')
-         );
-      IF v_coi_count > 0 THEN
-        RAISE EXCEPTION 'Gate Violation: story % has % unresolved conflict-of-interest review event(s).', v_op.story_id, v_coi_count
-          USING ERRCODE = '23514';
-      END IF;
+    v_norm_fp := v_digest;
 
-      -- 2) Reject any active non-passing review event for the bound digest
-      SELECT count(*) INTO v_fail_count
+    -- 1) Reject unresolved COI declarations
+    SELECT count(*) INTO v_coi_count
+      FROM newsroom.gsr_review_events e
+     WHERE e.story_id = v_op.story_id
+       AND e.conflict_of_interest_declared = true
+       AND e.event_kind = 'submitted'
+       AND NOT EXISTS (
+         SELECT 1
+           FROM newsroom.gsr_review_events s
+          WHERE s.superseded_event_id = e.id
+            AND s.event_kind IN ('superseded', 'revoked')
+       );
+    IF v_coi_count > 0 THEN
+      RAISE EXCEPTION 'Gate Violation: story % has % unresolved conflict-of-interest review event(s).', v_op.story_id, v_coi_count
+        USING ERRCODE = '23514';
+    END IF;
+
+    -- 2) Reject any active non-passing review event for the bound digest
+    SELECT count(*) INTO v_fail_count
+      FROM newsroom.gsr_review_events e
+     WHERE e.story_id = v_op.story_id
+       AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+       AND e.event_kind = 'submitted'
+       AND e.decision IN ('fail', 'revision_required')
+       AND NOT EXISTS (
+         SELECT 1
+           FROM newsroom.gsr_review_events s
+          WHERE s.superseded_event_id = e.id
+            AND s.event_kind IN ('superseded', 'revoked')
+       );
+    IF v_fail_count > 0 THEN
+      RAISE EXCEPTION 'Gate Violation: story % has % active failing/revision-required GSR event(s).', v_op.story_id, v_fail_count
+        USING ERRCODE = '23514';
+    END IF;
+
+    -- 3) Re-validate EVERY active passing event against:
+    --    - valid non-expired assignment for exact story, phase, fingerprint, and current content_revision
+    --    - active verified reviewer profile bound to reviewer_user_id & profile_type
+    --    - complete canonical phase checklist criteria (empty/missing/duplicate/failed criteria rejected)
+    v_valid_phases := ARRAY[]::smallint[];
+    FOR v_gsr_ev IN
+      SELECT e.id, e.phase_id, e.decision, e.criteria_responses, e.reviewer_user_id, p.profile_type
         FROM newsroom.gsr_review_events e
+        JOIN newsroom.gsr_review_assignments a
+          ON a.id = e.assignment_id
+         AND a.story_id = v_op.story_id
+         AND a.phase_id = e.phase_id
+         AND a.reviewer_user_id = e.reviewer_user_id
+         AND a.reviewer_profile_id = e.reviewer_profile_id
+         AND lower(regexp_replace(a.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+         AND a.reviewed_version = COALESCE(v_story.content_revision, 1)
+         AND a.status IN ('assigned', 'completed')
+         AND (a.expires_at IS NULL OR a.expires_at >= v_now)
+        JOIN newsroom.gsr_reviewer_profiles p
+          ON p.id = e.reviewer_profile_id
+         AND p.user_id = e.reviewer_user_id
+         AND p.profile_type = e.profile_type
+         AND p.verification_state = 'active'
        WHERE e.story_id = v_op.story_id
          AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
-         AND e.event_kind = 'submitted'
-         AND e.decision IN ('fail', 'revision_required')
-         AND NOT EXISTS (
-           SELECT 1
-             FROM newsroom.gsr_review_events s
-            WHERE s.superseded_event_id = e.id
-              AND s.event_kind IN ('superseded', 'revoked')
-         );
-      IF v_fail_count > 0 THEN
-        RAISE EXCEPTION 'Gate Violation: story % has % active failing/revision-required GSR event(s).', v_op.story_id, v_fail_count
-          USING ERRCODE = '23514';
-      END IF;
-
-      -- 3) Require active passing approvals for ALL 7 phases bound to this digest
-      SELECT count(DISTINCT e.phase_id) INTO v_passed_phases
-        FROM newsroom.gsr_review_events e
-       WHERE e.story_id = v_op.story_id
-         AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+         AND e.reviewed_version = COALESCE(v_story.content_revision, 1)
          AND e.event_kind = 'submitted'
          AND e.decision = 'pass'
          AND NOT EXISTS (
@@ -1048,53 +1114,69 @@ BEGIN
              FROM newsroom.gsr_review_events s
             WHERE s.superseded_event_id = e.id
               AND s.event_kind IN ('superseded', 'revoked')
-         );
-      IF v_passed_phases < 7 THEN
-        RAISE EXCEPTION 'Gate Violation: authenticated GSR ledger has only %/7 passing phase(s) for candidate digest %.',
-          v_passed_phases, v_norm_fp USING ERRCODE = '23514';
+         )
+    LOOP
+      -- Independently enforce full canonical checklist rubric for this phase
+      PERFORM newsroom.fn_gsr_validate_criteria_responses(
+        v_gsr_ev.phase_id,
+        v_gsr_ev.decision,
+        v_gsr_ev.criteria_responses
+      );
+      IF NOT (v_gsr_ev.phase_id = ANY(v_valid_phases)) THEN
+        v_valid_phases := array_append(v_valid_phases, v_gsr_ev.phase_id);
       END IF;
+    END LOOP;
 
-      -- 4) Phase 1 independent quorum: >= 2 distinct active external experts
-      IF to_regclass('newsroom.gsr_reviewer_profiles') IS NOT NULL THEN
-        SELECT count(DISTINCT e.reviewer_user_id) INTO v_p1_experts
-          FROM newsroom.gsr_review_events e
-          JOIN newsroom.gsr_reviewer_profiles p
-            ON p.id = e.reviewer_profile_id
-           AND p.user_id = e.reviewer_user_id
-         WHERE e.story_id = v_op.story_id
-           AND e.phase_id = 1
-           AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
-           AND e.event_kind = 'submitted'
-           AND e.decision = 'pass'
-           AND p.profile_type = 'external_expert'
-           AND p.verification_state = 'active'
-           AND NOT EXISTS (
-             SELECT 1
-               FROM newsroom.gsr_review_events s
-              WHERE s.superseded_event_id = e.id
-                AND s.event_kind IN ('superseded', 'revoked')
-           );
-        IF v_p1_experts < 2 THEN
-          RAISE EXCEPTION 'Gate Violation: Phase 1 requires >= 2 distinct active external_expert approvals (found %).',
-            v_p1_experts USING ERRCODE = '23514';
-        END IF;
-      END IF;
+    v_passed_phases := COALESCE(array_length(v_valid_phases, 1), 0);
+    IF v_passed_phases < 7 THEN
+      RAISE EXCEPTION 'Gate Violation: authenticated GSR ledger has only %/7 valid fresh passing phase(s) for content_revision % and digest %.',
+        v_passed_phases, COALESCE(v_story.content_revision, 1), v_norm_fp USING ERRCODE = '23514';
+    END IF;
 
-      -- 5) Phase 6 machine evidence provenance bound to current content_revision
-      IF to_regclass('newsroom.gsr_phase6_machine_evidence') IS NOT NULL THEN
-        SELECT count(*) INTO v_p6_ev_count
-          FROM newsroom.gsr_phase6_machine_evidence ev
-         WHERE ev.story_id = v_op.story_id
-           AND lower(regexp_replace(ev.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
-           AND ev.execution_source = 'server_machine_execution'
-           AND ev.run_stage_at_execution = 'awaiting_human_approval'
-           AND ev.story_content_revision = COALESCE(v_story.content_revision, 1)
-           AND ev.passed = true;
-        IF v_p6_ev_count < 1 THEN
-          RAISE EXCEPTION 'Gate Violation: missing current passed Phase 6 server_machine_execution evidence for content_revision % and digest %.',
-            COALESCE(v_story.content_revision, 1), v_norm_fp USING ERRCODE = '23514';
-        END IF;
-      END IF;
+    -- 4) Phase 1 independent quorum: >= 2 distinct active external experts on current content_revision
+    SELECT count(DISTINCT e.reviewer_user_id) INTO v_p1_experts
+      FROM newsroom.gsr_review_events e
+      JOIN newsroom.gsr_review_assignments a
+        ON a.id = e.assignment_id
+       AND a.story_id = v_op.story_id
+       AND a.phase_id = 1
+       AND a.reviewed_version = COALESCE(v_story.content_revision, 1)
+       AND a.status IN ('assigned', 'completed')
+       AND (a.expires_at IS NULL OR a.expires_at >= v_now)
+      JOIN newsroom.gsr_reviewer_profiles p
+        ON p.id = e.reviewer_profile_id
+       AND p.user_id = e.reviewer_user_id
+       AND p.profile_type = 'external_expert'
+       AND p.verification_state = 'active'
+     WHERE e.story_id = v_op.story_id
+       AND e.phase_id = 1
+       AND lower(regexp_replace(e.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+       AND e.reviewed_version = COALESCE(v_story.content_revision, 1)
+       AND e.event_kind = 'submitted'
+       AND e.decision = 'pass'
+       AND NOT EXISTS (
+         SELECT 1
+           FROM newsroom.gsr_review_events s
+          WHERE s.superseded_event_id = e.id
+            AND s.event_kind IN ('superseded', 'revoked')
+       );
+    IF v_p1_experts < 2 THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 1 requires >= 2 distinct active external_expert approvals for content_revision % (found %).',
+        COALESCE(v_story.content_revision, 1), v_p1_experts USING ERRCODE = '23514';
+    END IF;
+
+    -- 5) Phase 6 machine evidence provenance bound to current content_revision, story_version & digest
+    SELECT count(*) INTO v_p6_ev_count
+      FROM newsroom.gsr_phase6_machine_evidence ev
+     WHERE ev.story_id = v_op.story_id
+       AND lower(regexp_replace(ev.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
+       AND ev.execution_source = 'server_machine_execution'
+       AND ev.run_stage_at_execution = 'awaiting_human_approval'
+       AND ev.story_content_revision = COALESCE(v_story.content_revision, 1)
+       AND ev.passed = true;
+    IF v_p6_ev_count < 1 THEN
+      RAISE EXCEPTION 'Gate Violation: missing current passed Phase 6 server_machine_execution evidence for content_revision % and digest %.',
+        COALESCE(v_story.content_revision, 1), v_norm_fp USING ERRCODE = '23514';
     END IF;
 
     IF v_op.schedule_id IS NOT NULL THEN
@@ -1316,6 +1398,8 @@ BEGIN
     OR NEW.headline IS DISTINCT FROM OLD.headline
     OR NEW.summary IS DISTINCT FROM OLD.summary
     OR NEW.hero_image IS DISTINCT FROM OLD.hero_image
+    OR NEW.hero_image_alt IS DISTINCT FROM OLD.hero_image_alt
+    OR NEW.hero_image_is_decorative IS DISTINCT FROM OLD.hero_image_is_decorative
     OR NEW.author IS DISTINCT FROM OLD.author
     OR NEW.category IS DISTINCT FROM OLD.category
     OR NEW.tags IS DISTINCT FROM OLD.tags
