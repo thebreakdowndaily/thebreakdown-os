@@ -1,4 +1,4 @@
-# Environment Provisioning Requirements (P0.4 Update)
+# Environment Provisioning Requirements (P0.4.1 Update)
 
 These prerequisites are **external** to the repository and were **NOT** modified during this task (Supabase Free-plan compatible; no paid services required):
 
@@ -8,9 +8,9 @@ These prerequisites are **external** to the repository and were **NOT** modified
    - Supply its PostgreSQL DSN as `PUBLICATION_EXECUTOR_DATABASE_URL` **only** to the dedicated backend publication worker (never `NEXT_PUBLIC_*`, never PostgREST).
    - PostgREST `service_role`, `authenticator`, `anon`, and `authenticated` have **zero** membership or role-switch path to `publisher_worker`.
 2. **Dedicated `phase6_runner` Execution Login (out-of-band):**
-   - Preserve `phase6_evidence_writer` as `NOLOGIN NOINHERIT` (non-login privilege role).
+   - Preserve `phase6_evidence_writer` and `phase6_key_registry_admin` as `NOLOGIN NOINHERIT` (non-login privilege roles).
    - Provision a separate, isolated `phase6_runner` `LOGIN NOINHERIT` role per environment and `GRANT phase6_evidence_writer TO phase6_runner`.
-   - Supply its PostgreSQL DSN **only** to the machine evaluation service. `service_role`, `authenticator`, `anon`, and `authenticated` have **zero** membership or role-switch path to `phase6_evidence_writer` or `phase6_runner`.
+   - Supply its PostgreSQL DSN **only** to the machine evaluation service. `service_role`, `authenticator`, `anon`, and `authenticated` have **zero** membership or role-switch path to `phase6_evidence_writer`, `phase6_key_registry_admin`, or `phase6_runner`.
 3. **Separate Ed25519 Key Registries (NO key sharing across roles):**
    - **EIC Release Signing Keys (`public.eic_signing_keys`):** Generate offline/HSM/KMS Ed25519 keypairs for human Editors-in-Chief; insert SPKI public PEMs via `eic_key_registry_admin`. Never store private keys in PostgreSQL.
    - **Phase 6 Machine Attestation Keys (`newsroom.gsr_phase6_signing_keys`):** Generate a **distinct** Ed25519 keypair (`signer_role = 'phase6_machine_runner'`) for the machine runner; insert SPKI public PEMs via `phase6_key_registry_admin`. `fn_execute_publication` rejects any Phase 6 key sharing `key_id`, `public_key_fingerprint`, or `public_key_pem` with `public.eic_signing_keys`.
@@ -19,3 +19,61 @@ These prerequisites are **external** to the repository and were **NOT** modified
 5. **Feature Flag & Runtime Safety:**
    - Keep `DRY_RUN=true` until Staging E2E verification with provisioned `publisher_worker` + `phase6_runner` credentials passes and explicit release-owner authorization is granted.
    - Keep Cloudflare cron publication disabled until authorized.
+
+## Post-Provisioning Verification Queries (Read-Only)
+
+Run these queries after provisioning roles and keys in Staging or Production to confirm the privilege boundary holds:
+
+```sql
+-- 1. Confirm protected privilege roles remain NOLOGIN NOINHERIT
+SELECT rolname, rolcanlogin, rolinherit
+FROM pg_roles
+WHERE rolname IN (
+  'publisher_worker',
+  'publication_security_owner',
+  'phase6_evidence_writer',
+  'phase6_key_registry_admin',
+  'eic_key_registry_admin'
+)
+ORDER BY rolname;
+-- Expected: rolcanlogin = false AND rolinherit = false for every row.
+
+-- 2. Confirm ZERO membership path from PostgREST-facing roles to protected roles
+SELECT
+  u.rolname AS untrusted_role,
+  p.rolname AS protected_role,
+  pg_has_role(u.rolname, p.rolname, 'member') AS has_membership
+FROM pg_roles u
+CROSS JOIN pg_roles p
+WHERE u.rolname IN ('anon', 'authenticated', 'authenticator', 'service_role')
+  AND p.rolname IN (
+    'publisher_worker',
+    'publication_security_owner',
+    'phase6_evidence_writer',
+    'phase6_key_registry_admin'
+  )
+ORDER BY u.rolname, p.rolname;
+-- Expected: has_membership = false for every row (16 rows).
+
+-- 3. Confirm phase6_runner is LOGIN NOINHERIT and can assume phase6_evidence_writer (and NOT phase6_key_registry_admin)
+SELECT
+  rolname,
+  rolcanlogin,
+  rolinherit,
+  pg_has_role('phase6_runner', 'phase6_evidence_writer', 'member') AS can_assume_writer,
+  pg_has_role('phase6_runner', 'phase6_key_registry_admin', 'member') AS can_assume_key_admin
+FROM pg_roles
+WHERE rolname = 'phase6_runner';
+-- Expected: rolcanlogin = true, rolinherit = false, can_assume_writer = true, can_assume_key_admin = false.
+
+-- 4. Confirm strict separation between EIC and Phase 6 signing keys
+SELECT
+  p6.key_id AS phase6_key_id,
+  eic.key_id AS eic_key_id
+FROM newsroom.gsr_phase6_signing_keys p6
+JOIN public.eic_signing_keys eic
+  ON p6.key_id = eic.key_id
+  OR p6.public_key_fingerprint = eic.public_key_fingerprint
+  OR p6.public_key_pem = eic.public_key_pem;
+-- Expected: 0 rows.
+```

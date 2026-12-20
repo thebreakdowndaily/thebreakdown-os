@@ -988,24 +988,68 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { rows: [exRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [exOpId]);
     assert(exRes.r.success === false && exRes.r.code === '23514' && /unsupported field/i.test(String(exRes.r.detail ?? '')), `${pathLabel}: unknown extra field in candidate payload rejected (23514)`);
 
-    // Test 15 (P0.4): Role isolation + Adversarial Phase 6 Attestation (forged, altered metrics, expired, revoked-key, EIC-key-reuse, replay)
-    const { rows: [p6Role] } = await client.query(`
-      SELECT
-        pg_has_role('service_role', 'phase6_evidence_writer', 'member') AS sr_has_p6,
-        pg_has_role('authenticator', 'phase6_evidence_writer', 'member') AS auth_has_p6,
-        pg_has_role('anon', 'phase6_evidence_writer', 'member') AS anon_has_p6,
-        pg_has_role('authenticated', 'phase6_evidence_writer', 'member') AS authed_has_p6
+    // Test 15 (P0.4 / P0.4.1): Role isolation + Adversarial Phase 6 Attestation (forged, altered metrics, expired, revoked-key, EIC-key-reuse, replay)
+    const { rows: p6RoleAttrs } = await client.query(`
+      SELECT rolname, rolcanlogin, rolinherit
+      FROM pg_roles
+      WHERE rolname IN ('phase6_evidence_writer', 'phase6_key_registry_admin')
+      ORDER BY rolname
     `);
     assert(
-      p6Role.sr_has_p6 === false && p6Role.auth_has_p6 === false && p6Role.anon_has_p6 === false && p6Role.authed_has_p6 === false,
-      `${pathLabel}: service_role/authenticator/anon/authenticated do NOT hold phase6_evidence_writer`,
+      p6RoleAttrs.length === 2
+        && p6RoleAttrs.every((r: { rolcanlogin: boolean; rolinherit: boolean }) => r.rolcanlogin === false && r.rolinherit === false),
+      `${pathLabel}: phase6_evidence_writer and phase6_key_registry_admin are NOLOGIN NOINHERIT`,
     );
+
+    const untrustedRoles = ['anon', 'authenticated', 'authenticator', 'service_role'] as const;
+    const protectedPhase6Roles = ['phase6_evidence_writer', 'phase6_key_registry_admin'] as const;
+    const probeRole = 'p6_role_probe_login';
+    await client.query(`CREATE ROLE ${probeRole} LOGIN PASSWORD '${workerPass}' NOINHERIT`);
+    for (const untrusted of untrustedRoles) {
+      await client.query(`GRANT ${untrusted} TO ${probeRole}`);
+    }
+    const probeClient = new PgClient({ host: '127.0.0.1', port, user: probeRole, password: workerPass, database: 'postgres' });
+    await probeClient.connect();
+    try {
+      for (const untrusted of untrustedRoles) {
+        for (const protectedRole of protectedPhase6Roles) {
+          const { rows: [m] } = await client.query(
+            `SELECT pg_has_role($1, $2, 'member') AS has_member`,
+            [untrusted, protectedRole],
+          );
+          assert(
+            m.has_member === false,
+            `${pathLabel}: ${untrusted} does NOT hold membership in ${protectedRole}`,
+          );
+          await probeClient.query('BEGIN');
+          await probeClient.query(`SET LOCAL ROLE ${untrusted}`);
+          await assertRejects(
+            () => probeClient.query(`SET LOCAL ROLE ${protectedRole}`),
+            /42501|permission denied/i,
+            `${pathLabel}: ${untrusted} cannot SET LOCAL ROLE ${protectedRole}`,
+          );
+          await probeClient.query('ROLLBACK');
+        }
+      }
+    } finally {
+      await probeClient.end().catch(() => {});
+    }
+
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE service_role');
     await assertRejects(
       () => client.query(`INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision) VALUES (gen_random_uuid(), 1, gen_random_uuid(), 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1)`),
       /42501|permission denied/i,
       `${pathLabel}: service_role denied INSERT on gsr_phase6_machine_evidence`,
+    );
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE service_role');
+    await assertRejects(
+      () => client.query(`INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version) VALUES ('sr-forged-p6-key', '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----', repeat('b', 64), 'sr@example.test', 'phase6_machine_runner', 'active', now(), now() + interval '1 day', 'v1')`),
+      /42501|permission denied/i,
+      `${pathLabel}: service_role denied INSERT on gsr_phase6_signing_keys`,
     );
     await client.query('ROLLBACK');
 
