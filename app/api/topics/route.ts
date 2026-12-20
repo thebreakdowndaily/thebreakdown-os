@@ -9,17 +9,37 @@ export async function GET(request: NextRequest) {
   const orderRaw = searchParams.get('order');
   const sortOrder: 'asc' | 'desc' | undefined = orderRaw === 'asc' || orderRaw === 'desc' ? orderRaw : undefined;
 
-  const parsePositiveInt = (raw: string | null): number | undefined => {
-    if (raw === null) return undefined;
+  const parseStrictPositiveInt = (raw: string | null, name: string): { ok: true; value: number | undefined } | { ok: false; error: string } => {
+    if (raw === null) return { ok: true, value: undefined };
     const trimmed = raw.trim();
-    if (!/^[1-9]\d*$/.test(trimmed)) return undefined;
+    if (!/^[1-9]\d*$/.test(trimmed)) {
+      return { ok: false, error: `Invalid pagination parameter '${name}': expected a positive safe integer.` };
+    }
     const parsed = Number(trimmed);
-    return Number.isSafeInteger(parsed) && parsed > 0 ? parsed : undefined;
+    if (!Number.isSafeInteger(parsed) || parsed <= 0) {
+      return { ok: false, error: `Invalid pagination parameter '${name}': expected a positive safe integer.` };
+    }
+    return { ok: true, value: parsed };
   };
 
+  const pageParsed = parseStrictPositiveInt(pageRaw, 'page');
+  if (!pageParsed.ok) {
+    return NextResponse.json(
+      { error: pageParsed.error, code: 'INVALID_PAGINATION_PARAMETER' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+  const pageSizeParsed = parseStrictPositiveInt(pageSizeRaw, 'pageSize');
+  if (!pageSizeParsed.ok) {
+    return NextResponse.json(
+      { error: pageSizeParsed.error, code: 'INVALID_PAGINATION_PARAMETER' },
+      { status: 400, headers: { 'Cache-Control': 'no-store' } },
+    );
+  }
+
   const params = {
-    page: parsePositiveInt(pageRaw),
-    pageSize: parsePositiveInt(pageSizeRaw),
+    page: pageParsed.value,
+    pageSize: pageSizeParsed.value,
     sortBy: searchParams.get('sort') || undefined,
     sortOrder,
     search: searchParams.get('search') || undefined,

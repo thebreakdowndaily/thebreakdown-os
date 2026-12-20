@@ -172,16 +172,18 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
     process.env.DATA_PROVIDER = 'memory';
     try {
       const sRes = await getStoriesRoute(new NextRequest('https://thebreakdown.in/api/stories?page=abc&pageSize=-5'));
-      expect(sRes.status).toBe(200);
+      expect(sRes.status).toBe(400);
+      expect(sRes.headers.get('cache-control')).toBe('no-store');
       const sJson = await sRes.json();
-      expect(Number.isInteger(sJson.meta.page)).toBe(true);
-      expect(Number.isInteger(sJson.meta.pageSize)).toBe(true);
+      expect(sJson.code).toBe('INVALID_PAGINATION_PARAMETER');
+      expect(typeof sJson.error).toBe('string');
 
       const tRes = await getTopicsRoute(new NextRequest('https://thebreakdown.in/api/topics?page=NaN&pageSize=xyz'));
-      expect(tRes.status).toBe(200);
+      expect(tRes.status).toBe(400);
+      expect(tRes.headers.get('cache-control')).toBe('no-store');
       const tJson = await tRes.json();
-      expect(Number.isInteger(tJson.meta.page)).toBe(true);
-      expect(Number.isInteger(tJson.meta.pageSize)).toBe(true);
+      expect(tJson.code).toBe('INVALID_PAGINATION_PARAMETER');
+      expect(typeof tJson.error).toBe('string');
     } finally {
       if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
       else process.env.DATA_PROVIDER = prevProvider;
@@ -321,22 +323,63 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
     ).rejects.toThrow(/total changed across pages/);
   });
 
-  it('/api/stories and /api/topics strictly reject partial/invalid pagination query values', async () => {
+  it('/api/stories and /api/topics return HTTP 400 with INVALID_PAGINATION_PARAMETER for invalid pagination values and preserve defaults when omitted', async () => {
     const prevProvider = process.env.DATA_PROVIDER;
     process.env.DATA_PROVIDER = 'memory';
-    try {
-      for (const bad of ['2.9', '2abc', '-5', '0', 'NaN']) {
-        const sRes = await getStoriesRoute(new NextRequest(`https://thebreakdown.in/api/stories?page=${bad}&pageSize=${bad}`));
-        expect(sRes.status).toBe(200);
-        const sJson = await sRes.json();
-        expect(sJson.meta.page).toBe(1);
-        expect(sJson.meta.pageSize).not.toBe(2);
+    const invalidValues = [
+      '',
+      '2.9',
+      '2abc',
+      '-5',
+      '0',
+      'NaN',
+      'Infinity',
+      '-Infinity',
+      '1e2',
+      '1E5',
+      '9007199254740992', // Number.MAX_SAFE_INTEGER + 1
+    ];
 
-        const tRes = await getTopicsRoute(new NextRequest(`https://thebreakdown.in/api/topics?page=${bad}&pageSize=${bad}`));
-        expect(tRes.status).toBe(200);
-        const tJson = await tRes.json();
-        expect(tJson.meta.page).toBe(1);
-        expect(tJson.meta.pageSize).not.toBe(2);
+    try {
+      // Omitted parameters preserve defaults (200)
+      for (const [label, handler, baseUrl] of [
+        ['stories', getStoriesRoute, 'https://thebreakdown.in/api/stories'],
+        ['topics', getTopicsRoute, 'https://thebreakdown.in/api/topics'],
+      ] as const) {
+        const omittedRes = await handler(new NextRequest(baseUrl));
+        expect(omittedRes.status, `${label} omitted`).toBe(200);
+        expect(omittedRes.headers.get('cache-control')).toBe(
+          'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+        );
+
+        // Valid positive integers succeed (200)
+        const validRes = await handler(new NextRequest(`${baseUrl}?page=1&pageSize=2`));
+        expect(validRes.status, `${label} valid`).toBe(200);
+        const validJson = await validRes.json();
+        expect(validJson.meta.page).toBe(1);
+        expect(validJson.meta.pageSize).toBe(2);
+
+        // Invalid page with valid pageSize -> 400
+        for (const bad of invalidValues) {
+          const qs = `page=${encodeURIComponent(bad)}&pageSize=5`;
+          const res = await handler(new NextRequest(`${baseUrl}?${qs}`));
+          expect(res.status, `${label} invalid page=${bad}`).toBe(400);
+          expect(res.headers.get('cache-control')).toBe('no-store');
+          const json = await res.json();
+          expect(json.code).toBe('INVALID_PAGINATION_PARAMETER');
+          expect(json.error).toContain("'page'");
+        }
+
+        // Valid page with invalid pageSize -> 400
+        for (const bad of invalidValues) {
+          const qs = `page=1&pageSize=${encodeURIComponent(bad)}`;
+          const res = await handler(new NextRequest(`${baseUrl}?${qs}`));
+          expect(res.status, `${label} invalid pageSize=${bad}`).toBe(400);
+          expect(res.headers.get('cache-control')).toBe('no-store');
+          const json = await res.json();
+          expect(json.code).toBe('INVALID_PAGINATION_PARAMETER');
+          expect(json.error).toContain("'pageSize'");
+        }
       }
     } finally {
       if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
