@@ -58,40 +58,54 @@ BEGIN
   END LOOP;
 END $$;
 
--- Close legacy 031 PostgREST impersonation path: authenticator must NEVER hold
--- publisher_worker membership.
+-- Close legacy 031 PostgREST impersonation path and enforce strict role-graph
+-- isolation across all PostgREST-facing roles, publication_broker, and the
+-- five protected trust-boundary roles.
 DO $$
+DECLARE
+  v_untrusted TEXT;
+  v_protected TEXT;
 BEGIN
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator')
-     AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker')
-     AND pg_has_role('authenticator', 'publisher_worker', 'member') THEN
-    REVOKE publisher_worker FROM authenticator;
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
-     AND pg_has_role('service_role', 'publisher_worker', 'member') THEN
-    REVOKE publisher_worker FROM service_role;
-  END IF;
-  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
-     AND pg_has_role('service_role', 'publication_security_owner', 'member') THEN
-    REVOKE publication_security_owner FROM service_role;
-  END IF;
-  -- Explicitly ensure no PostgREST-facing role holds membership in either
-  -- Phase 6 protected role (`phase6_evidence_writer` or `phase6_key_registry_admin`).
-  DECLARE
-    v_untrusted TEXT;
-    v_protected TEXT;
-  BEGIN
-    FOREACH v_untrusted IN ARRAY ARRAY['anon', 'authenticated', 'authenticator', 'service_role'] LOOP
-      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted) THEN
-        FOREACH v_protected IN ARRAY ARRAY['phase6_evidence_writer', 'phase6_key_registry_admin'] LOOP
-          IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_protected)
-             AND pg_has_role(v_untrusted, v_protected, 'member') THEN
-            EXECUTE format('REVOKE %I FROM %I', v_protected, v_untrusted);
-          END IF;
-        END LOOP;
+  FOREACH v_untrusted IN ARRAY ARRAY['anon', 'authenticated', 'authenticator', 'service_role', 'publication_broker'] LOOP
+    IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted) THEN
+      FOREACH v_protected IN ARRAY ARRAY[
+        'publisher_worker',
+        'publication_security_owner',
+        'eic_key_registry_admin',
+        'phase6_evidence_writer',
+        'phase6_key_registry_admin'
+      ] LOOP
+        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_protected)
+           AND pg_has_role(v_untrusted, v_protected, 'member') THEN
+          EXECUTE format('REVOKE %I FROM %I', v_protected, v_untrusted);
+        END IF;
+      END LOOP;
+    END IF;
+  END LOOP;
+
+  -- Also ensure protected roles cannot transitively assume each other.
+  FOREACH v_untrusted IN ARRAY ARRAY[
+    'publisher_worker',
+    'publication_security_owner',
+    'eic_key_registry_admin',
+    'phase6_evidence_writer',
+    'phase6_key_registry_admin'
+  ] LOOP
+    FOREACH v_protected IN ARRAY ARRAY[
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin'
+    ] LOOP
+      IF v_untrusted <> v_protected
+         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted)
+         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_protected)
+         AND pg_has_role(v_untrusted, v_protected, 'member') THEN
+        EXECUTE format('REVOKE %I FROM %I', v_protected, v_untrusted);
       END IF;
     END LOOP;
-  END;
+  END LOOP;
 END $$;
 
 -- ── 2. Trust-boundary binding columns on stories & editorial_schedule ───────

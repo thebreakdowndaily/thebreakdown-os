@@ -988,21 +988,35 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { rows: [exRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [exOpId]);
     assert(exRes.r.success === false && exRes.r.code === '23514' && /unsupported field/i.test(String(exRes.r.detail ?? '')), `${pathLabel}: unknown extra field in candidate payload rejected (23514)`);
 
-    // Test 15 (P0.4 / P0.4.1): Role isolation + Adversarial Phase 6 Attestation (forged, altered metrics, expired, revoked-key, EIC-key-reuse, replay)
-    const { rows: p6RoleAttrs } = await client.query(`
+    // Test 15 (P0.4 / P0.4.1 / Role-Graph): Complete role-graph isolation + Adversarial Phase 6 Attestation
+    const allTrustBoundaryNologinRoles = [
+      'publisher_worker',
+      'publication_security_owner',
+      'publication_broker',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin',
+    ] as const;
+    const { rows: tbRoleAttrs } = await client.query(`
       SELECT rolname, rolcanlogin, rolinherit
       FROM pg_roles
-      WHERE rolname IN ('phase6_evidence_writer', 'phase6_key_registry_admin')
+      WHERE rolname = ANY($1::text[])
       ORDER BY rolname
-    `);
+    `, [allTrustBoundaryNologinRoles]);
     assert(
-      p6RoleAttrs.length === 2
-        && p6RoleAttrs.every((r: { rolcanlogin: boolean; rolinherit: boolean }) => r.rolcanlogin === false && r.rolinherit === false),
-      `${pathLabel}: phase6_evidence_writer and phase6_key_registry_admin are NOLOGIN NOINHERIT`,
+      tbRoleAttrs.length === allTrustBoundaryNologinRoles.length
+        && tbRoleAttrs.every((r: { rolcanlogin: boolean; rolinherit: boolean }) => r.rolcanlogin === false && r.rolinherit === false),
+      `${pathLabel}: all 6 trust-boundary privilege roles are NOLOGIN NOINHERIT`,
     );
 
-    const untrustedRoles = ['anon', 'authenticated', 'authenticator', 'service_role'] as const;
-    const protectedPhase6Roles = ['phase6_evidence_writer', 'phase6_key_registry_admin'] as const;
+    const untrustedRoles = ['anon', 'authenticated', 'authenticator', 'service_role', 'publication_broker'] as const;
+    const protectedTrustRoles = [
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin',
+    ] as const;
     const probeRole = 'p6_role_probe_login';
     await client.query(`CREATE ROLE ${probeRole} LOGIN PASSWORD '${workerPass}' NOINHERIT`);
     for (const untrusted of untrustedRoles) {
@@ -1012,7 +1026,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     await probeClient.connect();
     try {
       for (const untrusted of untrustedRoles) {
-        for (const protectedRole of protectedPhase6Roles) {
+        for (const protectedRole of protectedTrustRoles) {
           const { rows: [m] } = await client.query(
             `SELECT pg_has_role($1, $2, 'member') AS has_member`,
             [untrusted, protectedRole],
@@ -1034,6 +1048,42 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     } finally {
       await probeClient.end().catch(() => {});
     }
+
+    // Cross-isolation: test_exec_login (publisher_worker) & test_phase6_runner (phase6_evidence_writer) cannot assume other protected roles
+    for (const otherRole of ['publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin'] as const) {
+      await workerClient.query('BEGIN');
+      await assertRejects(
+        () => workerClient.query(`SET LOCAL ROLE ${otherRole}`),
+        /42501|permission denied/i,
+        `${pathLabel}: publisher_worker login cannot SET LOCAL ROLE ${otherRole}`,
+      );
+      await workerClient.query('ROLLBACK');
+    }
+    for (const otherRole of ['publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_key_registry_admin'] as const) {
+      await runnerClient.query('BEGIN');
+      await assertRejects(
+        () => runnerClient.query(`SET LOCAL ROLE ${otherRole}`),
+        /42501|permission denied/i,
+        `${pathLabel}: phase6_runner login cannot SET LOCAL ROLE ${otherRole}`,
+      );
+      await runnerClient.query('ROLLBACK');
+    }
+
+    // Audit pg_auth_members directly: only test_exec_login -> publisher_worker and test_phase6_runner -> phase6_evidence_writer may exist among non-superusers
+    const { rows: unexpectedEdges } = await client.query(`
+      SELECT r.rolname AS target_role, m.rolname AS member_role
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      WHERE r.rolname = ANY($1::text[])
+        AND NOT m.rolsuper
+        AND NOT (r.rolname = 'publisher_worker' AND m.rolname = 'test_exec_login')
+        AND NOT (r.rolname = 'phase6_evidence_writer' AND m.rolname = 'test_phase6_runner')
+    `, [protectedTrustRoles]);
+    assert(
+      unexpectedEdges.length === 0,
+      `${pathLabel}: pg_auth_members has zero unexpected non-superuser edges into protected trust-boundary roles (found: ${JSON.stringify(unexpectedEdges)})`,
+    );
 
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE service_role');
