@@ -46,7 +46,8 @@ BEGIN
     'publisher_worker',
     'publication_broker',
     'eic_key_registry_admin',
-    'phase6_evidence_writer'
+    'phase6_evidence_writer',
+    'phase6_key_registry_admin'
   ]
   LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
@@ -81,6 +82,14 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator')
      AND pg_has_role('authenticator', 'phase6_evidence_writer', 'member') THEN
     REVOKE phase6_evidence_writer FROM authenticator;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+     AND pg_has_role('service_role', 'phase6_key_registry_admin', 'member') THEN
+    REVOKE phase6_key_registry_admin FROM service_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator')
+     AND pg_has_role('authenticator', 'phase6_key_registry_admin', 'member') THEN
+    REVOKE phase6_key_registry_admin FROM authenticator;
   END IF;
 END $$;
 
@@ -325,13 +334,79 @@ BEGIN
     EXECUTE 'GRANT EXECUTE ON FUNCTION newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb) TO publication_security_owner';
   END IF;
   IF to_regclass('newsroom.gsr_phase6_machine_evidence') IS NOT NULL THEN
+    -- Dedicated Phase 6 machine attestation signing-key registry (strictly
+    -- separate from public.eic_signing_keys).
+    CREATE TABLE IF NOT EXISTS newsroom.gsr_phase6_signing_keys (
+      key_id TEXT PRIMARY KEY,
+      algorithm TEXT NOT NULL DEFAULT 'ed25519' CHECK (algorithm = 'ed25519'),
+      public_key_pem TEXT NOT NULL,
+      public_key_fingerprint TEXT NOT NULL,
+      owner_identity TEXT NOT NULL,
+      signer_role TEXT NOT NULL CHECK (signer_role = 'phase6_machine_runner'),
+      status TEXT NOT NULL DEFAULT 'active' CHECK (status IN ('active', 'revoked', 'expired')),
+      valid_from TIMESTAMPTZ NOT NULL,
+      expires_at TIMESTAMPTZ NOT NULL,
+      revoked_at TIMESTAMPTZ,
+      revocation_reason TEXT,
+      registry_version TEXT NOT NULL,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+      created_by TEXT NOT NULL DEFAULT current_user
+    );
+    ALTER TABLE newsroom.gsr_phase6_signing_keys ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE newsroom.gsr_phase6_signing_keys OWNER TO publication_security_owner;
+
+    REVOKE ALL ON TABLE newsroom.gsr_phase6_signing_keys FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT, INSERT ON TABLE newsroom.gsr_phase6_signing_keys TO phase6_key_registry_admin;
+    GRANT SELECT ON TABLE newsroom.gsr_phase6_signing_keys TO publication_security_owner, phase6_evidence_writer, service_role;
+
+    DROP POLICY IF EXISTS publication_owner_p6_keys ON newsroom.gsr_phase6_signing_keys;
+    CREATE POLICY publication_owner_p6_keys ON newsroom.gsr_phase6_signing_keys
+      FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+    DROP POLICY IF EXISTS p6_key_admin_select ON newsroom.gsr_phase6_signing_keys;
+    CREATE POLICY p6_key_admin_select ON newsroom.gsr_phase6_signing_keys
+      FOR SELECT TO phase6_key_registry_admin USING (true);
+    DROP POLICY IF EXISTS p6_key_admin_insert ON newsroom.gsr_phase6_signing_keys;
+    CREATE POLICY p6_key_admin_insert ON newsroom.gsr_phase6_signing_keys
+      FOR INSERT TO phase6_key_registry_admin WITH CHECK (algorithm = 'ed25519' AND signer_role = 'phase6_machine_runner');
+    DROP POLICY IF EXISTS p6_writer_keys_read ON newsroom.gsr_phase6_signing_keys;
+    CREATE POLICY p6_writer_keys_read ON newsroom.gsr_phase6_signing_keys
+      FOR SELECT TO phase6_evidence_writer USING (true);
+    DROP POLICY IF EXISTS p6_sr_keys_read ON newsroom.gsr_phase6_signing_keys;
+    CREATE POLICY p6_sr_keys_read ON newsroom.gsr_phase6_signing_keys
+      FOR SELECT TO service_role USING (true);
+
+    -- Add Ed25519 machine-attestation columns & replay-prevention ledger
+    ALTER TABLE newsroom.gsr_phase6_machine_evidence
+      ADD COLUMN IF NOT EXISTS attestation_key_id TEXT REFERENCES newsroom.gsr_phase6_signing_keys(key_id) ON DELETE RESTRICT,
+      ADD COLUMN IF NOT EXISTS attestation_nonce TEXT UNIQUE,
+      ADD COLUMN IF NOT EXISTS attestation_expires_at TIMESTAMPTZ,
+      ADD COLUMN IF NOT EXISTS attestation_payload TEXT,
+      ADD COLUMN IF NOT EXISTS attestation_signature TEXT;
+
+    CREATE TABLE IF NOT EXISTS newsroom.gsr_phase6_consumed_attestations (
+      attestation_nonce TEXT PRIMARY KEY,
+      evidence_id UUID NOT NULL REFERENCES newsroom.gsr_phase6_machine_evidence(id) ON DELETE RESTRICT,
+      operation_id UUID NOT NULL REFERENCES public.publication_operations(operation_id) ON DELETE RESTRICT,
+      story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE RESTRICT,
+      key_id TEXT NOT NULL REFERENCES newsroom.gsr_phase6_signing_keys(key_id) ON DELETE RESTRICT,
+      consumed_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    );
+    ALTER TABLE newsroom.gsr_phase6_consumed_attestations ENABLE ROW LEVEL SECURITY;
+    ALTER TABLE newsroom.gsr_phase6_consumed_attestations OWNER TO publication_security_owner;
+    REVOKE ALL ON TABLE newsroom.gsr_phase6_consumed_attestations FROM PUBLIC, anon, authenticated, service_role;
+    GRANT SELECT ON TABLE newsroom.gsr_phase6_consumed_attestations TO service_role, phase6_evidence_writer;
+    DROP POLICY IF EXISTS publication_owner_p6_consumed ON newsroom.gsr_phase6_consumed_attestations;
+    CREATE POLICY publication_owner_p6_consumed ON newsroom.gsr_phase6_consumed_attestations
+      FOR ALL TO publication_security_owner USING (true) WITH CHECK (true);
+
     EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_phase6_machine_evidence TO publication_security_owner';
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence';
     EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence FOR SELECT TO publication_security_owner USING (true)';
     -- Dedicated least-privilege Phase 6 evidence writer boundary:
-    -- ordinary service_role CANNOT insert or mutate passing Phase 6 evidence.
+    -- `phase6_evidence_writer` remains NOLOGIN NOINHERIT; only an isolated
+    -- out-of-band `phase6_runner` login role may assume it.
     EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON TABLE newsroom.gsr_phase6_machine_evidence FROM PUBLIC, anon, authenticated, service_role';
-    EXECUTE 'GRANT USAGE ON SCHEMA newsroom TO phase6_evidence_writer';
+    EXECUTE 'GRANT USAGE ON SCHEMA newsroom TO phase6_evidence_writer, phase6_key_registry_admin';
     EXECUTE 'GRANT SELECT, INSERT ON TABLE newsroom.gsr_phase6_machine_evidence TO phase6_evidence_writer';
     EXECUTE 'DROP POLICY IF EXISTS phase6_writer_insert_evidence ON newsroom.gsr_phase6_machine_evidence';
     EXECUTE 'CREATE POLICY phase6_writer_insert_evidence ON newsroom.gsr_phase6_machine_evidence FOR INSERT TO phase6_evidence_writer WITH CHECK (execution_source = ''server_machine_execution'')';
@@ -339,6 +414,10 @@ BEGIN
     EXECUTE 'CREATE POLICY phase6_writer_select_evidence ON newsroom.gsr_phase6_machine_evidence FOR SELECT TO phase6_evidence_writer USING (true)';
     EXECUTE 'GRANT SELECT ON TABLE newsroom.story_production_runs TO phase6_evidence_writer';
     EXECUTE 'GRANT SELECT ON TABLE public.stories TO phase6_evidence_writer';
+    EXECUTE 'DROP POLICY IF EXISTS phase6_writer_select_stories ON public.stories';
+    EXECUTE 'CREATE POLICY phase6_writer_select_stories ON public.stories FOR SELECT TO phase6_evidence_writer USING (true)';
+    EXECUTE 'DROP POLICY IF EXISTS phase6_writer_select_runs ON newsroom.story_production_runs';
+    EXECUTE 'CREATE POLICY phase6_writer_select_runs ON newsroom.story_production_runs FOR SELECT TO phase6_evidence_writer USING (true)';
   END IF;
 END $$;
 
@@ -843,6 +922,14 @@ DECLARE
   v_valid_phases SMALLINT[] := ARRAY[]::smallint[];
   v_req_key      TEXT;
   v_extra_keys   TEXT[];
+  v_p6_ev        RECORD;
+  v_p6_key       RECORD;
+  v_p6_lines     TEXT[];
+  v_p6_exec_at   TIMESTAMPTZ;
+  v_p6_exp_at    TIMESTAMPTZ;
+  v_p6_metrics   JSONB;
+  v_p6_thresh    JSONB;
+  v_p6_passed    BOOLEAN;
   v_result       JSONB;
 BEGIN
   -- Structural invocation guard: PostgREST terminates as `authenticator` and
@@ -1093,6 +1180,8 @@ BEGIN
        OR to_regclass('newsroom.gsr_review_assignments') IS NULL
        OR to_regclass('newsroom.gsr_reviewer_profiles') IS NULL
        OR to_regclass('newsroom.gsr_phase6_machine_evidence') IS NULL
+       OR to_regclass('newsroom.gsr_phase6_signing_keys') IS NULL
+       OR to_regclass('newsroom.gsr_phase6_consumed_attestations') IS NULL
        OR to_regprocedure('newsroom.fn_gsr_validate_criteria_responses(smallint,text,jsonb)') IS NULL THEN
       RAISE EXCEPTION 'Gate Violation: required authenticated GSR ledger infrastructure is missing.'
         USING ERRCODE = '23514';
@@ -1219,18 +1308,117 @@ BEGIN
         COALESCE(v_story.content_revision, 1), v_p1_experts USING ERRCODE = '23514';
     END IF;
 
-    -- 5) Phase 6 machine evidence provenance bound to current content_revision, story_version & digest
-    SELECT count(*) INTO v_p6_ev_count
+    -- 5) Phase 6 signed machine-execution attestation bound to story, run, revision,
+    --    fingerprint, ruleset, timestamp, metrics, thresholds, output_digest, key_id & nonce.
+    SELECT ev.* INTO v_p6_ev
       FROM newsroom.gsr_phase6_machine_evidence ev
      WHERE ev.story_id = v_op.story_id
        AND lower(regexp_replace(ev.content_fingerprint, '^sha256:', '', 'i')) = v_norm_fp
        AND ev.execution_source = 'server_machine_execution'
        AND ev.run_stage_at_execution = 'awaiting_human_approval'
        AND ev.story_content_revision = COALESCE(v_story.content_revision, 1)
-       AND ev.passed = true;
-    IF v_p6_ev_count < 1 THEN
+       AND ev.passed = true
+     ORDER BY ev.created_at DESC
+     LIMIT 1;
+    IF NOT FOUND THEN
       RAISE EXCEPTION 'Gate Violation: missing current passed Phase 6 server_machine_execution evidence for content_revision % and digest %.',
         COALESCE(v_story.content_revision, 1), v_norm_fp USING ERRCODE = '23514';
+    END IF;
+
+    IF v_p6_ev.attestation_key_id IS NULL
+       OR v_p6_ev.attestation_nonce IS NULL
+       OR length(btrim(v_p6_ev.attestation_nonce)) = 0
+       OR v_p6_ev.attestation_expires_at IS NULL
+       OR v_p6_ev.attestation_payload IS NULL
+       OR v_p6_ev.attestation_signature IS NULL
+       OR length(btrim(v_p6_ev.attestation_signature)) = 0 THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 evidence % is missing signed machine attestation metadata.', v_p6_ev.id
+        USING ERRCODE = '23514';
+    END IF;
+
+    IF v_p6_ev.attestation_expires_at <= v_now THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 machine attestation % expired at %.',
+        v_p6_ev.id, v_p6_ev.attestation_expires_at USING ERRCODE = '23514';
+    END IF;
+
+    IF EXISTS (
+      SELECT 1 FROM newsroom.gsr_phase6_consumed_attestations ca
+       WHERE ca.attestation_nonce = v_p6_ev.attestation_nonce
+    ) THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 attestation nonce % has already been consumed.',
+        v_p6_ev.attestation_nonce USING ERRCODE = '23505';
+    END IF;
+
+    SELECT * INTO v_p6_key
+      FROM newsroom.gsr_phase6_signing_keys k
+     WHERE k.key_id = v_p6_ev.attestation_key_id
+       FOR SHARE;
+    IF NOT FOUND THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 signing key % is not registered.', v_p6_ev.attestation_key_id
+        USING ERRCODE = '23514';
+    END IF;
+    IF v_p6_key.status <> 'active' OR v_p6_key.revoked_at IS NOT NULL THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 signing key % is revoked or inactive.', v_p6_key.key_id
+        USING ERRCODE = '23514';
+    END IF;
+    IF v_now < v_p6_key.valid_from OR v_now >= v_p6_key.expires_at THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 signing key % is outside its validity window.', v_p6_key.key_id
+        USING ERRCODE = '23514';
+    END IF;
+
+    -- Keep Phase 6 machine keys strictly separate from EIC release-signing keys.
+    IF EXISTS (
+      SELECT 1 FROM public.eic_signing_keys ek
+       WHERE ek.key_id = v_p6_key.key_id
+          OR lower(ek.public_key_fingerprint) = lower(v_p6_key.public_key_fingerprint)
+          OR ek.public_key_pem = v_p6_key.public_key_pem
+    ) THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 machine key % must be distinct from EIC release-signing keys.', v_p6_key.key_id
+        USING ERRCODE = '23514';
+    END IF;
+
+    v_p6_lines := string_to_array(v_p6_ev.attestation_payload, E'\n');
+    IF v_p6_lines[1] IS DISTINCT FROM 'TB_P6_ATTEST_ED25519_V1'
+       OR COALESCE(array_length(v_p6_lines, 1), 0) < 14 THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 attestation % has unsupported protocol header or truncated payload.', v_p6_ev.id
+        USING ERRCODE = '23514';
+    END IF;
+
+    BEGIN
+      v_p6_exec_at := (v_p6_lines[7])::timestamptz;
+      v_p6_metrics := (v_p6_lines[8])::jsonb;
+      v_p6_thresh  := (v_p6_lines[9])::jsonb;
+      v_p6_passed  := (v_p6_lines[10])::boolean;
+      v_p6_exp_at  := (v_p6_lines[14])::timestamptz;
+    EXCEPTION WHEN OTHERS THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 attestation % contains malformed structured payload fields (%).', v_p6_ev.id, SQLERRM
+        USING ERRCODE = '23514';
+    END;
+
+    IF v_p6_lines[2] IS DISTINCT FROM v_p6_ev.story_id::text
+       OR v_p6_lines[3] IS DISTINCT FROM v_p6_ev.job_run_id::text
+       OR v_p6_lines[4] IS DISTINCT FROM v_p6_ev.story_content_revision::text
+       OR lower(regexp_replace(COALESCE(v_p6_lines[5], ''), '^sha256:', '', 'i')) <> v_norm_fp
+       OR v_p6_lines[6] IS DISTINCT FROM v_p6_ev.ruleset_version
+       OR v_p6_exec_at IS DISTINCT FROM v_p6_ev.executed_at
+       OR v_p6_metrics IS DISTINCT FROM v_p6_ev.metrics
+       OR v_p6_thresh IS DISTINCT FROM v_p6_ev.thresholds
+       OR v_p6_passed IS NOT TRUE
+       OR lower(COALESCE(v_p6_lines[11], '')) <> lower(v_p6_ev.output_digest)
+       OR v_p6_lines[12] IS DISTINCT FROM v_p6_ev.attestation_key_id
+       OR v_p6_lines[13] IS DISTINCT FROM v_p6_ev.attestation_nonce
+       OR v_p6_exp_at IS DISTINCT FROM v_p6_ev.attestation_expires_at THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 attestation payload does not match persisted evidence row %.', v_p6_ev.id
+        USING ERRCODE = '23514';
+    END IF;
+
+    IF NOT public.fn_verify_ed25519(
+      convert_to(v_p6_ev.attestation_payload, 'UTF8'),
+      v_p6_ev.attestation_signature,
+      v_p6_key.public_key_pem
+    ) THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 Ed25519 machine attestation signature verification failed for %.', v_p6_ev.id
+        USING ERRCODE = '23514';
     END IF;
 
     IF v_op.schedule_id IS NOT NULL THEN
@@ -1263,6 +1451,12 @@ BEGIN
     END IF;
 
     -- ── Single-transaction atomic commit ─────────────────────────────────────
+    INSERT INTO newsroom.gsr_phase6_consumed_attestations (
+      attestation_nonce, evidence_id, operation_id, story_id, key_id
+    ) VALUES (
+      v_p6_ev.attestation_nonce, v_p6_ev.id, v_op.operation_id, v_op.story_id, v_p6_ev.attestation_key_id
+    );
+
     INSERT INTO public.consumed_release_authorizations (
       authorization_id, story_id, nonce, candidate_sha256, package_sha256,
       consumed_at, consumed_by, operation_id, executor_role, key_id

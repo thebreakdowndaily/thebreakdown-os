@@ -14,6 +14,13 @@ import * as net from 'net';
 import * as os from 'os';
 import * as path from 'path';
 import type { Client } from 'pg';
+import {
+  CANONICAL_CANDIDATE_KEYS,
+  buildPhase6AttestationPayload,
+  canonicalizePublicationCandidatePayload,
+  computeCanonicalCandidateSha256,
+  type CanonicalPublicationCandidatePayload,
+} from '../../lib/editorial/canonical-publication-broker';
 
 let passed = 0;
 let failed = 0;
@@ -194,11 +201,22 @@ function makeFullPhaseCriteria(phaseId: number) {
   return Array.from({ length: n }, (_, i) => ({ id: `${phaseId}.${i + 1}`, passed: true }));
 }
 
+interface Phase6SignerContext {
+  runnerClient: Client;
+  keyId: string;
+  privateKey: crypto.KeyObject;
+}
+
 async function seedAuthenticatedGsrQuorum(
   client: Client,
   storyId: string,
   candSha: string,
-  opts: { includeSecondExpert?: boolean; includePhase6Evidence?: boolean; phaseCount?: number } = {},
+  opts: {
+    includeSecondExpert?: boolean;
+    includePhase6Evidence?: boolean;
+    phaseCount?: number;
+    p6Signer?: Phase6SignerContext;
+  } = {},
 ) {
   const includeSecond = opts.includeSecondExpert ?? true;
   const includeP6 = opts.includePhase6Evidence ?? true;
@@ -260,19 +278,45 @@ async function seedAuthenticatedGsrQuorum(
     }
   }
 
-  if (includeP6) {
+  if (includeP6 && opts.p6Signer) {
     const runId = crypto.randomUUID();
-    const { rows: [st] } = await client.query(`SELECT version, content_revision FROM public.stories WHERE id = $1`, [storyId]);
+    const { rows: [st] } = await client.query(`SELECT version, COALESCE(content_revision, 1) AS content_revision FROM public.stories WHERE id = $1`, [storyId]);
     const digest = crypto.createHash('sha256').update(`p6-${storyId}`).digest('hex');
+    const revNum = Number(st.content_revision ?? 1);
+    const executedAtIso = new Date().toISOString();
+    const attExpIso = new Date(Date.now() + 3600_000).toISOString();
+    const attNonce = `p6-nonce-${crypto.randomUUID()}`;
+    const metrics = { blocksCount: 1, claimsCount: 1, narrativeWordCount: 1850 };
+    const thresholds = { minClaims: 1, minNarrativeWords: 1200 };
+    const attPayload = buildPhase6AttestationPayload({
+      storyId,
+      jobRunId: runId,
+      storyContentRevision: revNum,
+      contentFingerprint: fp,
+      rulesetVersion: 'v1',
+      executedAtIso,
+      metrics,
+      thresholds,
+      passed: true,
+      outputDigest: digest,
+      keyId: opts.p6Signer.keyId,
+      nonce: attNonce,
+      expiresAtIso: attExpIso,
+    });
+    const attSig = crypto.sign(null, Buffer.from(attPayload, 'utf8'), opts.p6Signer.privateKey).toString('base64');
+
     await client.query(
       `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, created_at)
        VALUES ($1, $2, 'canonical-p6', 'explainer', 'policy', 'test-editor', 'awaiting_human_approval', 1, $3, now() - interval '5 minutes')`,
       [runId, `idem-${runId}`, storyId],
     );
-    await client.query(
-      `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision)
-       VALUES ($1, 1, $2, $3, $4, 'v1', now(), $5, true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', $6)`,
-      [runId, storyId, st.version, fp, digest, st.content_revision ?? 1],
+    await opts.p6Signer.runnerClient.query(
+      `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+         job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version,
+         executed_at, output_digest, passed, metrics, thresholds, execution_source, run_stage_at_execution,
+         story_content_revision, attestation_key_id, attestation_nonce, attestation_expires_at, attestation_payload, attestation_signature
+       ) VALUES ($1, 1, $2, $3, $4, 'v1', $5, $6, true, $7::jsonb, $8::jsonb, 'server_machine_execution', 'awaiting_human_approval', $9, $10, $11, $12, $13, $14)`,
+      [runId, storyId, st.version, fp, executedAtIso, digest, JSON.stringify(metrics), JSON.stringify(thresholds), revNum, opts.p6Signer.keyId, attNonce, attExpIso, attPayload, attSig],
     );
   }
 }
@@ -282,7 +326,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
   const { pg, port, dataDir } = await createCluster(pathLabel.toLowerCase());
   const client = pg.getPgClient('postgres', '127.0.0.1');
   const workerPass = 'test_worker_pw_local_only';
+  const runnerPass = 'test_p6_runner_pw_local_only';
   let workerClient: Client | null = null;
+  let runnerClient: Client | null = null;
 
   try {
     await client.connect();
@@ -399,6 +445,39 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { publicKey: otherPub, privateKey: otherPriv } = crypto.generateKeyPairSync('ed25519');
     const otherPubPem = otherPub.export({ type: 'spki', format: 'pem' }).toString();
     void otherPubPem;
+
+    // Separate Phase 6 machine-runner Ed25519 keypair (never shared with EIC keys)
+    const { publicKey: p6Pub, privateKey: p6Priv } = crypto.generateKeyPairSync('ed25519');
+    const p6PubPem = p6Pub.export({ type: 'spki', format: 'pem' }).toString();
+    const p6PubFp = crypto.createHash('sha256').update(p6PubPem).digest('hex');
+    const p6KeyId = `p6-key-${crypto.randomUUID().slice(0, 8)}`;
+    const p6RevKeyId = `p6-rev-${crypto.randomUUID().slice(0, 8)}`;
+    await client.query(
+      `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
+       VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '30 days', 'v2026-12'),
+              ($4, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'revoked', now() - interval '1 hour', now() + interval '30 days', 'v2026-12')`,
+      [p6KeyId, p6PubPem, p6PubFp, p6RevKeyId],
+    );
+    await client.query(`UPDATE newsroom.gsr_phase6_signing_keys SET revoked_at = now() WHERE key_id = $1`, [p6RevKeyId]);
+
+    // Also create a key in gsr_phase6_signing_keys that reuses EIC key material to verify key separation
+    const p6EicSharedKeyId = `p6-eic-shared-${crypto.randomUUID().slice(0, 8)}`;
+    await client.query(
+      `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
+       VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '30 days', 'v2026-12')`,
+      [p6EicSharedKeyId, publicKeyPem, pubFp],
+    );
+
+    // Verify phase6_evidence_writer is NOLOGIN and test isolated phase6_runner login assuming it
+    const { rows: [writerMeta] } = await client.query(`SELECT rolcanlogin, rolinherit FROM pg_roles WHERE rolname = 'phase6_evidence_writer'`);
+    assert(writerMeta.rolcanlogin === false && writerMeta.rolinherit === false, `${pathLabel}: phase6_evidence_writer is NOLOGIN NOINHERIT`);
+    await client.query(`CREATE ROLE test_phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT`);
+    await client.query(`GRANT phase6_evidence_writer TO test_phase6_runner`);
+    const { Client: PgRunnerClient } = await import('pg');
+    runnerClient = new PgRunnerClient({ host: '127.0.0.1', port, user: 'test_phase6_runner', password: runnerPass, database: 'postgres' });
+    await runnerClient.connect();
+    await runnerClient.query('SET ROLE phase6_evidence_writer');
+    const p6Signer: Phase6SignerContext = { runnerClient, keyId: p6KeyId, privateKey: p6Priv };
 
     const storyId = crypto.randomUUID();
     const schedId = crypto.randomUUID();
@@ -554,8 +633,8 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { rows: [noGsrRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [noGsrOpId]);
     assert(noGsrRes.r.success === false && noGsrRes.r.code === '23514', `${pathLabel}: JSON-only overallPassed without GSR ledger quorum rejected (23514)`);
 
-    // Seed full authenticated 7-phase GSR quorum + 2 distinct external experts + Phase 6 machine evidence
-    await seedAuthenticatedGsrQuorum(client, storyId, candSha);
+    // Seed full authenticated 7-phase GSR quorum + 2 distinct external experts + signed Phase 6 machine attestation
+    await seedAuthenticatedGsrQuorum(client, storyId, candSha, { p6Signer });
 
     // Test 5c: Edit-then-restore-fingerprint tampering attack on an isolated story is REJECTED
     const tampStoryId = crypto.randomUUID();
@@ -584,7 +663,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, 'Original Title Before Tampering', 'scheduled'::public.story_status, $3, $4::jsonb, false, $5::jsonb)`,
       [tampStoryId, `tamp-story-${tampStoryId.slice(0, 8)}`, `sha256:${tampSha}`, JSON.stringify(makePassingGsrAudit(tampStoryId, tampSha)), JSON.stringify([{ claim: 'Verified', archiveId: 'arch-tamp-1', isLegacy: false }])],
     );
-    await seedAuthenticatedGsrQuorum(client, tampStoryId, tampSha);
+    await seedAuthenticatedGsrQuorum(client, tampStoryId, tampSha, { p6Signer });
     await client.query(
       `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -721,7 +800,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, 'Hero Alt Test', 'Original alt text', false, 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
       [altStoryId, `alt-${altStoryId.slice(0, 8)}`, `sha256:${altSha}`, JSON.stringify(makePassingGsrAudit(altStoryId, altSha))],
     );
-    await seedAuthenticatedGsrQuorum(client, altStoryId, altSha);
+    await seedAuthenticatedGsrQuorum(client, altStoryId, altSha, { p6Signer });
     await client.query(
       `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -763,7 +842,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, 'Stable Original Title', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
       [revStoryId, `rev-${revStoryId.slice(0, 8)}`, `sha256:${revSha}`, JSON.stringify(makePassingGsrAudit(revStoryId, revSha))],
     );
-    await seedAuthenticatedGsrQuorum(client, revStoryId, revSha); // rev 1
+    await seedAuthenticatedGsrQuorum(client, revStoryId, revSha, { p6Signer }); // rev 1
     await client.query(`UPDATE public.stories SET title = 'Temporary Edit' WHERE id = $1`, [revStoryId]); // rev 2
     await client.query(`UPDATE public.stories SET title = 'Stable Original Title', content_fingerprint = $2 WHERE id = $1`, [revStoryId, `sha256:${revSha}`]); // rev 3
     await client.query(
@@ -784,7 +863,256 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { rows: [revRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [revOpId]);
     assert(revRes.r.success === false && revRes.r.code === '23514', `${pathLabel}: stale rev-1 GSR reviews rejected after edit+restore to rev-3 (23514)`);
 
-    // Test 12 (P0.2): Missing required GSR infrastructure fails closed (23514) with 0 audit-success events
+    // Test 12 (P0.4): TypeScript vs PostgreSQL deterministic SHA-256 digest parity across Unicode, nested JSON, nulls & numbers
+    const unicodePayloadObj: CanonicalPublicationCandidatePayload = {
+      id: crypto.randomUUID(),
+      slug: 'unicode-parity-check',
+      title: 'नई दिल्ली — ₹1,250 Cr α/β Telemetry',
+      headline: 'Nulls & numbers: 0, 42.5, -1',
+      summary: null,
+      heroImage: 'https://thebreakdown.in/hero.webp',
+      heroImageAlt: null,
+      heroImageIsDecorative: false,
+      author: 'Desk Reporter',
+      category: 'Policy',
+      tags: ['α', 'बजट'],
+      blocks: [{ nested: { b: 42.5, a: 0, c: null, u: 'भारत ✅' } }],
+      sources: [{ id: 's1', url: 'https://example.gov.in/?a=1&b=2' }],
+      claims: [{ claim: 'Check', archiveId: 'arch-u1', isLegacy: false, value: 123.45 }],
+      timeline: [],
+      faq: [],
+      charts: [{ config: { z: true, a: -1 } }],
+    };
+    const tsCanonicalJson = canonicalizePublicationCandidatePayload(unicodePayloadObj);
+    const tsDigest = computeCanonicalCandidateSha256(tsCanonicalJson);
+    const { rows: [pgDigestRow] } = await client.query(
+      `SELECT encode(pg_catalog.sha256(convert_to($1, 'UTF8')), 'hex') AS pg_sha`,
+      [tsCanonicalJson],
+    );
+    assert(pgDigestRow.pg_sha === tsDigest, `${pathLabel}: TypeScript and PostgreSQL produce identical UTF-8 SHA-256 digests across Unicode, nested JSON, nulls & numbers`);
+
+    // Test 13 (P0.4): Parameterized omission test for EVERY ONE of the 17 canonical candidate keys
+    for (const omittedKey of CANONICAL_CANDIDATE_KEYS) {
+      const pStoryId = crypto.randomUUID();
+      const pCandId = crypto.randomUUID();
+      const pOpId = crypto.randomUUID();
+      const pAuthId = `auth-om-${omittedKey}-${crypto.randomUUID().slice(0, 8)}`;
+      const pNonce = `nonce-om-${omittedKey}-${crypto.randomUUID().slice(0, 8)}`;
+      const pExp = new Date(Date.now() + 3600_000).toISOString();
+      const fullObj = makeCanonicalPayload(pStoryId, `om-${omittedKey.toLowerCase()}-${pStoryId.slice(0, 8)}`, 'Populated Title', {
+        headline: 'Populated Headline',
+        summary: 'Populated Summary',
+        heroImage: 'https://example.test/hero.png',
+        heroImageAlt: 'Populated Alt',
+        author: 'Populated Author',
+        category: 'Policy',
+        tags: ['tag1'],
+        blocks: [{ type: 'paragraph', text: 'body' }],
+        sources: [{ id: 's1' }],
+        claims: [{ claim: 'c1', archiveId: 'arch-1', isLegacy: false }],
+        timeline: [{ date: '2026-01-01' }],
+        faq: [{ q: 'q', a: 'a' }],
+        charts: [{ id: 'ch1' }],
+      });
+      delete fullObj[omittedKey];
+      const omPayloadStr = JSON.stringify(fullObj);
+      const omPayloadSha = crypto.createHash('sha256').update(omPayloadStr).digest('hex');
+      const omSigned = buildV2Payload({
+        authorizationId: pAuthId, storyId: pStoryId, signerIdentity: 'eic@example.test',
+        signerRole: 'Editor-in-Chief', expiresAtIso: pExp, nonce: pNonce,
+        packageSha256: pkgSha, candidateSha256: omPayloadSha, registryVersion: regVer, keyId,
+      });
+      const omSig = crypto.sign(null, Buffer.from(omSigned, 'utf8'), privateKey).toString('base64');
+      await client.query(
+        `INSERT INTO public.stories (id, slug, title, headline, summary, hero_image, hero_image_alt, hero_image_is_decorative, author, category, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+         VALUES ($1, $2, 'Populated Title', 'Populated Headline', 'Populated Summary', 'https://example.test/hero.png', 'Populated Alt', false, 'Populated Author', 'Policy', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+        [pStoryId, `om-${omittedKey.toLowerCase()}-${pStoryId.slice(0, 8)}`, `sha256:${omPayloadSha}`, JSON.stringify(makePassingGsrAudit(pStoryId, omPayloadSha))],
+      );
+      await client.query(
+        `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [pCandId, pStoryId, omPayloadStr, omPayloadSha, regVer],
+      );
+      await client.query(
+        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+        [pAuthId, pStoryId, pNonce, `sha256:${omPayloadSha}`, pkgSha, keyId, pExp, pCandId, regVer, omSigned, omSig],
+      );
+      await client.query(
+        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [pOpId, `op-${pOpId}`, pStoryId, pCandId, pAuthId],
+      );
+      const { rows: [omRow] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [pOpId]);
+      const expectedErr = omittedKey === 'id' ? /missing required field/i : /missing required field/i;
+      assert(omRow.r.success === false && omRow.r.code === '23514' && expectedErr.test(String(omRow.r.detail ?? '')), `${pathLabel}: omitting canonical key "${omittedKey}" fails closed (23514)`);
+      const { rows: [omAud] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [pOpId]);
+      assert(omAud.c === 0, `${pathLabel}: zero audit-success rows for omitted key "${omittedKey}"`);
+    }
+
+    // Test 14 (P0.3): Unknown extra field in canonical_payload fails closed (23514)
+    const exStoryId = crypto.randomUUID();
+    const exCandId = crypto.randomUUID();
+    const exOpId = crypto.randomUUID();
+    const exAuthId = `auth-ex-${crypto.randomUUID()}`;
+    const exNonce = `nonce-ex-${crypto.randomUUID()}`;
+    const exExp = new Date(Date.now() + 3600_000).toISOString();
+    const exJson = JSON.stringify(makeCanonicalPayload(exStoryId, `ex-${exStoryId.slice(0, 8)}`, 'Extra Field', { unexpectedField: true }));
+    const exSha = crypto.createHash('sha256').update(exJson).digest('hex');
+    const exSigned = buildV2Payload({
+      authorizationId: exAuthId, storyId: exStoryId, signerIdentity: 'eic@example.test',
+      signerRole: 'Editor-in-Chief', expiresAtIso: exExp, nonce: exNonce,
+      packageSha256: pkgSha, candidateSha256: exSha, registryVersion: regVer, keyId,
+    });
+    const exSig = crypto.sign(null, Buffer.from(exSigned, 'utf8'), privateKey).toString('base64');
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+       VALUES ($1, $2, 'Extra Field', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
+      [exStoryId, `ex-${exStoryId.slice(0, 8)}`, `sha256:${exSha}`, JSON.stringify(makePassingGsrAudit(exStoryId, exSha))],
+    );
+    await client.query(
+      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [exCandId, exStoryId, exJson, exSha, regVer],
+    );
+    await client.query(
+      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+      [exAuthId, exStoryId, exNonce, `sha256:${exSha}`, pkgSha, keyId, exExp, exCandId, regVer, exSigned, exSig],
+    );
+    await client.query(
+      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+       VALUES ($1, $2, $3, $4, $5)`,
+      [exOpId, `op-${exOpId}`, exStoryId, exCandId, exAuthId],
+    );
+    const { rows: [exRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [exOpId]);
+    assert(exRes.r.success === false && exRes.r.code === '23514' && /unsupported field/i.test(String(exRes.r.detail ?? '')), `${pathLabel}: unknown extra field in candidate payload rejected (23514)`);
+
+    // Test 15 (P0.4): Role isolation + Adversarial Phase 6 Attestation (forged, altered metrics, expired, revoked-key, EIC-key-reuse, replay)
+    const { rows: [p6Role] } = await client.query(`
+      SELECT
+        pg_has_role('service_role', 'phase6_evidence_writer', 'member') AS sr_has_p6,
+        pg_has_role('authenticator', 'phase6_evidence_writer', 'member') AS auth_has_p6,
+        pg_has_role('anon', 'phase6_evidence_writer', 'member') AS anon_has_p6,
+        pg_has_role('authenticated', 'phase6_evidence_writer', 'member') AS authed_has_p6
+    `);
+    assert(
+      p6Role.sr_has_p6 === false && p6Role.auth_has_p6 === false && p6Role.anon_has_p6 === false && p6Role.authed_has_p6 === false,
+      `${pathLabel}: service_role/authenticator/anon/authenticated do NOT hold phase6_evidence_writer`,
+    );
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE service_role');
+    await assertRejects(
+      () => client.query(`INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision) VALUES (gen_random_uuid(), 1, gen_random_uuid(), 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1)`),
+      /42501|permission denied/i,
+      `${pathLabel}: service_role denied INSERT on gsr_phase6_machine_evidence`,
+    );
+    await client.query('ROLLBACK');
+
+    for (const attCase of ['forged_sig', 'altered_metrics', 'expired_attestation', 'revoked_key', 'eic_key_reuse'] as const) {
+      const aStoryId = crypto.randomUUID();
+      const aCandId = crypto.randomUUID();
+      const aOpId = crypto.randomUUID();
+      const aAuthId = `auth-p6-${attCase}-${crypto.randomUUID().slice(0, 6)}`;
+      const aNonce = `nonce-p6-${attCase}-${crypto.randomUUID().slice(0, 6)}`;
+      const aExp = new Date(Date.now() + 3600_000).toISOString();
+      const aPayloadStr = JSON.stringify(makeCanonicalPayload(aStoryId, `p6-${attCase}-${aStoryId.slice(0, 6)}`, `P6 ${attCase}`));
+      const aSha = crypto.createHash('sha256').update(aPayloadStr).digest('hex');
+      const aSigned = buildV2Payload({
+        authorizationId: aAuthId, storyId: aStoryId, signerIdentity: 'eic@example.test',
+        signerRole: 'Editor-in-Chief', expiresAtIso: aExp, nonce: aNonce,
+        packageSha256: pkgSha, candidateSha256: aSha, registryVersion: regVer, keyId,
+      });
+      const aSig = crypto.sign(null, Buffer.from(aSigned, 'utf8'), privateKey).toString('base64');
+      await client.query(
+        `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+         VALUES ($1, $2, $3, 'scheduled'::public.story_status, $4, $5::jsonb, false)`,
+        [aStoryId, `p6-${attCase}-${aStoryId.slice(0, 6)}`, `P6 ${attCase}`, `sha256:${aSha}`, JSON.stringify(makePassingGsrAudit(aStoryId, aSha))],
+      );
+      await seedAuthenticatedGsrQuorum(client, aStoryId, aSha, { includePhase6Evidence: false });
+
+      const aRunId = crypto.randomUUID();
+      const aExecIso = new Date().toISOString();
+      const aAttExpIso = attCase === 'expired_attestation'
+        ? new Date(Date.now() - 60_000).toISOString()
+        : new Date(Date.now() + 3600_000).toISOString();
+      const aAttNonce = `p6-bad-nonce-${crypto.randomUUID()}`;
+      const aKeyToUse =
+        attCase === 'revoked_key' ? p6RevKeyId : attCase === 'eic_key_reuse' ? p6EicSharedKeyId : p6KeyId;
+      const aDigest = crypto.createHash('sha256').update(`p6-${aStoryId}`).digest('hex');
+      const aMetricsSigned = { blocksCount: 1, claimsCount: 1 };
+      const aMetricsStored = attCase === 'altered_metrics' ? { blocksCount: 99, claimsCount: 1 } : aMetricsSigned;
+      const aThresh = { minClaims: 1 };
+      const aAttPayload = buildPhase6AttestationPayload({
+        storyId: aStoryId, jobRunId: aRunId, storyContentRevision: 1, contentFingerprint: `sha256:${aSha}`,
+        rulesetVersion: 'v1', executedAtIso: aExecIso, metrics: aMetricsSigned, thresholds: aThresh,
+        passed: true, outputDigest: aDigest, keyId: aKeyToUse, nonce: aAttNonce, expiresAtIso: aAttExpIso,
+      });
+      const aAttSig = crypto.sign(
+        null,
+        Buffer.from(aAttPayload, 'utf8'),
+        attCase === 'forged_sig' ? otherPriv : attCase === 'eic_key_reuse' ? privateKey : p6Priv,
+      ).toString('base64');
+      await client.query(
+        `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, created_at)
+         VALUES ($1, $2, 'p6-adv', 'explainer', 'policy', 'test-editor', 'awaiting_human_approval', 1, $3, now() - interval '5 minutes')`,
+        [aRunId, `idem-${aRunId}`, aStoryId],
+      );
+      await runnerClient.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+           job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version,
+           executed_at, output_digest, passed, metrics, thresholds, execution_source, run_stage_at_execution,
+           story_content_revision, attestation_key_id, attestation_nonce, attestation_expires_at, attestation_payload, attestation_signature
+         ) VALUES ($1, 1, $2, 1, $3, 'v1', $4, $5, true, $6::jsonb, $7::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1, $8, $9, $10, $11, $12)`,
+        [aRunId, aStoryId, `sha256:${aSha}`, aExecIso, aDigest, JSON.stringify(aMetricsStored), JSON.stringify(aThresh), aKeyToUse, aAttNonce, aAttExpIso, aAttPayload, aAttSig],
+      );
+      await client.query(
+        `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [aCandId, aStoryId, aPayloadStr, aSha, regVer],
+      );
+      await client.query(
+        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+        [aAuthId, aStoryId, aNonce, `sha256:${aSha}`, pkgSha, keyId, aExp, aCandId, regVer, aSigned, aSig],
+      );
+      await client.query(
+        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [aOpId, `op-${aOpId}`, aStoryId, aCandId, aAuthId],
+      );
+      const { rows: [aRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [aOpId]);
+      assert(aRes.r.success === false && aRes.r.code === '23514', `${pathLabel}: Phase 6 attestation case "${attCase}" rejected (23514)`);
+    }
+
+    // Test 16 (P0.4): Replayed Phase 6 attestation_nonce rejected by UNIQUE constraint (with real run + story so BEFORE INSERT trigger passes)
+    const repStoryId = crypto.randomUUID();
+    const repRunId = crypto.randomUUID();
+    await client.query(
+      `INSERT INTO public.stories (id, slug, title, status, is_test_artifact)
+       VALUES ($1, $2, 'Replay Check', 'scheduled'::public.story_status, false)`,
+      [repStoryId, `rep-${repStoryId.slice(0, 8)}`],
+    );
+    await client.query(
+      `INSERT INTO newsroom.story_production_runs (id, idempotency_key, topic, story_type, category, requested_by, stage, version, story_id, created_at)
+       VALUES ($1, $2, 'p6-replay', 'explainer', 'policy', 'test-editor', 'awaiting_human_approval', 1, $3, now() - interval '5 minutes')`,
+      [repRunId, `idem-${repRunId}`, repStoryId],
+    );
+    const { rows: [usedNonceRow] } = await client.query(`SELECT attestation_nonce FROM newsroom.gsr_phase6_consumed_attestations LIMIT 1`);
+    await assertRejects(
+      () => runnerClient!.query(
+        `INSERT INTO newsroom.gsr_phase6_machine_evidence (
+           job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version,
+           executed_at, output_digest, passed, metrics, thresholds, execution_source, run_stage_at_execution,
+           story_content_revision, attestation_key_id, attestation_nonce, attestation_expires_at, attestation_payload, attestation_signature
+         ) VALUES ($1, 1, $2, 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1, $3, $4, now() + interval '1 hour', 'p', 's')`,
+        [repRunId, repStoryId, p6KeyId, usedNonceRow.attestation_nonce],
+      ),
+      /23505|unique/i,
+      `${pathLabel}: replayed Phase 6 attestation nonce rejected (23505)`,
+    );
+
+    // Test 17 (P0.2/P0.4 LAST — mutates cluster by dropping function): Missing required GSR infrastructure fails closed
     const missStoryId = crypto.randomUUID();
     const missCandId = crypto.randomUUID();
     const missOpId = crypto.randomUUID();
@@ -829,101 +1157,8 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     );
     const { rows: [missAudit] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [missOpId]);
     assert(missAudit.c === 0, `${pathLabel}: zero publication_executed audit rows when GSR infrastructure missing`);
-
-    // Test 13 (P0.3): Omitting any required field from canonical_payload fails closed (23514)
-    const omStoryId = crypto.randomUUID();
-    const omCandId = crypto.randomUUID();
-    const omOpId = crypto.randomUUID();
-    const omAuthId = `auth-om-${crypto.randomUUID()}`;
-    const omNonce = `nonce-om-${crypto.randomUUID()}`;
-    const omExp = new Date(Date.now() + 3600_000).toISOString();
-    const omObj = makeCanonicalPayload(omStoryId, `om-${omStoryId.slice(0, 8)}`, 'Omitted Field');
-    delete omObj.heroImageAlt;
-    const omJson = JSON.stringify(omObj);
-    const omSha = crypto.createHash('sha256').update(omJson).digest('hex');
-    const omSigned = buildV2Payload({
-      authorizationId: omAuthId, storyId: omStoryId, signerIdentity: 'eic@example.test',
-      signerRole: 'Editor-in-Chief', expiresAtIso: omExp, nonce: omNonce,
-      packageSha256: pkgSha, candidateSha256: omSha, registryVersion: regVer, keyId,
-    });
-    const omSig = crypto.sign(null, Buffer.from(omSigned, 'utf8'), privateKey).toString('base64');
-    await client.query(
-      `INSERT INTO public.stories (id, slug, title, hero_image_alt, status, content_fingerprint, gold_standard_audit, is_test_artifact)
-       VALUES ($1, $2, 'Omitted Field', 'Populated alt', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
-      [omStoryId, `om-${omStoryId.slice(0, 8)}`, `sha256:${omSha}`, JSON.stringify(makePassingGsrAudit(omStoryId, omSha))],
-    );
-    await client.query(
-      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [omCandId, omStoryId, omJson, omSha, regVer],
-    );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [omAuthId, omStoryId, omNonce, `sha256:${omSha}`, pkgSha, keyId, omExp, omCandId, regVer, omSigned, omSig],
-    );
-    await client.query(
-      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [omOpId, `op-${omOpId}`, omStoryId, omCandId, omAuthId],
-    );
-    const { rows: [omRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [omOpId]);
-    assert(omRes.r.success === false && omRes.r.code === '23514' && /missing required field/i.test(String(omRes.r.detail ?? '')), `${pathLabel}: omitted heroImageAlt in candidate payload rejected (23514)`);
-
-    // Test 14 (P0.3): Unknown extra field in canonical_payload fails closed (23514)
-    const exStoryId = crypto.randomUUID();
-    const exCandId = crypto.randomUUID();
-    const exOpId = crypto.randomUUID();
-    const exAuthId = `auth-ex-${crypto.randomUUID()}`;
-    const exNonce = `nonce-ex-${crypto.randomUUID()}`;
-    const exExp = new Date(Date.now() + 3600_000).toISOString();
-    const exJson = JSON.stringify(makeCanonicalPayload(exStoryId, `ex-${exStoryId.slice(0, 8)}`, 'Extra Field', { unexpectedField: true }));
-    const exSha = crypto.createHash('sha256').update(exJson).digest('hex');
-    const exSigned = buildV2Payload({
-      authorizationId: exAuthId, storyId: exStoryId, signerIdentity: 'eic@example.test',
-      signerRole: 'Editor-in-Chief', expiresAtIso: exExp, nonce: exNonce,
-      packageSha256: pkgSha, candidateSha256: exSha, registryVersion: regVer, keyId,
-    });
-    const exSig = crypto.sign(null, Buffer.from(exSigned, 'utf8'), privateKey).toString('base64');
-    await client.query(
-      `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
-       VALUES ($1, $2, 'Extra Field', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
-      [exStoryId, `ex-${exStoryId.slice(0, 8)}`, `sha256:${exSha}`, JSON.stringify(makePassingGsrAudit(exStoryId, exSha))],
-    );
-    await client.query(
-      `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [exCandId, exStoryId, exJson, exSha, regVer],
-    );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [exAuthId, exStoryId, exNonce, `sha256:${exSha}`, pkgSha, keyId, exExp, exCandId, regVer, exSigned, exSig],
-    );
-    await client.query(
-      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
-       VALUES ($1, $2, $3, $4, $5)`,
-      [exOpId, `op-${exOpId}`, exStoryId, exCandId, exAuthId],
-    );
-    const { rows: [exRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [exOpId]);
-    assert(exRes.r.success === false && exRes.r.code === '23514' && /unsupported field/i.test(String(exRes.r.detail ?? '')), `${pathLabel}: unknown extra field in candidate payload rejected (23514)`);
-
-    // Test 15 (P0.3): service_role denied INSERT/UPDATE on newsroom.gsr_phase6_machine_evidence
-    const { rows: [p6Role] } = await client.query(`
-      SELECT
-        pg_has_role('service_role', 'phase6_evidence_writer', 'member') AS sr_has_p6,
-        pg_has_role('authenticator', 'phase6_evidence_writer', 'member') AS auth_has_p6
-    `);
-    assert(p6Role.sr_has_p6 === false && p6Role.auth_has_p6 === false, `${pathLabel}: service_role & authenticator do NOT hold phase6_evidence_writer`);
-    await client.query('BEGIN');
-    await client.query('SET LOCAL ROLE service_role');
-    await assertRejects(
-      () => client.query(`INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision) VALUES (gen_random_uuid(), 1, gen_random_uuid(), 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1)`),
-      /42501|permission denied/i,
-      `${pathLabel}: service_role denied INSERT on gsr_phase6_machine_evidence`,
-    );
-    await client.query('ROLLBACK');
   } finally {
+    await runnerClient?.end().catch(() => {});
     await workerClient?.end().catch(() => {});
     await client.end().catch(() => {});
     await pg.stop().catch(() => {});

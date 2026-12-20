@@ -1,13 +1,15 @@
-# Publication Privilege Matrix
+# Publication Privilege Matrix (P0.4 Verified)
 
-| Principal / Role | `stories` UPDATE to `published` | `fn_execute_publication(uuid)` | Retired publish RPCs | `publication_candidates` / `verified_release_authorizations` / `publication_operations` | `consumed_release_authorizations` | `eic_signing_keys` |
+| Principal / Role | `stories` UPDATE to `published` | `fn_execute_publication(uuid)` | `fn_verify_ed25519` & helpers | `newsroom.gsr_phase6_machine_evidence` INSERT | `newsroom.gsr_phase6_signing_keys` INSERT | `consumed_release_authorizations` / `gsr_phase6_consumed_attestations` |
 |---|---|---|---|---|---|---|
-| `PUBLIC` / `anon` | DENIED (`42501` / `28000`) | DENIED (`42501`) | DENIED (`42501`) | NONE | NONE | NONE |
-| `authenticated` | DENIED (`42501` / `28000`) | DENIED (`42501`) | DENIED (`42501`) | NONE | NONE | NONE |
-| `authenticator` (PostgREST) | DENIED | DENIED (`publisher_worker` revoked) | DENIED | NONE | NONE | NONE |
-| `service_role` | DENIED (`42501` / `28000`) | DENIED (`42501` + internal guard) | DENIED (`42501` + `28000` stub) | `SELECT` only (`operations`, `candidates`) | `SELECT` only | `SELECT` only |
-| `eic_key_registry_admin` | DENIED | DENIED | DENIED | NONE | NONE | `SELECT, INSERT` |
-| `publication_broker` | DENIED | DENIED (`42501`) | DENIED | `SELECT, INSERT` | `SELECT` | `SELECT` |
-| `publisher_worker` | DENIED directly (must use executor) | **`EXECUTE`** | DENIED | `SELECT` | `SELECT` | `SELECT` |
-| `publication_security_owner` | Executor trigger owner only | Owner (`SECURITY DEFINER`) | N/A | `ALL` (table owner) | `ALL` (append-only trigger blocks `UPDATE`/`DELETE`) | `ALL` (table owner) |
-| `postgres` | DENIED by `trg_stories_b_publication_fence` (`28000`) | Blocked by internal `session_user` guard (`28000`) | Stub raises `28000` | Owner/admin | Append-only trigger blocks `UPDATE`/`DELETE` | Admin |
+| `PUBLIC` / `anon` | DENIED (`42501`/`28000`) | DENIED (`42501`) | DENIED (`42501`) | DENIED (`42501`) | DENIED (`42501`) | NONE |
+| `authenticated` | DENIED (`42501`/`28000`) | DENIED (`42501`) | DENIED (`42501`) | DENIED (`42501`) | DENIED (`42501`) | NONE |
+| `authenticator` | DENIED | DENIED | DENIED | DENIED (`42501`) | DENIED (`42501`) | NONE |
+| `service_role` | DENIED (`42501`/`28000`) | DENIED (`42501` + guard) | DENIED (`42501`) | **DENIED (`42501`)** | DENIED (`42501`) | `SELECT` only |
+| `eic_key_registry_admin` | DENIED | **DENIED (`42501`)** | DENIED | DENIED | DENIED | NONE |
+| `phase6_key_registry_admin` | DENIED | DENIED | DENIED | DENIED | `SELECT, INSERT` | NONE |
+| `phase6_evidence_writer` (`NOLOGIN NOINHERIT`, assumed by `phase6_runner`) | DENIED | DENIED | DENIED | `INSERT` (`execution_source = 'server_machine_execution'`), `SELECT` | `SELECT` | `SELECT` (`consumed_attestations`) |
+| `publication_broker` | DENIED | DENIED (`42501`) | DENIED | DENIED | DENIED | **DENIED (`42501`)** |
+| `publisher_worker` (`NOLOGIN NOINHERIT`, assumed by `publisher_worker` login) | DENIED directly (must call executor) | **`EXECUTE`** | Internal to owner only | `SELECT` | `SELECT` | `SELECT` |
+| `publication_security_owner` | Trigger owner only | Owner (`SECURITY DEFINER`) | Owner (`SECURITY DEFINER`) | `SELECT` | `ALL` (table owner) | Owner (append-only `UPDATE`/`DELETE` blocked) |
+| `postgres` | DENIED by `trg_stories_publication_fence` (`28000`) | Blocked (`28000` `session_user` guard) | Admin | Admin | Admin | Append-only blocked |

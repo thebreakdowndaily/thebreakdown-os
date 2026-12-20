@@ -1,8 +1,13 @@
 import { describe, expect, it, vi } from 'vitest';
 import {
+  CANONICAL_CANDIDATE_KEYS,
   CanonicalPublicationBrokerError,
+  buildPhase6AttestationPayload,
+  canonicalizePublicationCandidatePayload,
+  computeCanonicalCandidateSha256,
   executeCanonicalPublication,
   hasDedicatedPublicationExecutorCredentials,
+  type CanonicalPublicationCandidatePayload,
 } from '@/lib/editorial/canonical-publication-broker';
 
 describe('Canonical Publication Broker (fail-closed)', () => {
@@ -71,5 +76,60 @@ describe('Canonical Publication Broker (fail-closed)', () => {
     );
     expect(res.success).toBe(true);
     expect(res.executorRole).toBe('publisher_worker');
+  });
+
+  it('canonicalizes 17-key candidates deterministically across nested keys and rejects omissions', () => {
+    expect(CANONICAL_CANDIDATE_KEYS).toHaveLength(17);
+    const payloadA: CanonicalPublicationCandidatePayload = {
+      id: 'story-1',
+      slug: 'unicode-story',
+      title: 'नई दिल्ली α/β',
+      headline: null,
+      summary: 'Test summary',
+      heroImage: 'https://thebreakdown.in/h.webp',
+      heroImageAlt: null,
+      heroImageIsDecorative: false,
+      author: 'Desk',
+      category: 'Policy',
+      tags: ['α'],
+      blocks: [{ b: 42.5, a: 0, nested: { z: true, a: null } }],
+      sources: [],
+      claims: [],
+      timeline: [],
+      faq: [],
+      charts: [],
+    };
+    const payloadB: CanonicalPublicationCandidatePayload = {
+      ...payloadA,
+      blocks: [{ nested: { a: null, z: true }, a: 0, b: 42.5 }],
+    };
+    const jsonA = canonicalizePublicationCandidatePayload(payloadA);
+    const jsonB = canonicalizePublicationCandidatePayload(payloadB);
+    expect(jsonA).toBe(jsonB);
+    expect(computeCanonicalCandidateSha256(jsonA)).toBe(computeCanonicalCandidateSha256(jsonB));
+
+    const broken = { ...payloadA } as Record<string, unknown>;
+    delete broken.charts;
+    expect(() => canonicalizePublicationCandidatePayload(broken as unknown as CanonicalPublicationCandidatePayload)).toThrow(
+      CanonicalPublicationBrokerError,
+    );
+
+    const att = buildPhase6AttestationPayload({
+      storyId: 'story-1',
+      jobRunId: 'run-1',
+      storyContentRevision: 2,
+      contentFingerprint: 'sha256:abc',
+      rulesetVersion: 'v1',
+      executedAtIso: '2026-12-20T12:00:00.000Z',
+      metrics: { b: 2, a: 1 },
+      thresholds: { y: true, x: 1 },
+      passed: true,
+      outputDigest: 'd'.repeat(64),
+      keyId: 'p6-k1',
+      nonce: 'n1',
+      expiresAtIso: '2026-12-20T13:00:00.000Z',
+    });
+    expect(att.split('\n')).toHaveLength(14);
+    expect(att.startsWith('TB_P6_ATTEST_ED25519_V1\n')).toBe(true);
   });
 });

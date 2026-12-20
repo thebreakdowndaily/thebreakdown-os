@@ -11,6 +11,131 @@
  * - Missing dedicated executor credentials fail closed with an explicit error.
  */
 
+import * as crypto from 'crypto';
+
+export const CANONICAL_CANDIDATE_KEYS = [
+  'id',
+  'slug',
+  'title',
+  'headline',
+  'summary',
+  'heroImage',
+  'heroImageAlt',
+  'heroImageIsDecorative',
+  'author',
+  'category',
+  'tags',
+  'blocks',
+  'sources',
+  'claims',
+  'timeline',
+  'faq',
+  'charts',
+] as const;
+
+export interface CanonicalPublicationCandidatePayload {
+  id: string;
+  slug: string;
+  title: string;
+  headline: string | null;
+  summary: string | null;
+  heroImage: string | null;
+  heroImageAlt: string | null;
+  heroImageIsDecorative: boolean;
+  author: string | null;
+  category: string | null;
+  tags: string[];
+  blocks: unknown[];
+  sources: unknown[];
+  claims: unknown[];
+  timeline: unknown[];
+  faq: unknown[];
+  charts: unknown[];
+}
+
+function sortJsonDeterministic(value: unknown): unknown {
+  if (Array.isArray(value)) {
+    return value.map(sortJsonDeterministic);
+  }
+  if (value !== null && typeof value === 'object') {
+    const out: Record<string, unknown> = {};
+    for (const k of Object.keys(value as Record<string, unknown>).sort()) {
+      const v = (value as Record<string, unknown>)[k];
+      if (v !== undefined) {
+        out[k] = sortJsonDeterministic(v);
+      }
+    }
+    return out;
+  }
+  return value;
+}
+
+/**
+ * Serializes a complete 17-key publication candidate into a deterministic UTF-8
+ * JSON string with recursively sorted object keys so application SHA-256 and
+ * PostgreSQL `pg_catalog.sha256(convert_to(canonical_payload, 'UTF8'))` hash
+ * identical bytes across nested JSON, Unicode, nulls, and numeric values.
+ */
+export function canonicalizePublicationCandidatePayload(
+  payload: CanonicalPublicationCandidatePayload,
+): string {
+  const ordered: Record<string, unknown> = {};
+  for (const key of CANONICAL_CANDIDATE_KEYS) {
+    if (!(key in payload)) {
+      throw new CanonicalPublicationBrokerError(
+        'ERR_PUBLICATION_OPERATION_REQUIRED',
+        `Canonical candidate payload missing required key "${key}".`,
+        400,
+      );
+    }
+    ordered[key] = sortJsonDeterministic(payload[key]);
+  }
+  return JSON.stringify(ordered);
+}
+
+export function computeCanonicalCandidateSha256(canonicalPayloadJson: string): string {
+  return crypto.createHash('sha256').update(Buffer.from(canonicalPayloadJson, 'utf8')).digest('hex');
+}
+
+export interface Phase6AttestationPayloadInput {
+  storyId: string;
+  jobRunId: string;
+  storyContentRevision: number;
+  contentFingerprint: string;
+  rulesetVersion: string;
+  executedAtIso: string;
+  metrics: Record<string, unknown>;
+  thresholds: Record<string, unknown>;
+  passed: boolean;
+  outputDigest: string;
+  keyId: string;
+  nonce: string;
+  expiresAtIso: string;
+}
+
+/**
+ * Builds the 14-line `TB_P6_ATTEST_ED25519_V1` canonical payload verified in
+ * PostgreSQL by `public.fn_execute_publication(uuid)`.
+ */
+export function buildPhase6AttestationPayload(input: Phase6AttestationPayloadInput): string {
+  return [
+    'TB_P6_ATTEST_ED25519_V1',
+    input.storyId,
+    input.jobRunId,
+    String(input.storyContentRevision),
+    input.contentFingerprint,
+    input.rulesetVersion,
+    input.executedAtIso,
+    JSON.stringify(sortJsonDeterministic(input.metrics)),
+    JSON.stringify(sortJsonDeterministic(input.thresholds)),
+    String(input.passed),
+    input.outputDigest,
+    input.keyId,
+    input.nonce,
+    input.expiresAtIso,
+  ].join('\n');
+}
+
 export type CanonicalBrokerErrorCode =
   | 'ERR_PUBLICATION_EXECUTOR_UNAVAILABLE'
   | 'ERR_PUBLICATION_OPERATION_REQUIRED'
