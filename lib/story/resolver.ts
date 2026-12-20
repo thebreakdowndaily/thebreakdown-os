@@ -321,7 +321,7 @@ export async function resolveLegacyStory(slug: string): Promise<StoryResolution>
   };
 }
 
-export async function resolveStory(slug: string): Promise<StoryResolution> {
+export const resolveStory = cache(async function resolveStory(slug: string): Promise<StoryResolution> {
   const path = selectReadPath(slug);
   
   if (path === 'canonical') {
@@ -329,23 +329,26 @@ export async function resolveStory(slug: string): Promise<StoryResolution> {
   }
   
   return resolveLegacyStory(slug);
-}
+});
 
 export async function getAllStoryAndChapterSlugs(): Promise<{ slug: string }[]> {
-  const services = bootstrapServices({ publicOnly: true });
-  const firstPage = await services.stories.getPublicStorySummaries({ page: 1, pageSize: 100 });
-  const storyPages = [firstPage.data];
-  const totalStories = firstPage.meta?.total ?? firstPage.data.length;
-  const totalPages = Math.ceil(totalStories / 100);
-  if (totalPages > 1) {
-    const remainingPages = await Promise.all(
-      Array.from({ length: totalPages - 1 }, (_, index) =>
-        services.stories.getPublicStorySummaries({ page: index + 2, pageSize: 100 }),
-      ),
-    );
-    storyPages.push(...remainingPages.map((page) => page.data));
-  }
-  const storySlugs = storyPages.flat().map((story) => ({ slug: story.slug }));
+  const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
+  const storySlugs = await safeBuildStaticParams('/story/[slug]', async () => {
+    const services = bootstrapServices({ publicOnly: true });
+    const firstPage = await services.stories.getPublicStorySummaries({ page: 1, pageSize: 100 });
+    const storyPages = [firstPage.data];
+    const totalStories = firstPage.meta?.total ?? firstPage.data.length;
+    const totalPages = Math.ceil(totalStories / 100);
+    if (totalPages > 1) {
+      const remainingPages = await Promise.all(
+        Array.from({ length: totalPages - 1 }, (_, index) =>
+          services.stories.getPublicStorySummaries({ page: index + 2, pageSize: 100 }),
+        ),
+      );
+      storyPages.push(...remainingPages.map((page) => page.data));
+    }
+    return storyPages.flat().map((story) => ({ slug: story.slug }));
+  });
   const chapterSlugs: { slug: string }[] = [];
   try {
     seedAll();

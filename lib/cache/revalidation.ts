@@ -1,3 +1,5 @@
+import { isTransientDbOrNetworkError, classifySupabaseError } from '@/lib/resilience/db-circuit-breaker';
+
 /**
  * Shared Public Cache & On-Demand ISR Invalidation Contract
  *
@@ -10,11 +12,61 @@
  */
 
 export const PUBLIC_CACHE_TTL_SECONDS = 3600;
+const MAX_LKG_ENTRIES = 200;
+const LKG_MAX_AGE_MS = 24 * 60 * 60 * 1000; // 24 hours
+
+interface LastKnownGoodEntry<T> {
+  value: T;
+  storedAt: number;
+  tags: string[];
+}
+
+const lastKnownGoodPublicCache = new Map<string, LastKnownGoodEntry<unknown>>();
+
+export function clearLastKnownGoodPublicCache(): void {
+  lastKnownGoodPublicCache.clear();
+}
+
+export function getLastKnownGoodCacheStats(): { entries: number } {
+  return { entries: lastKnownGoodPublicCache.size };
+}
+
+function recordLastKnownGood<T>(cacheKey: string, value: T, tags: string[]): void {
+  if (value === undefined || value === null) return;
+  if (lastKnownGoodPublicCache.size >= MAX_LKG_ENTRIES && !lastKnownGoodPublicCache.has(cacheKey)) {
+    const oldestKey = lastKnownGoodPublicCache.keys().next().value;
+    if (oldestKey !== undefined) {
+      lastKnownGoodPublicCache.delete(oldestKey);
+    }
+  }
+  lastKnownGoodPublicCache.delete(cacheKey);
+  lastKnownGoodPublicCache.set(cacheKey, { value, storedAt: Date.now(), tags });
+}
+
+function getValidLastKnownGood<T>(cacheKey: string): T | undefined {
+  const entry = lastKnownGoodPublicCache.get(cacheKey);
+  if (!entry) return undefined;
+  if (Date.now() - entry.storedAt > LKG_MAX_AGE_MS) {
+    lastKnownGoodPublicCache.delete(cacheKey);
+    return undefined;
+  }
+  return entry.value as T;
+}
+
+function invalidateLastKnownGoodByTag(tag: string): void {
+  for (const [key, entry] of lastKnownGoodPublicCache.entries()) {
+    if (entry.tags.includes(tag)) {
+      lastKnownGoodPublicCache.delete(key);
+    }
+  }
+}
 
 export const PUBLIC_CACHE_TAGS = {
   STORIES: 'stories',
   TOPICS: 'topics',
   FIXES: 'fixes',
+  ENTITIES: 'entities',
+  TIMELINES: 'timelines',
 } as const;
 
 export interface StoryCacheInvalidationInput {
@@ -86,6 +138,7 @@ async function resolveTopicSlugs(refs: string[]): Promise<string[]> {
 export async function invalidatePublicStoryCaches(
   input: StoryCacheInvalidationInput = {},
 ): Promise<void> {
+  invalidateLastKnownGoodByTag(PUBLIC_CACHE_TAGS.STORIES);
   try {
     const { revalidatePath, revalidateTag } = await import('next/cache');
     revalidateTag(PUBLIC_CACHE_TAGS.STORIES);
@@ -130,9 +183,10 @@ export async function invalidatePublicStoryCaches(
 }
 
 export async function invalidateTaxonomyCache(
-  tag: 'topics' | 'fixes',
+  tag: 'topics' | 'fixes' | 'entities' | 'timelines',
   slug?: string | string[],
 ): Promise<void> {
+  invalidateLastKnownGoodByTag(tag);
   try {
     const { revalidatePath, revalidateTag } = await import('next/cache');
     revalidateTag(tag);
@@ -140,12 +194,23 @@ export async function invalidateTaxonomyCache(
     const slugs = [...new Set((Array.isArray(slug) ? slug : slug ? [slug] : []).filter(Boolean))];
     if (tag === 'topics') {
       revalidatePath('/topics');
+      revalidatePath('/api/topics');
       revalidatePath('/api/v2/topics');
       for (const value of slugs) revalidatePath(`/topic/${value}`);
     } else if (tag === 'fixes') {
       revalidatePath('/fix');
+      revalidatePath('/api/fixes');
       revalidatePath('/api/v2/fixes');
       for (const value of slugs) revalidatePath(`/fix/${value}`);
+    } else if (tag === 'entities') {
+      revalidatePath('/entities');
+      revalidatePath('/api/entities');
+      revalidatePath('/api/v2/entities');
+      for (const value of slugs) revalidatePath(`/entity/${value}`);
+    } else if (tag === 'timelines') {
+      revalidatePath('/timeline');
+      revalidatePath('/api/timelines');
+      revalidatePath('/api/v1/timelines');
     }
   } catch (err) {
     if (!isCacheRuntimeUnavailable(err)) {
@@ -160,7 +225,7 @@ export async function invalidateTaxonomyCache(
  * successful write response while keeping failures observable for monitoring.
  */
 export async function invalidateTaxonomyCacheBestEffort(
-  tag: 'topics' | 'fixes',
+  tag: 'topics' | 'fixes' | 'entities' | 'timelines',
   slugs: string | string[] | undefined,
   operation: string,
 ): Promise<void> {
@@ -175,10 +240,12 @@ export async function invalidateTaxonomyCacheBestEffort(
 }
 
 /**
- * Wraps a public, non-user-specific read query with Next.js `unstable_cache`.
+ * Wraps a public, non-user-specific read query with Next.js `unstable_cache`
+ * plus a bounded in-memory Last-Known-Good fallback when an upstream transient
+ * outage (e.g., HTTP 402 `exceed_egress_quota`, 5xx, network timeout) occurs.
  * Falls back transparently to direct execution when Next's incremental cache
  * store is unavailable (e.g., unit tests, standalone CLI scripts).
- * Database errors inside `loader()` always propagate and are never masked.
+ * Permanent database, auth, schema, or application errors always propagate.
  */
 export async function withPublicCache<T>(
   loader: () => Promise<T>,
@@ -186,6 +253,26 @@ export async function withPublicCache<T>(
   tags: string[],
   revalidateSeconds: number = PUBLIC_CACHE_TTL_SECONDS,
 ): Promise<T> {
+  const cacheKey = keyParts.join(':');
+
+  const executeWithTransientFallback = async (runner: () => Promise<T>): Promise<T> => {
+    try {
+      const result = await runner();
+      recordLastKnownGood(cacheKey, result, tags);
+      return result;
+    } catch (err) {
+      if (isTransientDbOrNetworkError(err)) {
+        const stale = getValidLastKnownGood<T>(cacheKey);
+        if (stale !== undefined) {
+          const { reason } = classifySupabaseError(err);
+          console.warn(`[PublicCache] Serving last-known-good stale fallback for ${cacheKey} (${reason})`);
+          return stale;
+        }
+      }
+      throw err;
+    }
+  };
+
   let cachedFn: (() => Promise<T>) | null = null;
   try {
     const { unstable_cache } = await import('next/cache');
@@ -195,16 +282,16 @@ export async function withPublicCache<T>(
     });
   } catch (err) {
     if (isCacheRuntimeUnavailable(err)) {
-      return loader();
+      return executeWithTransientFallback(loader);
     }
     throw err;
   }
 
   try {
-    return await cachedFn();
+    return await executeWithTransientFallback(cachedFn);
   } catch (err) {
     if (isCacheRuntimeUnavailable(err)) {
-      return loader();
+      return executeWithTransientFallback(loader);
     }
     throw err;
   }

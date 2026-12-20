@@ -11,6 +11,7 @@
  */
 
 import { createClient } from '@supabase/supabase-js';
+import { resolveServerSupabaseConfig } from '@/supabase/client';
 import type {
   ContentFingerprint,
   RadarSourceHealth,
@@ -20,6 +21,15 @@ import type {
 import type { RadarPersistenceRepository } from './types';
 import { mergeLatencyRecord } from '../latency-tracker';
 
+const RADAR_FINGERPRINT_COLUMNS =
+  'source_id, resource_url, content_hash, previous_hash, first_seen_at, last_seen_at, last_changed_at, change_count';
+const RADAR_SOURCE_HEALTH_COLUMNS =
+  'source_id, last_checked_at, last_success_at, last_failure_at, last_changed_at, last_http_status, last_error, consecutive_failures, total_fetches, total_failures, total_changes, average_fetch_ms, status, schedule_state, next_eligible_poll_at, backoff_minutes';
+const RADAR_PIPELINE_RUN_COLUMNS =
+  'id, generated_at, cycle_duration_ms, sources_considered, sources_polled, successful, failed, sources_failed, new_artifacts, changed_artifacts, changes_detected, unchanged, events_or_signals_created, events_extracted, status, error, median_detection_latency_ms, p90_detection_latency_ms';
+const RADAR_LATENCY_COLUMNS =
+  'cluster_id, source_published_at, first_seen_at, first_detected_at, first_verified_at, published_at, detection_latency_ms, verification_latency_ms, publication_latency_ms';
+
 export class SupabaseRadarRepository implements RadarPersistenceRepository {
   readonly kind = 'supabase' as const;
 
@@ -27,13 +37,15 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
   private client: any = null;
 
   constructor() {
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL || '';
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY || '';
-
-    if (url && key && url !== 'https://dummy.supabase.co') {
-      this.client = createClient(url, key, {
-        auth: { persistSession: false },
-      });
+    try {
+      const resolved = resolveServerSupabaseConfig();
+      if (!resolved.isMockFallback) {
+        this.client = createClient(resolved.url, resolved.serviceRoleKey, {
+          auth: { persistSession: false },
+        });
+      }
+    } catch {
+      // Preserves lazy fail-closed ensureClient() behavior when unconfigured or mismatched.
     }
   }
 
@@ -50,7 +62,7 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
     const client = this.ensureClient();
     const { data, error } = await client
       .from('radar_content_fingerprints')
-      .select('*');
+      .select(RADAR_FINGERPRINT_COLUMNS);
 
     if (error) {
       throw new Error(`Failed to load radar fingerprints: ${error.message}`);
@@ -104,7 +116,7 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
     const client = this.ensureClient();
     const { data, error } = await client
       .from('radar_source_health')
-      .select('*');
+      .select(RADAR_SOURCE_HEALTH_COLUMNS);
 
     if (error) {
       throw new Error(`Failed to load radar source health: ${error.message}`);
@@ -205,7 +217,7 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
     const client = this.ensureClient();
     const { data, error } = await client
       .from('radar_pipeline_runs')
-      .select('*')
+      .select(RADAR_PIPELINE_RUN_COLUMNS)
       .order('generated_at', { ascending: false })
       .limit(1)
       .maybeSingle();
@@ -238,7 +250,7 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
     const client = this.ensureClient();
     const { data, error } = await client
       .from('radar_latency_records')
-      .select('*')
+      .select(RADAR_LATENCY_COLUMNS)
       .eq('cluster_id', clusterId)
       .maybeSingle();
 
@@ -261,7 +273,7 @@ export class SupabaseRadarRepository implements RadarPersistenceRepository {
     const client = this.ensureClient();
     const { data, error } = await client
       .from('radar_latency_records')
-      .select('*')
+      .select(RADAR_LATENCY_COLUMNS)
       .order('first_detected_at', { ascending: false });
 
     if (error || !data) return [];

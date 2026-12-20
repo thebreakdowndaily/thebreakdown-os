@@ -1,12 +1,12 @@
 'use client';
 
 import React from 'react';
-import type { Story, StoryBlock } from '@/types/canonical';
+import type { Story, StoryBlock, StorySummary } from '@/types/canonical';
 
 interface CMSShellProps {
   children: React.ReactNode;
   selectedId?: string;
-  stories?: Pick<Story, 'id' | 'title' | 'status' | 'updatedAt' | 'blocks'>[];
+  stories?: (Pick<StorySummary, 'id' | 'title' | 'status' | 'updatedAt' | 'readingTime'> & { blocks?: StoryBlock[] })[];
 }
 
 const statusColors: Record<string, string> = {
@@ -236,7 +236,11 @@ export default function CMSShell({ children, selectedId, stories = [] }: CMSShel
                 />
                 <span style={{ textTransform: 'capitalize' }}>{story.status}</span>
                 <span>·</span>
-                <span>{story.blocks?.length || 0} blocks</span>
+                <span>
+                  {Array.isArray(story.blocks)
+                    ? `${story.blocks.length} blocks`
+                    : `${story.readingTime || 1}m read`}
+                </span>
                 <span>·</span>
                 <span>{timeAgo(story.updatedAt)}</span>
               </div>

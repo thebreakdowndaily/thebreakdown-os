@@ -16,6 +16,7 @@ import {
   withPublicCache,
 } from '@/lib/cache/revalidation';
 import { REMEDIATED_SEMICONDUCTOR_STORY } from '@/lib/editorial/drafts/remediated-stories';
+import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
 
 const mockState = vi.hoisted(() => ({
   selectCalls: [] as Array<{ table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] }>,
@@ -25,16 +26,41 @@ const mockState = vi.hoisted(() => ({
   topicRows: [] as Array<{ id: string; slug: string }>,
   topicError: null as { message: string } | null,
   unstableCacheCallError: null as Error | null,
+  unstableCacheCalls: [] as Array<{ keyParts: string[]; options: { revalidate?: number; tags?: string[] } }>,
+  unstableCacheEntries: new Map<string, unknown>(),
 }));
 
 vi.mock('next/cache', () => ({
   revalidatePath: mockState.revalidatePath,
   revalidateTag: mockState.revalidateTag,
-  unstable_cache: (fn: () => Promise<unknown>) => async () => {
-    if (mockState.unstableCacheCallError) throw mockState.unstableCacheCallError;
-    return fn();
+  unstable_cache: (
+    fn: () => Promise<unknown>,
+    keyParts: string[],
+    options: { revalidate?: number; tags?: string[] },
+  ) => {
+    mockState.unstableCacheCalls.push({ keyParts, options });
+    return async () => {
+      if (mockState.unstableCacheCallError) throw mockState.unstableCacheCallError;
+      const cacheKey = JSON.stringify(keyParts);
+      if (mockState.unstableCacheEntries.has(cacheKey)) {
+        return mockState.unstableCacheEntries.get(cacheKey);
+      }
+      const value = await fn();
+      mockState.unstableCacheEntries.set(cacheKey, value);
+      return value;
+    };
   },
 }));
+
+vi.mock('@/supabase/client', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('@/supabase/client')>();
+  return {
+    ...actual,
+    getServiceClient: () => ({
+      from: (table: string) => buildMockQuery(table),
+    }),
+  };
+});
 
 function buildMockQuery(table: string) {
   const entry: { table: string; columns: string; eqs: Array<[string, unknown]>; ins: Array<[string, unknown[]]>; range?: [number, number] } = {
@@ -48,6 +74,10 @@ function buildMockQuery(table: string) {
     select: (cols: string) => {
       entry.columns = cols;
       mockState.selectCalls.push(entry);
+      return chain;
+    },
+    upsert: (row: any) => {
+      mockState.rows[0] = row;
       return chain;
     },
     eq: (col: string, val: unknown) => {
@@ -106,6 +136,8 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     ];
     mockState.topicError = null;
     mockState.unstableCacheCallError = null;
+    mockState.unstableCacheCalls = [];
+    mockState.unstableCacheEntries.clear();
     mockState.rows = [
       {
         id: 'story-1',
@@ -195,7 +227,10 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
 
     mockState.rows[0].status = 'published';
     mockState.rows[0].is_test_artifact = true;
-    expect(await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality')).toBeUndefined();
+    // Use a distinct cache key so this assertion exercises the published test-artifact row,
+    // rather than reusing the deliberately cached "draft not found" result above.
+    expect(await repo.getPublicStoryBySlug('test-artifact-story')).toBeUndefined();
+    expect(mockState.selectCalls).toHaveLength(2);
   });
 
   it('5. Summary projection achieves >80% byte payload reduction on canonical story records', () => {
@@ -221,6 +256,7 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
       'app/topic/[slug]/page.tsx',
       'app/topics/page.tsx',
       'app/entities/page.tsx',
+      'app/timeline/page.tsx',
     ];
     for (const rel of pages) {
       const content = fs.readFileSync(path.join(root, rel), 'utf8');
@@ -410,4 +446,103 @@ describe('Supabase Egress Optimization & Cache Contracts', () => {
     expect(log).toHaveBeenCalled();
     log.mockRestore();
   });
+
+  it('11. Reuses one-hour tagged caches for public full, summary, and timeline story reads', async () => {
+    const repo = new SupabaseStoryRepository();
+
+    const fullFirst = await repo.getPublicStories({ page: 1, pageSize: 10 });
+    const fullSecond = await repo.getPublicStories({ page: 1, pageSize: 10 });
+    expect(fullSecond).toEqual(fullFirst);
+    expect(mockState.selectCalls).toHaveLength(1);
+    expect(mockState.selectCalls[0].columns).toBe('*');
+
+    const fullCache = mockState.unstableCacheCalls.find((call) =>
+      call.keyParts[0] === 'supabase-public-stories-full',
+    );
+    expect(fullCache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+    expect(fullCache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+
+    const summaryFirst = await repo.getPublicStorySummaries({ page: 1, pageSize: 10 });
+    const summarySecond = await repo.getPublicStorySummaries({ page: 1, pageSize: 10 });
+    expect(summarySecond).toEqual(summaryFirst);
+    expect(mockState.selectCalls).toHaveLength(2);
+    expect(mockState.selectCalls[1].columns).toBe(STORY_SUMMARY_COLUMNS);
+
+    const timelineFirst = await repo.getPublicStoryTimelines({ page: 1, pageSize: 10 });
+    const timelineSecond = await repo.getPublicStoryTimelines({ page: 1, pageSize: 10 });
+    expect(timelineSecond).toEqual(timelineFirst);
+    expect(mockState.selectCalls).toHaveLength(3);
+    expect(mockState.selectCalls[2].columns).toBe(
+      `${STORY_SUMMARY_COLUMNS}, timeline`,
+    );
+
+    for (const cacheKey of [
+      'supabase-public-story-summaries',
+      'supabase-public-story-timelines',
+    ]) {
+      const cache = mockState.unstableCacheCalls.find((call) => call.keyParts[0] === cacheKey);
+      expect(cache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+      expect(cache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+    }
+  });
+
+
+  it('12. Caches public story detail reads with the shared stories tag and leaves search reads uncached', async () => {
+    const repo = new SupabaseStoryRepository();
+
+    const detailFirst = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
+    const detailSecond = await repo.getPublicStoryBySlug('india-semiconductor-mission-fab-reality');
+    expect(detailSecond).toEqual(detailFirst);
+    expect(mockState.selectCalls).toHaveLength(1);
+    expect(mockState.selectCalls[0].columns).toBe('*');
+
+    const detailCache = mockState.unstableCacheCalls.find((call) =>
+      call.keyParts[0] === 'supabase-public-story-detail',
+    );
+    expect(detailCache?.options.revalidate).toBe(PUBLIC_CACHE_TTL_SECONDS);
+    expect(detailCache?.options.tags).toContain(PUBLIC_CACHE_TAGS.STORIES);
+
+    await repo.getPublicStorySummaries({ search: 'semiconductor', page: 1, pageSize: 10 });
+    await repo.getPublicStorySummaries({ search: 'semiconductor', page: 1, pageSize: 10 });
+    expect(mockState.selectCalls).toHaveLength(3);
+    expect(
+      mockState.unstableCacheCalls.filter((call) =>
+        call.keyParts[0] === 'supabase-public-story-summaries',
+      ),
+    ).toHaveLength(0);
+  });
+
+  it('13. Invalidates public story caches after publishStory with the internally managed server client', async () => {
+    const publishableStory = {
+      ...REMEDIATED_SEMICONDUCTOR_STORY,
+      claims: REMEDIATED_SEMICONDUCTOR_STORY.claims.map((claim) => ({
+        ...claim,
+        isLegacy: true,
+      })),
+    };
+    publishableStory.goldStandardAudit = createValidGoldStandardAudit(publishableStory);
+
+    const repo = new SupabaseStoryRepository();
+    vi.spyOn(repo, 'getStory').mockResolvedValue(publishableStory);
+
+    await repo.publishStory(publishableStory.id);
+
+    expect(mockState.revalidateTag).toHaveBeenCalledWith(PUBLIC_CACHE_TAGS.STORIES);
+    expect(mockState.revalidatePath).toHaveBeenCalledWith(`/story/${publishableStory.slug}`);
+  });
+
+  it('14. Timeline route uses the cached timeline-only projection directly', () => {
+    const timelinePage = fs.readFileSync(
+      path.join(process.cwd(), 'app/timeline/page.tsx'),
+      'utf8',
+    );
+
+    expect(timelinePage).toContain('export const revalidate = 3600;');
+    expect(timelinePage).toContain('getPublicStoryTimelines');
+    expect(timelinePage).toContain('buildPublicStoryTimelineEvents(allStories)');
+    expect(timelinePage).not.toContain('KnowledgeStoryPipeline');
+    expect(timelinePage).not.toContain('EntityBuilder');
+    expect(timelinePage).not.toContain('unifiedTimeline');
+  });
+
 });

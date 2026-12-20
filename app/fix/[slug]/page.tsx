@@ -6,10 +6,16 @@ import FixRenderer from '@/components/fix/FixRenderer';
 import { FixMetadataService } from '@/services/fixes/fix-metadata.service';
 import type { Fix } from '@/types/canonical';
 
+export const dynamicParams = true;
+export const revalidate = 3600;
+
 export async function generateStaticParams() {
-  const services = bootstrapServices({ publicOnly: true });
-  const fixes = await services.fixes.getFixes({ pageSize: 100 });
-  return fixes.data.map((f) => ({ slug: f.slug }));
+  const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
+  return safeBuildStaticParams('/fix/[slug]', async () => {
+    const services = bootstrapServices({ publicOnly: true });
+    const fixes = await services.fixes.getFixes({ pageSize: 100 });
+    return fixes.data.map((f) => ({ slug: f.slug }));
+  });
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {

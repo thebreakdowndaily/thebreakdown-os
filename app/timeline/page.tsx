@@ -2,9 +2,8 @@ import type { Metadata } from 'next';
 import { bootstrapServices } from '@/lib/bootstrap';
 import Container from '@/components/ui/Container';
 import SpatialNarrativeBreadcrumb from '@/components/narrative/SpatialNarrativeBreadcrumb';
-import { KnowledgeStoryPipeline } from '@/services/stories/pipeline';
-import { EntityBuilder } from '@/services/stories/pipeline/entities';
 import { GlobalTimelineExplorer } from '@/components/timeline/GlobalTimelineExplorer';
+import { buildPublicStoryTimelineEvents } from '@/lib/timeline/story-events';
 
 export const metadata: Metadata = {
   title: 'Timeline',
@@ -16,27 +15,18 @@ export const metadata: Metadata = {
   },
 };
 
+export const revalidate = 3600;
+
 export default async function TimelinePage() {
   const services = bootstrapServices({ publicOnly: true });
 
-  const allStories = (await services.stories.getPublicStories({ pageSize: 100 })).data;
-  
-  // Use pipeline instead of view models for proper server-side execution
-  const pipeline = new KnowledgeStoryPipeline()
-    .add(new EntityBuilder());
-    
-  const knowledgeStories = await Promise.all(allStories.map((s: any) => pipeline.execute(s)));
+  const allStories = services.stories.getPublicStoryTimelines
+    ? (await services.stories.getPublicStoryTimelines({ pageSize: 100 })).data
+    : (await services.stories.getPublicStories({ pageSize: 100 })).data;
   const allTimelines = (await services.timelines.getTimelines({ pageSize: 50 })).data;
   const allTopics = (await services.topics.getTopics({ pageSize: 100 })).data;
 
-  const storyEvents = knowledgeStories.flatMap((s) =>
-    (s.unifiedTimeline || []).map((e: any) => ({
-      ...e,
-      source: s.raw.title,
-      sourceSlug: `/story/${s.raw.slug}`,
-      category: 'story',
-    }))
-  );
+  const storyEvents = buildPublicStoryTimelineEvents(allStories);
 
   const timelineEvents = allTimelines.flatMap((t) =>
     t.events.map((e) => ({

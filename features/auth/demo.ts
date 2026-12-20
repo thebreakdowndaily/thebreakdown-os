@@ -8,7 +8,12 @@ export function isDemoMode(): boolean {
     process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
   );
   const noSupabase = !process.env.NEXT_PUBLIC_SUPABASE_URL || !hasPublicKey;
-  return noSupabase && process.env.NODE_ENV !== 'production';
+  return (
+    noSupabase &&
+    process.env.NODE_ENV === 'development' &&
+    !process.env.VERCEL_ENV &&
+    process.env.APP_ENV !== 'staging'
+  );
 }
 
 export const DEMO_USER = {

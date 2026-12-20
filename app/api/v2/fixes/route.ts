@@ -1,6 +1,9 @@
 import type { NextRequest } from 'next/server';
 import { db, list, created, serverError } from '@/lib/api-v2';
 import { invalidateTaxonomyCacheBestEffort } from '@/lib/cache/revalidation';
+import { requireApiPermission } from '@/features/auth/require-role';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { withSupabaseBreaker } from '@/lib/resilience/db-circuit-breaker';
 
 export async function GET(request: NextRequest) {
   try {
@@ -10,25 +13,28 @@ export async function GET(request: NextRequest) {
     const search = searchParams.get('search') || '';
     const status = searchParams.get('status') || '';
 
-    let query = db().from('fixes').select('*', { count: 'exact' });
-    if (search) query = query.or(`title.ilike.%${search}%,problem.ilike.%${search}%`);
-    if (status) query = query.eq('status', status);
+    const { data, count } = await withSupabaseBreaker(async () => {
+      let query = db().from('fixes').select('*', { count: 'exact' });
+      if (search) query = query.or(`title.ilike.%${search}%,problem.ilike.%${search}%`);
+      if (status) query = query.eq('status', status);
 
-    const { data, count, error } = await query
-      .order('created_at', { ascending: false })
-      .range((page - 1) * pageSize, page * pageSize - 1);
+      const res = await query
+        .order('created_at', { ascending: false })
+        .range((page - 1) * pageSize, page * pageSize - 1);
 
-    if (error) throw error;
+      if (res.error) throw res.error;
+      return res;
+    });
+
     const response = list(data || [], count || 0, page, pageSize);
-    if (!search && !status) {
-      response.headers.set('Cache-Control', 'public, s-maxage=3600, stale-while-revalidate=86400');
-    }
-    return response;
+    return applyPublicApiCacheHeaders(request, response, { allowPublic: !search && !status });
   } catch (e) { return serverError(e); }
 }
 
 export async function POST(request: NextRequest) {
   try {
+    const auth = await requireApiPermission('story.update', request);
+    if ('response' in auth) return auth.response;
     const body = await request.json();
     const { data, error } = await db().from('fixes').insert(body as import('@/supabase/schema').Database['public']['Tables']['fixes']['Insert']).select().single();
     if (error) throw error;

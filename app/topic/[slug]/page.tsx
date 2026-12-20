@@ -60,8 +60,11 @@ const entityTypeLabel: Record<string, string> = {
 export const revalidate = 3600;
 
 export async function generateStaticParams() {
-  const services = bootstrapServices({ publicOnly: true });
-  return (await services.topics.getTopics({ pageSize: 100 })).data.map((t) => ({ slug: t.slug }));
+  const { safeBuildStaticParams } = await import('@/lib/isr/static-params');
+  return safeBuildStaticParams('/topic/[slug]', async () => {
+    const services = bootstrapServices({ publicOnly: true });
+    return (await services.topics.getTopics({ pageSize: 100 })).data.map((t) => ({ slug: t.slug }));
+  });
 }
 
 export async function generateMetadata({ params }: { params: Promise<{ slug: string }> }): Promise<Metadata> {

@@ -8,7 +8,14 @@ export interface StoryService {
   getStoryBySlug(slug: string): Promise<Story | undefined>;
   /** Explicit detail contract: retrieves full story payload for single-story views. */
   getStoryDetailBySlug(slug: string): Promise<Story | undefined>;
-  saveStory(story: Story, options?: { publicationToken?: string }): Promise<Story>;
+  saveStory(
+    story: Story,
+    options?: {
+      publicationToken?: string;
+      expectedVersion?: number;
+      expectedContentFingerprint?: string;
+    },
+  ): Promise<Story>;
   saveStoryOCC?(story: Story, expectedVersion: number, options?: { publicationToken?: string }): Promise<Story>;
   deleteStory(id: string): Promise<void>;
   publishStory(id: string): Promise<Story | undefined>;
@@ -19,6 +26,10 @@ export interface StoryService {
   getPublicStories(params?: APIListParams): Promise<APIResponse<Story[]>>;
   /** Explicit public summary contract: excludes heavy JSONB fields. */
   getPublicStorySummaries(params?: APIListParams): Promise<APIResponse<StorySummary[]>>;
+  /** Public timeline-only projection: fetches STORY_SUMMARY_COLUMNS + timeline, excluding blocks/claims/sources/charts/faq. */
+  getPublicStoryTimelines?(
+    params?: APIListParams,
+  ): Promise<APIResponse<Array<StorySummary & Pick<Story, 'timeline'>>>>;
   /** Optional optimized read: returns public story summaries linked by explicit topic/story references only. */
   getPublicStoriesForTopic?(
     topic: Pick<Topic, 'id' | 'slug' | 'storyIds' | 'featuredStoryIds'>,

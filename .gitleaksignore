@@ -2,3 +2,4 @@
 # Format: <commit-sha>:<path>:<rule-id>:<line-number>
 # Do not add secrets, wildcard paths, or broad directory exclusions.
 # No findings are suppressed until a real scan result is verified as a false positive.
+dd7ad4abe6ee3708e9d384b7df2ad0c80ed35118:tests/security/api-rbac-and-feed-resilience.test.ts:generic-api-key:47

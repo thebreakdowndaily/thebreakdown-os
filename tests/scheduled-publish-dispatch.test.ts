@@ -1,7 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { NextRequest } from 'next/server';
 import { GET as publishDuePreflight } from '../app/api/editorial/publish-due/preflight/route';
-import { publishDueStories } from '../services/editorial/schedule-cf';
+import { publishDueStories, resetSchedulerCircuitBreaker } from '../services/editorial/schedule-cf';
 import scheduledWorker from '../workers/scheduled-publish/index';
 
 const APP_URL = 'https://thebreakdown.in';
@@ -24,6 +24,7 @@ const validResult = {
 };
 
 afterEach(() => {
+  resetSchedulerCircuitBreaker();
   vi.unstubAllGlobals();
   vi.restoreAllMocks();
   if (ORIGINAL_CRON_SECRET === undefined) {

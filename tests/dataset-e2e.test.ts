@@ -1,7 +1,12 @@
 import { NextRequest } from 'next/server';
 import { bootstrapServices } from '../lib/bootstrap';
 import { getServices } from '../services/registry';
+import { createApiKey } from '../features/auth/api-keys/service';
 import type { Dataset, APIResponse } from '../types/canonical';
+
+if (!process.env.NODE_ENV) {
+  (process.env as Record<string, string>).NODE_ENV = 'test';
+}
 
 async function runTests() {
   let passed = 0;
@@ -37,6 +42,17 @@ async function runTests() {
 
   // Bootstrap services with seed datasets
   await bootstrapServices();
+
+  const { raw_key: ownerApiKey } = await createApiKey({
+    owner_id: 'dataset-e2e-owner',
+    name: 'dataset-e2e-write-key',
+    role: 'owner',
+  });
+  const { raw_key: guestApiKey } = await createApiKey({
+    owner_id: 'dataset-e2e-guest',
+    name: 'dataset-e2e-guest-key',
+    role: 'reader',
+  });
 
   // ── GET /api/v1/datasets ──────────────────────────────────────────────
   try {
@@ -112,7 +128,7 @@ async function runTests() {
     failed++;
   }
 
-  // ── POST /api/v1/datasets ──────────────────────────────────────────────
+  // ── POST /api/v1/datasets (RBAC: rejects unauthenticated / guest, allows owner) ──
   try {
     const { POST } = await import('../app/api/v1/datasets/route');
     const newDataset = {
@@ -128,9 +144,24 @@ async function runTests() {
       tags: ['e2e', 'test'],
       metrics: [{ id: 'm1', name: 'metric_one', label: 'Metric One', description: '', dataType: 'number', unit: '', decimalPlaces: 0, isPrimary: true }],
     } as Partial<Dataset>;
-    const req = new NextRequest('http://localhost:3000/api/v1/datasets', {
+
+    const unauthRes = await POST(new NextRequest('http://localhost:3000/api/v1/datasets', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(newDataset),
+    }));
+    assert(unauthRes.status === 401, 'POST /api/v1/datasets rejects unauthenticated request with 401');
+
+    const guestRes = await POST(new NextRequest('http://localhost:3000/api/v1/datasets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': guestApiKey },
+      body: JSON.stringify(newDataset),
+    }));
+    assert(guestRes.status === 403, 'POST /api/v1/datasets rejects guest API key with 403');
+
+    const req = new NextRequest('http://localhost:3000/api/v1/datasets', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-api-key': ownerApiKey },
       body: JSON.stringify(newDataset),
     });
     const res = await POST(req);
@@ -149,7 +180,7 @@ async function runTests() {
     const { PUT } = await import('../app/api/v1/datasets/[slug]/route');
     const req = new NextRequest('http://localhost:3000/api/v1/datasets/gdp-growth', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': ownerApiKey },
       body: JSON.stringify({ title: 'Updated GDP Growth Title' }),
     });
     const res = await PUT(req, { params: Promise.resolve({ slug: 'gdp-growth' }) });
@@ -167,7 +198,7 @@ async function runTests() {
     const { PUT } = await import('../app/api/v1/datasets/[slug]/route');
     const req = new NextRequest('http://localhost:3000/api/v1/datasets/nonexistent', {
       method: 'PUT',
-      headers: { 'Content-Type': 'application/json' },
+      headers: { 'Content-Type': 'application/json', 'x-api-key': ownerApiKey },
       body: JSON.stringify({ title: 'Nope' }),
     });
     const res = await PUT(req, { params: Promise.resolve({ slug: 'nonexistent' }) });
@@ -181,7 +212,19 @@ async function runTests() {
   // ── DELETE /api/v1/datasets/{slug} ─────────────────────────────────────
   try {
     const { DELETE } = await import('../app/api/v1/datasets/[slug]/route');
-    const req = new NextRequest('http://localhost:3000/api/v1/datasets/e2e-test', { method: 'DELETE' });
+    const guestDelRes = await DELETE(
+      new NextRequest('http://localhost:3000/api/v1/datasets/e2e-test', {
+        method: 'DELETE',
+        headers: { 'x-api-key': guestApiKey },
+      }),
+      { params: Promise.resolve({ slug: 'e2e-test' }) },
+    );
+    assert(guestDelRes.status === 403, 'DELETE /api/v1/datasets/{slug} rejects guest API key with 403');
+
+    const req = new NextRequest('http://localhost:3000/api/v1/datasets/e2e-test', {
+      method: 'DELETE',
+      headers: { 'x-api-key': ownerApiKey },
+    });
     const res = await DELETE(req, { params: Promise.resolve({ slug: 'e2e-test' }) });
     const parsed = await parseResponse(res);
     assert(parsed.status === 200, 'DELETE /api/v1/datasets/e2e-test returns 200');
@@ -199,7 +242,10 @@ async function runTests() {
   // ── DELETE /api/v1/datasets/{slug} — 404 ───────────────────────────────
   try {
     const { DELETE } = await import('../app/api/v1/datasets/[slug]/route');
-    const req = new NextRequest('http://localhost:3000/api/v1/datasets/nonexistent', { method: 'DELETE' });
+    const req = new NextRequest('http://localhost:3000/api/v1/datasets/nonexistent', {
+      method: 'DELETE',
+      headers: { 'x-api-key': ownerApiKey },
+    });
     const res = await DELETE(req, { params: Promise.resolve({ slug: 'nonexistent' }) });
     const parsed = await parseResponse(res);
     assert(parsed.status === 404, 'DELETE /api/v1/datasets/nonexistent returns 404');

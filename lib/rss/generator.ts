@@ -15,6 +15,7 @@
  */
 
 import { bootstrapServices } from '@/lib/bootstrap';
+import { serverError } from '@/lib/api-v2';
 import type { Story, StorySummary } from '@/types/canonical';
 
 export const RSS_CANONICAL_FEED_URL = 'https://thebreakdown.in/rss';
@@ -150,19 +151,23 @@ export async function generateAuthoritativeRssResponse(options: {
   contentType?: string;
   cacheControl?: string;
 } = {}): Promise<Response> {
-  const services = bootstrapServices({ publicOnly: true });
-  const response = await services.stories.getPublicStorySummaries({ pageSize: 100 });
-  const stories = response?.data || [];
+  try {
+    const services = bootstrapServices({ publicOnly: true });
+    const response = await services.stories.getPublicStorySummaries({ pageSize: 100 });
+    const stories = response?.data || [];
 
-  const xml = buildRssXml(stories, {
-    selfUrl: options.selfUrl || RSS_CANONICAL_FEED_URL,
-  });
+    const xml = buildRssXml(stories, {
+      selfUrl: options.selfUrl || RSS_CANONICAL_FEED_URL,
+    });
 
-  return new Response(xml, {
-    status: 200,
-    headers: {
-      'Content-Type': options.contentType || 'application/rss+xml; charset=utf-8',
-      'Cache-Control': options.cacheControl || 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400',
-    },
-  });
+    return new Response(xml, {
+      status: 200,
+      headers: {
+        'Content-Type': options.contentType || 'application/rss+xml; charset=utf-8',
+        'Cache-Control': options.cacheControl || 'public, max-age=3600, s-maxage=3600, stale-while-revalidate=86400',
+      },
+    });
+  } catch (error) {
+    return serverError(error);
+  }
 }

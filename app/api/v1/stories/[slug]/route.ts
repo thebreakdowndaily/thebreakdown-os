@@ -5,22 +5,29 @@ import { syncStory, deleteStory } from '@/lib/data-sync';
 import { requireApiPermission } from '@/features/auth/require-role';
 import { can } from '@/features/auth/policy';
 import { evaluatePublicationContract, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
+import { applyPublicApiCacheHeaders } from '@/lib/infrastructure/cache-policy';
+import { serverError } from '@/lib/api-v2';
 
 const repo = RepositoryFactory.getStoryRepository();
 
 export async function GET(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
-  const { slug } = await context.params;
-  const story = await repo.getPublicStoryBySlug(slug);
+  try {
+    const { slug } = await context.params;
+    const story = await repo.getPublicStoryBySlug(slug);
 
-  if (!story) {
-    return NextResponse.json({ error: `Story not found: ${slug}`, status: 404 }, { status: 404 });
+    if (!story) {
+      return NextResponse.json({ error: `Story not found: ${slug}`, status: 404 }, { status: 404 });
+    }
+
+    const res: APIResponse<Story> = { data: story };
+    const response = NextResponse.json(res);
+    return applyPublicApiCacheHeaders(request, response);
+  } catch (e) {
+    return serverError(e);
   }
-
-  const res: APIResponse<Story> = { data: story };
-  return NextResponse.json(res);
 }
 
 export async function PUT(

@@ -8,7 +8,7 @@ export default async function CMSPage() {
   const services = await bootstrapServices();
   const stats = await buildCMSDashboard(services);
   
-  const allStoriesRes = await services.stories.getStories({ pageSize: 100 });
+  const allStoriesRes = await services.stories.getStorySummaries({ pageSize: 100 });
   const stories = allStoriesRes.data;
 
   return (

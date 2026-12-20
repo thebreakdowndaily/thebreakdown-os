@@ -40,7 +40,9 @@ jobs:
         run: npm run test:security
 
       - name: Database Migration Safety Gate
-        run: npm run test:migration
+        run: |
+          npm run test:migration
+          npm run test:migration-reconciliation
 
       - name: Master Architectural & Operational Test Suite
         run: |

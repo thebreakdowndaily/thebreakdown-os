@@ -30,12 +30,56 @@ export const PUBLIC_UNINDEXED_HEADER: HeaderMap = {
   ...SECURITY_HEADERS,
 };
 
+export const PRIVATE_NO_STORE_HEADER = 'private, no-cache, no-store, must-revalidate';
+
 /** Header policy for authenticated editorial & research surfaces */
 export const AUTHENTICATED_HEADER_POLICY: HeaderMap = {
-  'Cache-Control': 'private, no-cache, no-store, must-revalidate',
+  'Cache-Control': PRIVATE_NO_STORE_HEADER,
   'X-Robots-Tag': 'noindex, nofollow',
+  Vary: 'Cookie, Authorization, x-api-key',
   ...SECURITY_HEADERS,
 };
+
+/**
+ * Returns true if the incoming request carries credentials (`Authorization`,
+ * `x-api-key`, or ANY `Cookie` header) that must never share a public CDN cache entry.
+ */
+export function requestHasCredentials(request: Request): boolean {
+  const authHeader = request.headers.get('authorization');
+  if (authHeader && authHeader.trim().length > 0) {
+    return true;
+  }
+  const apiKeyHeader = request.headers.get('x-api-key');
+  if (apiKeyHeader && apiKeyHeader.trim().length > 0) {
+    return true;
+  }
+  const cookieHeader = request.headers.get('cookie');
+  return Boolean(cookieHeader && cookieHeader.trim().length > 0);
+}
+
+/**
+ * Applies public CDN cache headers ONLY when the request is unauthenticated/anonymous
+ * and NOT carrying search/filter bypasses where excluded; forces `private, no-store`
+ * whenever credentials/cookies are present to prevent shared-cache leakage.
+ */
+export function applyPublicApiCacheHeaders<T extends { headers: Headers }>(
+  request: Request,
+  response: T,
+  options: { sMaxAge?: number; staleWhileRevalidate?: number; allowPublic?: boolean } = {},
+): T {
+  const allowPublic = options.allowPublic ?? true;
+  if (!allowPublic || requestHasCredentials(request)) {
+    response.headers.set('Cache-Control', PRIVATE_NO_STORE_HEADER);
+    response.headers.set('Vary', 'Cookie, Authorization, x-api-key');
+    return response;
+  }
+
+  const sMaxAge = options.sMaxAge ?? 3600;
+  const swr = options.staleWhileRevalidate ?? 86400;
+  response.headers.set('Cache-Control', `public, s-maxage=${sMaxAge}, stale-while-revalidate=${swr}`);
+  response.headers.set('Vary', 'Accept-Encoding');
+  return response;
+}
 
 /** Apply header dictionary to a Next.js / Web Response */
 export function applyHeaders(headers: Headers, policy: HeaderMap): Headers {

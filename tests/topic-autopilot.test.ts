@@ -11,6 +11,9 @@ import {
   SupabaseTopicAutopilotStore,
   approveAndPublishAutopilotRun,
   cancelAutopilotRun,
+  createTopicAutopilotStore,
+  dispatchDurableOutboxEffects,
+  recoverPendingAutopilotOutbox,
   runTopicAutopilot,
   type TopicAutopilotStore,
 } from '@/services/editorial/topic-autopilot';
@@ -22,7 +25,9 @@ import { MemoryStoryService } from '@/services/repositories/memory/story';
 import { FixtureAdapter } from '@/services/intelligence/research/adapters/fixture';
 import { ResearchIntelligenceCore } from '@/services/intelligence/research/core';
 import { createResearchStateRepository } from '@/services/intelligence/research/persistence';
-import { createValidGoldStandardAudit } from '@/lib/editorial/gold-standard-review';
+import { createValidGoldStandardAudit, type ReviewPhaseId } from '@/lib/editorial/gold-standard-review';
+import { buildPassingChecklistResponses, type ReviewerProfileType } from '@/lib/editorial/gsr-governance';
+import { GsrLedgerService, InMemoryGsrLedgerRepository } from '@/services/editorial/gsr-ledger.service';
 import { evaluatePublicationContractAsync } from '@/lib/editorial/canonical-publication';
 import type { Principal } from '@/features/auth/principal';
 
@@ -899,13 +904,14 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         getByIdempotencyKey: baseStoreA.getByIdempotencyKey.bind(baseStoreA),
         getAuditEvents: baseStoreA.getAuditEvents.bind(baseStoreA),
         claimOrCreateRun: baseStoreA.claimOrCreateRun.bind(baseStoreA),
+        claimPublishRun: baseStoreA.claimPublishRun.bind(baseStoreA),
         getOutboxEffects: baseStoreA.getOutboxEffects.bind(baseStoreA),
         claimOutboxEffects: baseStoreA.claimOutboxEffects.bind(baseStoreA),
         completeOutboxEffect: baseStoreA.completeOutboxEffect.bind(baseStoreA),
         failOutboxEffect: baseStoreA.failOutboxEffect.bind(baseStoreA),
-        transitionRun: async (id, ver, patch, ev, outbox) => {
+        transitionRun: async (id, ver, patch, ev, outbox, opts) => {
           if (patch.stage === 'failed') throw new Error('HARD_PROCESS_EXIT');
-          return baseStoreA.transitionRun(id, ver, patch, ev, outbox);
+          return baseStoreA.transitionRun(id, ver, patch, ev, outbox, opts);
         },
       };
       await expect(
@@ -917,8 +923,14 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
       expect(stuckA?.stage).toBe('publishing');
       expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
 
+      // Active unexpired 'publishing' lease must reject immediate competing takeover
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, { vault: mockVault }),
+      ).rejects.toThrow(ConcurrentAutopilotTransitionError);
+
       let effectsA = 0;
       const recoveredA = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, restartedA, {
+        now: new Date(Date.now() + 65_000),
         vault: mockVault,
         dispatchEffect: () => { effectsA++; },
       });
@@ -945,9 +957,9 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         claimOutboxEffects: baseStoreB.claimOutboxEffects.bind(baseStoreB),
         completeOutboxEffect: baseStoreB.completeOutboxEffect.bind(baseStoreB),
         failOutboxEffect: baseStoreB.failOutboxEffect.bind(baseStoreB),
-        transitionRun: async (id, ver, patch, ev, outbox) => {
+        transitionRun: async (id, ver, patch, ev, outbox, opts) => {
           if (patch.stage === 'published') throw new Error('HARD_KILL_AFTER_SAVE_STORY');
-          return baseStoreB.transitionRun(id, ver, patch, ev, outbox);
+          return baseStoreB.transitionRun(id, ver, patch, ev, outbox, opts);
         },
       };
       await expect(
@@ -1028,13 +1040,13 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
         claimOutboxEffects: baseStoreD.claimOutboxEffects.bind(baseStoreD),
         failOutboxEffect: baseStoreD.failOutboxEffect.bind(baseStoreD),
         transitionRun: baseStoreD.transitionRun.bind(baseStoreD),
-        completeOutboxEffect: async (effectId, completedAt) => {
+        completeOutboxEffect: async (effectId, completedAt, fencing) => {
           const box = await baseStoreD.getOutboxEffects(run.id);
           const target = box.find((e) => e.id === effectId);
           if (target?.effectType === 'isr_revalidate_paths') {
             throw new Error('HARD_KILL_BEFORE_SECOND_EFFECT_COMPLETE');
           }
-          return baseStoreD.completeOutboxEffect(effectId, completedAt);
+          return baseStoreD.completeOutboxEffect(effectId, completedAt, fencing);
         },
       };
       await expect(
@@ -1283,5 +1295,793 @@ describe('Issue #156: Durable topic-to-publication autopilot', () => {
     const denyRes = await cancelAutopilotRun(pubRun.id, EDITOR_PRINCIPAL, store);
     expect(denyRes.cancelled).toBe(false);
     expect(denyRes.httpStatus).toBe(409);
+  });
+
+  describe('fail-closed outbox lease fencing', () => {
+    async function seedOutboxEntry(
+      store: TopicAutopilotStore,
+      runId: string,
+      nowIso: string,
+    ) {
+      await store.claimOrCreateRun(
+        {
+          id: runId,
+          idempotencyKey: `idem-${runId}`,
+          topic: 'Fencing Test Topic',
+          storyType: 'standard',
+          category: 'economy',
+          requestedBy: EDITOR_PRINCIPAL.userId,
+          stage: 'publishing',
+          version: 1,
+          attempts: 1,
+          storyId: `story-${runId}`,
+          sourcesCount: 0,
+          claimsCount: 0,
+          contradictionsCount: 0,
+          createdAt: nowIso,
+          updatedAt: nowIso,
+        },
+        {
+          runId,
+          eventType: 'autopilot.publishing_claimed',
+          actorId: EDITOR_PRINCIPAL.userId,
+          fromStage: 'intake',
+          toStage: 'publishing',
+          createdAt: nowIso,
+        },
+      );
+      await store.transitionRun(
+        runId,
+        1,
+        { stage: 'published', publishedAt: nowIso },
+        {
+          runId,
+          eventType: 'autopilot.published',
+          actorId: EDITOR_PRINCIPAL.userId,
+          fromStage: 'publishing',
+          toStage: 'published',
+          createdAt: nowIso,
+        },
+        [
+          {
+            storyId: `story-${runId}`,
+            effectType: 'event_bus_story_published',
+            effectKey: `autopilot:${runId}:event_bus_story_published`,
+            payload: { storyId: `story-${runId}` },
+          },
+        ],
+      );
+    }
+
+    for (const storeKind of ['memory', 'file'] as const) {
+      it(`enforces fail-closed completeOutboxEffect & failOutboxEffect fencing for ${storeKind} store`, async () => {
+        const tmpFile =
+          storeKind === 'file'
+            ? path.join(os.tmpdir(), `tbos-fence-${Date.now()}-${Math.random()}.json`)
+            : null;
+        const makeStore = () =>
+          tmpFile ? new FileTopicAutopilotStore(tmpFile) : new InMemoryTopicAutopilotStore();
+
+        try {
+          const store = makeStore();
+          const t0 = new Date('2026-12-16T10:00:00.000Z');
+          const tWithinLease = new Date('2026-12-16T10:00:10.000Z');
+          const tExpired = new Date('2026-12-16T10:02:00.000Z');
+
+          // 3. Supplied token rejected when stored entry lacks a lease token (e.g. legacy pending/un-leased row)
+          const runNoTokenId = `run-notoken-${storeKind}`;
+          await seedOutboxEntry(store, runNoTokenId, t0.toISOString());
+          const [unclaimedEntry] = await store.getOutboxEffects(runNoTokenId);
+          expect(unclaimedEntry.leaseToken).toBeUndefined();
+          await expect(
+            store.completeOutboxEffect(unclaimedEntry.id, tWithinLease, { leaseToken: 'forged-token' }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(unclaimedEntry.id, 'stale error', tWithinLease, { leaseToken: 'forged-token' }),
+          ).resolves.toBeUndefined();
+          const unchangedUnclaimed = await store.getOutboxEffects(runNoTokenId);
+          expect(unchangedUnclaimed[0]).toEqual(unclaimedEntry);
+
+          // For file store, also verify a legacy status='claimed' persisted row lacking leaseToken fails closed
+          if (tmpFile) {
+            const raw = JSON.parse(fs.readFileSync(tmpFile, 'utf8'));
+            const legacyTarget = raw.outbox.find((e: { id: string }) => e.id === unclaimedEntry.id);
+            legacyTarget.status = 'claimed';
+            legacyTarget.leaseExpiresAt = new Date('2026-12-16T10:05:00.000Z').toISOString();
+            delete legacyTarget.leaseToken;
+            fs.writeFileSync(tmpFile, JSON.stringify(raw, null, 2), 'utf8');
+
+            await expect(
+              store.completeOutboxEffect(unclaimedEntry.id, tWithinLease, { leaseToken: 'forged-token' }),
+            ).resolves.toBeUndefined();
+            await expect(
+              store.failOutboxEffect(unclaimedEntry.id, 'err', tWithinLease, { leaseToken: 'forged-token' }),
+            ).resolves.toBeUndefined();
+            const afterLegacyAttempt = (await store.getOutboxEffects(runNoTokenId)).find(
+              (e) => e.id === unclaimedEntry.id,
+            );
+            expect(afterLegacyAttempt?.status).toBe('claimed');
+            expect(afterLegacyAttempt?.leaseToken).toBeUndefined();
+          }
+
+          // Claim entry with active 60s lease -> test rejections without mutation
+          const runFenceId = `run-fence-${storeKind}`;
+          await seedOutboxEntry(store, runFenceId, t0.toISOString());
+          const [claimed1] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: t0 });
+          const snapshotBeforeRejects = (await store.getOutboxEffects(runFenceId))[0];
+
+          // 4. Missing token in fencing context rejected (omitted, undefined, empty, whitespace)
+          for (const badFencing of [undefined, {}, { leaseToken: '' }, { leaseToken: '   ' }]) {
+            await expect(
+              store.completeOutboxEffect(claimed1.id, tWithinLease, badFencing),
+            ).resolves.toBeUndefined();
+            await expect(
+              store.failOutboxEffect(claimed1.id, 'err', tWithinLease, badFencing),
+            ).resolves.toBeUndefined();
+          }
+
+          // 2. Incorrect token rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: 'wrong-token',
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: 'wrong-token',
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 5. Incorrect expectedAttempts rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts + 1,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts + 1,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 6. Incorrect expectedGeneration rejected
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: (claimed1.claimGeneration ?? 1) + 1,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tWithinLease, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: (claimed1.claimGeneration ?? 1) + 1,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 7. Expired lease rejected even with matching token/attempts/generation
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tExpired, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'err', tExpired, {
+              leaseToken: claimed1.leaseToken,
+              expectedAttempts: claimed1.attempts,
+              expectedGeneration: claimed1.claimGeneration,
+            }),
+          ).resolves.toBeUndefined();
+
+          // 9. Verify every rejected operation left stored entry untouched
+          expect((await store.getOutboxEffects(runFenceId))[0]).toEqual(snapshotBeforeRejects);
+
+          // 8. Reclaim after expiry issues new token & generation; stale worker still cannot mutate entry
+          const [claimed2] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: tExpired });
+          expect(claimed2.leaseToken).not.toBe(claimed1.leaseToken);
+          expect(claimed2.claimGeneration).toBe(2);
+          const reclaimedSnapshot = (await store.getOutboxEffects(runFenceId))[0];
+
+          const tSecondLeaseValid = new Date('2026-12-16T10:02:10.000Z');
+          await expect(
+            store.completeOutboxEffect(claimed1.id, tSecondLeaseValid, {
+              leaseToken: claimed1.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+          await expect(
+            store.failOutboxEffect(claimed1.id, 'stale worker fail', tSecondLeaseValid, {
+              leaseToken: claimed1.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+          expect((await store.getOutboxEffects(runFenceId))[0]).toEqual(reclaimedSnapshot);
+
+          // 1. Correct fail with matching fencing succeeds; re-claim then complete with matching fencing succeeds
+          const failedRes = await store.failOutboxEffect(claimed2.id, 'transient failure', tSecondLeaseValid, {
+            leaseToken: claimed2.leaseToken,
+            expectedAttempts: claimed2.attempts,
+            expectedGeneration: claimed2.claimGeneration,
+          });
+          expect(failedRes?.status).toBe('failed');
+          expect(failedRes?.leaseToken).toBeUndefined();
+
+          // Completed/failed entry cannot be completed with old token
+          await expect(
+            store.completeOutboxEffect(claimed2.id, tSecondLeaseValid, {
+              leaseToken: claimed2.leaseToken,
+            }),
+          ).resolves.toBeUndefined();
+
+          const tThirdClaim = new Date('2026-12-16T10:02:20.000Z');
+          const [claimed3] = await store.claimOutboxEffects(runFenceId, { leaseSeconds: 60, now: tThirdClaim });
+          const completedRes = await store.completeOutboxEffect(claimed3.id, new Date('2026-12-16T10:02:25.000Z'), {
+            leaseToken: claimed3.leaseToken,
+            expectedAttempts: claimed3.attempts,
+            expectedGeneration: claimed3.claimGeneration,
+          });
+          expect(completedRes?.status).toBe('completed');
+          expect(completedRes?.leaseToken).toBeUndefined();
+          expect((await store.getById(runFenceId))?.postEffectsCompletedAt).toBeDefined();
+        } finally {
+          if (tmpFile && fs.existsSync(tmpFile)) fs.unlinkSync(tmpFile);
+        }
+      });
+    }
+
+    it('maps SupabaseTopicAutopilotStore RPC fencing arguments accurately and fails closed when leaseToken is missing', async () => {
+      const rpcCalls: Array<{ fn: string; args: Record<string, unknown> }> = [];
+      let mockRpcData: Record<string, unknown> | null = {
+        id: 'eff-1',
+        run_id: 'run-1',
+        story_id: 'story-1',
+        effect_type: 'event_bus_story_published',
+        effect_key: 'k-1',
+        payload: {},
+        status: 'completed',
+        attempts: 1,
+        max_attempts: 5,
+        lease_expires_at: null,
+        lease_token: null,
+        claim_generation: 2,
+        last_error: null,
+        completed_at: '2026-12-16T10:00:05.000Z',
+        created_at: '2026-12-16T10:00:00.000Z',
+        updated_at: '2026-12-16T10:00:05.000Z',
+      };
+      const fakeClient = {
+        schema: (schemaName: string) => {
+          expect(schemaName).toBe('newsroom');
+          return {
+            rpc: async (fn: string, args: Record<string, unknown>) => {
+              rpcCalls.push({ fn, args });
+              return { data: mockRpcData, error: null };
+            },
+          };
+        },
+      };
+      const supaStore = new SupabaseTopicAutopilotStore(fakeClient as never);
+
+      // Missing/empty leaseToken fails closed locally without calling RPC
+      expect(await supaStore.completeOutboxEffect('eff-1')).toBeUndefined();
+      expect(await supaStore.completeOutboxEffect('eff-1', new Date(), { leaseToken: '  ' })).toBeUndefined();
+      expect(await supaStore.failOutboxEffect('eff-1', 'boom')).toBeUndefined();
+      expect(await supaStore.failOutboxEffect('eff-1', 'boom', new Date(), { leaseToken: '' })).toBeUndefined();
+      expect(rpcCalls).toHaveLength(0);
+
+      // Valid fencing forwards exact RPC parameters
+      const ts = new Date('2026-12-16T10:00:05.000Z');
+      const completed = await supaStore.completeOutboxEffect('eff-1', ts, {
+        leaseToken: 'lease-uuid-123',
+        expectedAttempts: 2,
+        expectedGeneration: 3,
+      });
+      expect(completed?.status).toBe('completed');
+      expect(completed?.claimGeneration).toBe(2);
+      expect(rpcCalls[0]).toEqual({
+        fn: 'fn_autopilot_complete_outbox_effect',
+        args: {
+          p_effect_id: 'eff-1',
+          p_lease_token: 'lease-uuid-123',
+          p_completed_at: '2026-12-16T10:00:05.000Z',
+          p_expected_attempts: 2,
+          p_expected_generation: 3,
+        },
+      });
+
+      const failed = await supaStore.failOutboxEffect('eff-1', 'timeout', ts, {
+        leaseToken: 'lease-uuid-123',
+        expectedAttempts: 2,
+        expectedGeneration: 3,
+      });
+      expect(failed).toBeDefined();
+      expect(rpcCalls[1]).toEqual({
+        fn: 'fn_autopilot_fail_outbox_effect',
+        args: {
+          p_effect_id: 'eff-1',
+          p_lease_token: 'lease-uuid-123',
+          p_error: 'timeout',
+          p_now: '2026-12-16T10:00:05.000Z',
+          p_expected_attempts: 2,
+          p_expected_generation: 3,
+        },
+      });
+
+      // RPC returning null (fencing rejected by DB) maps to undefined
+      mockRpcData = null;
+      await expect(
+        supaStore.completeOutboxEffect('eff-1', ts, { leaseToken: 'stale-token' }),
+      ).resolves.toBeUndefined();
+      await expect(
+        supaStore.failOutboxEffect('eff-1', 'err', ts, { leaseToken: 'stale-token' }),
+      ).resolves.toBeUndefined();
+    });
+
+    it('rejects stale worker completion in dispatchDurableOutboxEffects and recoverPendingAutopilotOutbox without counting success', async () => {
+      const store = new InMemoryTopicAutopilotStore();
+      const storyRepo = new MemoryStoryService();
+      const t0 = new Date('2026-12-16T10:00:00.000Z');
+      const runId = 'run-stale-dispatch';
+
+      await storyRepo.saveStory({
+        id: `story-${runId}`,
+        title: 'Stale Dispatch Check',
+        slug: 'stale-dispatch-check',
+        headline: 'Stale Dispatch Check',
+        summary: 'Summary',
+        heroImage: '/images/stories/test.webp',
+        author: 'editor-1',
+        category: 'economy',
+        status: 'review',
+        publicationStatus: 'draft',
+        storyType: 'standard',
+        evidenceScore: 80,
+        readingTime: 2,
+        publishedAt: '',
+        createdAt: t0.toISOString(),
+        updatedAt: t0.toISOString(),
+        tags: ['economy'],
+        blocks: [{ id: 'b1', type: 'paragraph', data: { text: 'Body' } }],
+        sources: [],
+        claims: [],
+        timeline: [],
+        faq: [],
+        charts: [],
+        relatedStoryIds: [],
+        relatedEntityIds: [],
+        relatedTopicIds: [],
+      });
+      await seedOutboxEntry(store, runId, t0.toISOString());
+
+      // Case A: recoverPendingAutopilotOutbox rejects stale completion when lease expires/reclaimed mid-dispatch
+      const summary = await recoverPendingAutopilotOutbox(storyRepo, store, {
+        leaseSeconds: 60,
+        now: t0,
+        dispatchEffect: async () => {
+          // Simulate a second worker reclaiming after lease expiry while worker 1 was stalled
+          await store.claimOutboxEffects(runId, {
+            leaseSeconds: 60,
+            now: new Date(t0.getTime() + 120_000),
+          });
+        },
+      });
+      expect(summary.claimed).toBe(1);
+      expect(summary.completed).toBe(0);
+      expect(summary.failed).toBe(0);
+      expect(summary.deadLettered).toBe(0);
+      expect(summary.staleRejected).toBe(1);
+
+      // Case B: dispatchDurableOutboxEffects throws when its completion is rejected by a stolen/expired lease
+      const runObj = (await store.getById(runId))!;
+      const storyObj = (await storyRepo.getStory(`story-${runId}`))!;
+      await expect(
+        dispatchDurableOutboxEffects(runObj, storyObj, EDITOR_PRINCIPAL, store, undefined, {
+          leaseSeconds: 60,
+          now: new Date(t0.getTime() + 300_000),
+          dispatchEffect: async () => {
+            await store.claimOutboxEffects(runId, {
+              leaseSeconds: 60,
+              now: new Date(t0.getTime() + 420_000),
+            });
+          },
+        }),
+      ).rejects.toThrow('completion rejected due to stale or expired lease');
+    });
+  });
+
+  describe('Third-Pass Fencing & End-to-End Phase 6 Pipeline', () => {
+    it('prevents stale paused worker from overwriting story or run after lease expiry takeover', async () => {
+      const store = new InMemoryTopicAutopilotStore();
+      const storyRepo = new MemoryStoryService();
+      ResearchIntelligenceCore.resetInstance();
+      const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+      const t0 = new Date('2026-12-18T10:00:00.000Z');
+
+      const run = await runTopicAutopilot({
+        topic: 'Reserve Bank Liquidity Framework Review',
+        storyType: 'briefing',
+        category: 'economy',
+        requestedBy: 'reporter-fence-1',
+        heroImage: '/images/stories/rbi-liquidity.webp',
+        heroImageAlt: 'Reserve Bank liquidity chart',
+        adapters: [new FixtureAdapter()],
+        researchCore: core,
+        storyRepo,
+        store,
+        now: t0,
+      });
+
+      const story = (await storyRepo.getStory(run.storyId!))!;
+      const readyStory = {
+        ...story,
+        summary: 'Verified Reserve Bank liquidity framework briefing.',
+        heroImage: '/images/stories/rbi-liquidity.webp',
+        heroImageAlt: 'Reserve Bank liquidity chart',
+        author: 'reporter-fence-1',
+        readingTime: 2,
+        blocks: [{ id: 'b1', type: 'paragraph' as const, data: { text: 'Verified briefing narrative.' } }],
+        sources: [
+          {
+            id: 's1',
+            title: 'RBI Official Circular',
+            url: 'https://rbi.org.in/circular',
+            accessedAt: t0.toISOString(),
+            tier: 1 as const,
+            publisher: 'RBI',
+            sourceType: 'official' as const,
+          },
+        ],
+        claims: [
+          {
+            id: 'c1',
+            claim: 'Repo facility remains unchanged.',
+            data: '6.50% repo rate',
+            source: 'RBI',
+            sourceUrl: 'https://rbi.org.in/circular',
+            archiveId: 'arch-fence-1',
+            isLegacy: false,
+            tier: 1 as const,
+            confidence: 95,
+            status: 'verified' as const,
+            sourceId: 's1',
+          },
+        ],
+      };
+      const readyAudit = createValidGoldStandardAudit(readyStory);
+      await storyRepo.saveStory({
+        ...readyStory,
+        goldStandardAudit: readyAudit,
+        contentFingerprint: readyAudit.contentFingerprint,
+      });
+
+      const mockVault = {
+        getArtifactMetadata: async (id: string) => ({
+          id,
+          byteLength: 1024,
+          preservationState: 'preserved' as const,
+          retentionState: 'verified' as const,
+        }),
+        verifyCryptographicIntegrity: async () => true,
+      } as never;
+
+      let signalWorkerAPaused!: () => void;
+      const workerAPaused = new Promise<void>((r) => { signalWorkerAPaused = r; });
+      let releaseWorkerA!: () => void;
+      const allowWorkerAResume = new Promise<void>((r) => { releaseWorkerA = r; });
+
+      let workerASaveAttempts = 0;
+      const pausingRepo = {
+        getStory: storyRepo.getStory.bind(storyRepo),
+        saveStory: async (...args: Parameters<MemoryStoryService['saveStory']>) => {
+          workerASaveAttempts += 1;
+          signalWorkerAPaused();
+          await allowWorkerAResume;
+          return storyRepo.saveStory(...args);
+        },
+      } as unknown as MemoryStoryService;
+
+      // Worker A acquires claim with 30s lease and pauses right before saveStory()
+      const workerAPromise = approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, pausingRepo, store, {
+        now: t0,
+        leaseSeconds: 30,
+        vault: mockVault,
+      });
+      await workerAPaused;
+
+      // Worker B arriving while lease is still active (t0 + 10s) MUST be rejected
+      await expect(
+        approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+          now: new Date(t0.getTime() + 10_000),
+          leaseSeconds: 60,
+          vault: mockVault,
+        }),
+      ).rejects.toThrow(ConcurrentAutopilotTransitionError);
+
+      // After lease expiry (t0 + 45s), Worker B takes over and publishes cleanly
+      const workerBResult = await approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, store, {
+        now: new Date(t0.getTime() + 45_000),
+        leaseSeconds: 60,
+        vault: mockVault,
+        dispatchEffect: () => {},
+      });
+      expect(workerBResult.decision.allowed).toBe(true);
+      expect(workerBResult.run.stage).toBe('published');
+      expect((await storyRepo.getStory(run.storyId!))?.status).toBe('published');
+
+      // Now release stalled Worker A -> must reject cleanly without corrupting published run or story
+      releaseWorkerA();
+      await expect(workerAPromise).rejects.toThrow(ConcurrentAutopilotTransitionError);
+      expect(workerASaveAttempts).toBe(1);
+      expect((await store.getById(run.id))?.stage).toBe('published');
+      expect((await store.getById(run.id))?.publishedAt).toBe(workerBResult.run.publishedAt);
+    });
+
+    it('runs end-to-end autopilot -> automatic Phase 6 evidence -> human GSR quorum -> verification -> publication', async () => {
+      const prevProvider = process.env.DATA_PROVIDER;
+      try {
+        const store = new InMemoryTopicAutopilotStore();
+        const storyRepo = new MemoryStoryService();
+        const gsrRepo = new InMemoryGsrLedgerRepository();
+        const gsrLedger = new GsrLedgerService(gsrRepo);
+        ResearchIntelligenceCore.resetInstance();
+        const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+
+        const run = await runTopicAutopilot({
+          topic: 'India-US trade tariffs',
+          storyType: 'briefing',
+          category: 'economy',
+          requestedBy: 'reporter-e2e',
+          heroImage: '/images/stories/india-us-trade.webp',
+          heroImageAlt: 'India US trade briefing chart',
+          adapters: [new FixtureAdapter()],
+          researchCore: core,
+          storyRepo,
+          store,
+          gsrRepo,
+          gsrActorUserId: 'editor-phase6-runner',
+        });
+
+        expect(run.stage).toBe('awaiting_human_approval');
+        expect(run.version).toBe(4);
+        const compiledStory = (await storyRepo.getStory(run.storyId!))!;
+        expect(compiledStory.sources.length).toBe(run.sourcesCount);
+        expect(compiledStory.claims.length).toBe(run.claimsCount);
+
+        // Verify automatic server-side Phase 6 evidence was recorded cleanly against run v4 + story v1
+        const autoP6Bundle = await gsrRepo.getPhase6MachineEvidenceBundle(
+          compiledStory.id,
+          '',
+          compiledStory.version ?? 1,
+        );
+        expect(autoP6Bundle.evidence?.jobRunId).toBe(run.id);
+        expect(autoP6Bundle.evidence?.productionRunVersion).toBe(4);
+        expect(autoP6Bundle.evidence?.executionSource).toBe('server_machine_execution');
+
+        // Curate compiled claims to verified archival references and re-run Phase 6 producer
+        const vaultBackedStory = {
+          ...compiledStory,
+          sources: compiledStory.sources.map((s) => ({
+            ...s,
+            tier: 1 as const,
+            sourceType: 'official' as const,
+          })),
+          claims: compiledStory.claims.map((c, idx) => ({
+            ...c,
+            status: 'verified' as const,
+            archiveId: `arch-e2e-${idx}`,
+            isLegacy: false,
+            data: c.claim,
+          })),
+        };
+        const savedStory = await storyRepo.saveStory(vaultBackedStory);
+        gsrRepo.setStoryVersion(savedStory.id, savedStory.version ?? 1);
+        gsrRepo.setStoryContentRevision(savedStory.id, savedStory.contentRevision ?? 1);
+
+        const gsrAdminPrincipal: Principal = {
+          userId: 'me-admin-e2e-1',
+          email: 'managing-editor@thebreakdown.in',
+          name: 'Managing Editor Admin',
+          role: 'managing_editor',
+          isSuperAdmin: false,
+          status: 'active',
+          organizationId: null,
+        };
+        const mePrincipal: Principal = {
+          userId: 'eic-e2e-1',
+          email: 'eic@thebreakdown.in',
+          name: 'Editor in Chief',
+          role: 'owner',
+          isSuperAdmin: true,
+          status: 'active',
+          organizationId: null,
+        };
+        const p6Evidence = await gsrLedger.recordPhase6MachineEvidence(mePrincipal, savedStory, {
+          jobRunId: run.id,
+        });
+        expect(p6Evidence.passed).toBe(true);
+        expect(p6Evidence.productionRunVersion).toBe(4);
+
+        // Attempting publication BEFORE human GSR approvals fails closed under DATA_PROVIDER=supabase
+        process.env.DATA_PROVIDER = 'supabase';
+        const mockVault = {
+          getArtifactMetadata: async (id: string) => ({
+            id,
+            byteLength: 1024,
+            preservationState: 'preserved' as const,
+            retentionState: 'verified' as const,
+          }),
+          verifyCryptographicIntegrity: async () => true,
+        } as never;
+
+        const preApprovalAttempt = await approveAndPublishAutopilotRun(run.id, mePrincipal, storyRepo, store, {
+          vault: mockVault,
+          gsrLedger,
+        });
+        expect(preApprovalAttempt.decision.allowed).toBe(false);
+        expect(preApprovalAttempt.run.stage).toBe('blocked');
+
+        // Complete all 7 authenticated human GSR review phases
+        const roster: Array<[ReviewPhaseId, string, ReviewerProfileType, string?]> = [
+          [1, 'exp-e2e-1', 'external_expert', 'Public Finance'],
+          [1, 'exp-e2e-2', 'external_expert', 'Constitutional Law'],
+          [2, 'rdr-e2e-1', 'upsc_aspirant'],
+          [2, 'rdr-e2e-2', 'ma_history_student'],
+          [2, 'rdr-e2e-3', 'journalist'],
+          [2, 'rdr-e2e-4', 'curious_layperson'],
+          [3, 'fc-e2e-1', 'fact_checker'],
+          [4, 'ed-e2e-1', 'editor'],
+          [5, 'vis-e2e-1', 'visual_reviewer'],
+          [6, 'ed-e2e-1', 'editor'],
+          [7, 'eic-e2e-1', 'editor_in_chief'],
+        ];
+        const profileCache = new Map<string, string>();
+        for (const [phaseId, uid, pType, perspective] of roster) {
+          const cacheKey = `${uid}:${pType}`;
+          let profileId = profileCache.get(cacheKey);
+          if (!profileId) {
+            const prof = await gsrLedger.approveOrRegisterProfile(gsrAdminPrincipal, {
+              userId: uid,
+              displayName: uid,
+              profileType: pType,
+              disciplineOrPerspective: perspective,
+            });
+            profileId = prof.id;
+            profileCache.set(cacheKey, profileId);
+          }
+          const assign = await gsrLedger.assignReviewer(gsrAdminPrincipal, savedStory, {
+            phaseId,
+            reviewerProfileId: profileId,
+          });
+          await gsrLedger.submitReviewDecision(
+            {
+              userId: uid,
+              email: `${uid}@thebreakdown.in`,
+              name: uid,
+              role: pType === 'editor_in_chief' ? 'owner' : 'editor',
+              isSuperAdmin: pType === 'editor_in_chief',
+              status: 'active',
+              organizationId: null,
+            },
+            savedStory,
+            {
+              assignmentId: assign.id,
+              decision: 'pass',
+              criteriaResponses: buildPassingChecklistResponses(phaseId),
+              conflictOfInterestDeclared: false,
+            },
+          );
+        }
+
+        const quorumVerification = await gsrLedger.verifyStoryForPublication(savedStory);
+        expect(quorumVerification.violations).toEqual([]);
+        expect(quorumVerification.verified).toBe(true);
+
+        const publishedResult = await approveAndPublishAutopilotRun(
+          preApprovalAttempt.run.id,
+          mePrincipal,
+          storyRepo,
+          store,
+          {
+            vault: mockVault,
+            gsrLedger,
+            dispatchEffect: () => {},
+          },
+        );
+        expect(publishedResult.decision.allowed).toBe(true);
+        expect(publishedResult.run.stage).toBe('published');
+        expect((await storyRepo.getStory(savedStory.id))?.status).toBe('published');
+      } finally {
+        if (prevProvider === undefined) delete process.env.DATA_PROVIDER;
+        else process.env.DATA_PROVIDER = prevProvider;
+      }
+    });
+  });
+
+  describe('Fourth-Pass Production Backend Enforcement', () => {
+    it('rejects memory and file autopilot stores when NODE_ENV=production and refuses to publish without SupabaseTopicAutopilotStore.publishFencedStory()', async () => {
+      const prevNodeEnv = process.env.NODE_ENV;
+      const prevProvider = process.env.AUTOPILOT_STATE_PROVIDER;
+      try {
+        // 1. Setup a ready story + run under test mode first
+        const memStore = new InMemoryTopicAutopilotStore();
+        const filePath = path.join(os.tmpdir(), `tbos-prod-enforce-${Date.now()}.json`);
+        const fileStore = new FileTopicAutopilotStore(filePath);
+        const storyRepo = new MemoryStoryService();
+        ResearchIntelligenceCore.resetInstance();
+        const core = ResearchIntelligenceCore.getInstance(createResearchStateRepository({ provider: 'memory' }));
+        const run = await runTopicAutopilot({
+          topic: 'Production Backend Enforcement Check',
+          storyType: 'briefing',
+          category: 'economy',
+          requestedBy: 'reporter-prod-chk',
+          heroImage: '/images/stories/india-us-steel.webp',
+          heroImageAlt: 'Cargo containers',
+          adapters: [new FixtureAdapter()],
+          researchCore: core,
+          storyRepo,
+          store: memStore,
+        });
+
+        // 2. Flip NODE_ENV to 'production' and verify all non-Supabase stores fail closed
+        (process.env as Record<string, string | undefined>).NODE_ENV = 'production';
+        process.env.AUTOPILOT_STATE_PROVIDER = 'memory';
+        expect(() => createTopicAutopilotStore()).toThrow(AutopilotPersistenceError);
+        process.env.AUTOPILOT_STATE_PROVIDER = 'file';
+        expect(() => createTopicAutopilotStore()).toThrow(AutopilotPersistenceError);
+        expect(() => createTopicAutopilotStore({ provider: 'memory' })).toThrow(AutopilotPersistenceError);
+        expect(() => createTopicAutopilotStore({ provider: 'file', filePath })).toThrow(AutopilotPersistenceError);
+
+        await expect(
+          runTopicAutopilot({
+            topic: 'Should Not Start In Prod With Memory',
+            storyType: 'briefing',
+            category: 'economy',
+            requestedBy: 'reporter-prod-chk',
+            adapters: [new FixtureAdapter()],
+            storyRepo,
+            store: memStore,
+          }),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        // 3. Prove approveAndPublishAutopilotRun refuses memory, file, and custom stores lacking publishFencedStory()
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, memStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, fileStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        const partialSupaStore = Object.assign(
+          Object.create(SupabaseTopicAutopilotStore.prototype),
+          {
+            getById: memStore.getById.bind(memStore),
+            transitionRun: memStore.transitionRun.bind(memStore),
+            publishFencedStory: undefined,
+          },
+        ) as TopicAutopilotStore;
+        await expect(
+          approveAndPublishAutopilotRun(run.id, EDITOR_PRINCIPAL, storyRepo, partialSupaStore),
+        ).rejects.toThrow(AutopilotPersistenceError);
+
+        // Story remains unpublished
+        expect((await storyRepo.getStory(run.storyId!))?.status).toBe('review');
+        expect((await memStore.getById(run.id))?.stage).toBe('awaiting_human_approval');
+
+        if (fs.existsSync(filePath)) fs.unlinkSync(filePath);
+      } finally {
+        (process.env as Record<string, string | undefined>).NODE_ENV = prevNodeEnv;
+        if (prevProvider === undefined) delete process.env.AUTOPILOT_STATE_PROVIDER;
+        else process.env.AUTOPILOT_STATE_PROVIDER = prevProvider;
+      }
+    });
   });
 });

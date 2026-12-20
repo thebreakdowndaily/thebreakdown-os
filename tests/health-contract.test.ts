@@ -147,6 +147,34 @@ describe('Health Contract & Commit Parity Specification', () => {
       const data500 = await res500.json();
       expect(data500.status).toBe('unhealthy');
       expect(data500.subsystems?.persistence).toBe('degraded');
+      expect(data500.diagnostics?.persistence).toBe('unavailable');
+
+      // Test HTTP 402 Quota Restriction -> sanitized 'quota_restricted' detail without leaking keys
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ message: 'exceed_egress_quota' }), {
+          status: 402,
+          headers: { 'content-type': 'application/json' },
+        }),
+      );
+      const req402 = new NextRequest('https://thebreakdown.in/api/health?type=readiness');
+      const res402 = await healthGet(req402);
+      expect(res402.status).toBe(503);
+      const data402 = await res402.json();
+      expect(data402.status).toBe('unhealthy');
+      expect(data402.subsystems?.persistence).toBe('degraded');
+      expect(data402.diagnostics?.persistence).toBe('quota_restricted');
+      expect(data402.diagnostics?.persistenceHttpStatus).toBe(402);
+
+      // Test HTTP 401/403 -> sanitized 'unauthorized' detail
+      global.fetch = vi.fn().mockResolvedValue(
+        new Response('Unauthorized', { status: 401 }),
+      );
+      const req401 = new NextRequest('https://thebreakdown.in/api/health?type=readiness');
+      const res401 = await healthGet(req401);
+      expect(res401.status).toBe(503);
+      const data401 = await res401.json();
+      expect(data401.subsystems?.persistence).toBe('degraded');
+      expect(data401.diagnostics?.persistence).toBe('unauthorized');
     });
 
     it('6. Unverified subsystems are never represented as operational', async () => {

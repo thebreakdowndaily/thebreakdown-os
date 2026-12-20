@@ -67,9 +67,8 @@ function delay(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
-function maskSecret(val?: string): string {
-  if (!val || val.length < 8) return '****';
-  return `${val.substring(0, 4)}...${val.substring(val.length - 4)}`;
+function describeSecretPresence(val?: string): string {
+  return val && val.trim().length > 0 ? 'configured' : 'not configured';
 }
 
 export async function verifyDeployment(opts: VerificationOptions = {}): Promise<{
@@ -95,7 +94,7 @@ export async function verifyDeployment(opts: VerificationOptions = {}): Promise<
   console.log(`Expected Commit: ${expectedCommit ? expectedCommit.substring(0, 7) : 'any'}`);
   console.log(`Commit Parity:   ${checkCommitParity ? 'MANDATORY' : 'OPTIONAL'}`);
   console.log(`Max Retries:     ${maxAttempts} (Interval: ${intervalMs / 1000}s)`);
-  console.log(`Bypass Token:    ${bypassToken ? maskSecret(bypassToken) : 'None'}`);
+  console.log(`Bypass Token:    ${describeSecretPresence(bypassToken)}`);
   console.log('═══════════════════════════════════════════════════════════\n');
 
   const requestHeaders: Record<string, string> = {

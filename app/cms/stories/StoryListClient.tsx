@@ -2,7 +2,7 @@
 
 import { useState } from 'react';
 import Link from 'next/link';
-import type { Story } from '@/types/canonical';
+import type { Story, StorySummary } from '@/types/canonical';
 
 const statusColors: Record<string, string> = { 
   draft: 'var(--color-text-tertiary)', 
@@ -13,7 +13,7 @@ const statusColors: Record<string, string> = {
   updated: 'var(--color-emerald-500)',
 };
 
-export default function StoryListClient({ initialStories }: { initialStories: Story[] }) {
+export default function StoryListClient({ initialStories }: { initialStories: (Story | StorySummary)[] }) {
   const [filter, setFilter] = useState<string>('all');
   const [search, setSearch] = useState('');
   
@@ -52,7 +52,11 @@ export default function StoryListClient({ initialStories }: { initialStories: St
                   <span style={{ width: '6px', height: '6px', borderRadius: '50%', background: statusColors[s.status] || 'var(--color-text-tertiary)', display: 'inline-block' }} />
                   <span style={{ textTransform: 'capitalize' }}>{s.status}</span>
                   <span>·</span>
-                  <span>{s.blocks?.length || 0} blocks</span>
+                  <span>
+                    {'blocks' in s && Array.isArray(s.blocks)
+                      ? `${s.blocks.length} blocks`
+                      : `${s.readingTime || 1}m read`}
+                  </span>
                   <span>·</span>
                   <span>Updated {new Date(s.updatedAt).toLocaleDateString()}</span>
                 </div>

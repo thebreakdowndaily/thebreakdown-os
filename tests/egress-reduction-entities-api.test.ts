@@ -128,7 +128,7 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
       const storiesRes = await getStoriesRoute(new NextRequest('https://thebreakdown.in/api/stories'));
       expect(storiesRes.status).toBe(200);
       expect(storiesRes.headers.get('cache-control')).toBe(
-        'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+        'public, s-maxage=3600, stale-while-revalidate=86400',
       );
       const storiesJson = await storiesRes.json();
       expect(Array.isArray(storiesJson.data)).toBe(true);
@@ -136,7 +136,7 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
       const topicsRes = await getTopicsRoute(new NextRequest('https://thebreakdown.in/api/topics'));
       expect(topicsRes.status).toBe(200);
       expect(topicsRes.headers.get('cache-control')).toBe(
-        'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+        'public, s-maxage=3600, stale-while-revalidate=86400',
       );
       const topicsJson = await topicsRes.json();
       expect(Array.isArray(topicsJson.data)).toBe(true);
@@ -349,7 +349,7 @@ describe('Phase C Egress Reduction — Entity Projections, Pagination & Public A
         const omittedRes = await handler(new NextRequest(baseUrl));
         expect(omittedRes.status, `${label} omitted`).toBe(200);
         expect(omittedRes.headers.get('cache-control')).toBe(
-          'public, max-age=300, s-maxage=300, stale-while-revalidate=3600',
+          'public, s-maxage=3600, stale-while-revalidate=86400',
         );
 
         // Valid positive integers succeed (200)

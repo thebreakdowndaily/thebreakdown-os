@@ -17,6 +17,7 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import path from 'node:path';
 import { createClient, type SupabaseClient } from '@supabase/supabase-js';
+import { resolveServerSupabaseConfig } from '@/supabase/client';
 import type { Claim, Source, Story, StoryBlock, StoryType } from '@/types/canonical';
 import type { PublicationGateResult } from '@/types/editorial-calendar';
 import type { Principal } from '@/features/auth/principal';
@@ -30,6 +31,13 @@ import {
   type CanonicalPublicationDecision,
   type PublicationOptions,
 } from '@/lib/editorial/canonical-publication';
+import { consumePublicationToken } from '@/lib/editorial/publication-token';
+import { computeStoryContentFingerprint } from '@/lib/editorial/content-fingerprint';
+import {
+  InMemoryGsrLedgerRepository,
+  SupabaseGsrLedgerRepository,
+  type GsrLedgerRepository,
+} from './gsr-ledger.service';
 import { eventBus } from '@/lib/events/event-bus';
 
 export type AutopilotStage =
@@ -81,6 +89,8 @@ export interface StoryProductionRun {
   approvedDecision?: 'approved' | 'rejected';
   approvedAt?: string;
   evidenceVersion?: number;
+  publishClaimToken?: string;
+  publishClaimExpiresAt?: string;
   publishedAt?: string;
   postEffectsCompletedAt?: string;
   lastError?: string;
@@ -106,6 +116,57 @@ export type AutopilotOutboxEffectType = 'event_bus_story_published' | 'isr_reval
 
 export type AutopilotOutboxStatus = 'pending' | 'claimed' | 'completed' | 'failed' | 'dead_letter';
 
+export interface OutboxFencingOptions {
+  leaseToken?: string;
+  expectedAttempts?: number;
+  expectedGeneration?: number;
+}
+
+/**
+ * Shared fail-closed lease fencing check matching the PostgreSQL RPC contract:
+ *  - requires non-empty supplied leaseToken
+ *  - requires entry status === 'claimed'
+ *  - requires stored non-empty entry.leaseToken === supplied leaseToken
+ *  - requires valid non-expired leaseExpiresAt > nowMs
+ *  - requires expectedAttempts / expectedGeneration match when supplied
+ */
+function canMutateClaimedOutboxEntry(
+  entry: AutopilotOutboxEntry,
+  fencing: OutboxFencingOptions | undefined,
+  nowMs: number,
+): boolean {
+  const suppliedToken = fencing?.leaseToken;
+  if (typeof suppliedToken !== 'string' || suppliedToken.trim().length === 0) {
+    return false;
+  }
+  if (entry.status !== 'claimed') {
+    return false;
+  }
+  if (typeof entry.leaseToken !== 'string' || entry.leaseToken.trim().length === 0) {
+    return false;
+  }
+  if (entry.leaseToken !== suppliedToken) {
+    return false;
+  }
+  if (!entry.leaseExpiresAt) {
+    return false;
+  }
+  const leaseExpiresMs = Date.parse(entry.leaseExpiresAt);
+  if (!Number.isFinite(leaseExpiresMs) || leaseExpiresMs <= nowMs) {
+    return false;
+  }
+  if (fencing?.expectedAttempts !== undefined && entry.attempts !== fencing.expectedAttempts) {
+    return false;
+  }
+  if (
+    fencing?.expectedGeneration !== undefined &&
+    (entry.claimGeneration ?? 0) !== fencing.expectedGeneration
+  ) {
+    return false;
+  }
+  return true;
+}
+
 export interface AutopilotOutboxEntry {
   id: string;
   runId: string;
@@ -117,6 +178,8 @@ export interface AutopilotOutboxEntry {
   attempts: number;
   maxAttempts: number;
   leaseExpiresAt?: string;
+  leaseToken?: string;
+  claimGeneration?: number;
   lastError?: string;
   completedAt?: string;
   createdAt: string;
@@ -127,6 +190,64 @@ export type AutopilotOutboxEffectInput = Pick<
   AutopilotOutboxEntry,
   'storyId' | 'effectType' | 'effectKey' | 'payload'
 >;
+
+export interface AutopilotTransitionOptions {
+  expectedPublishClaimToken?: string;
+}
+
+export interface ClaimPublishRunParams {
+  runId: string;
+  expectedVersion?: number;
+  leaseSeconds?: number;
+  actorId: string;
+  approvedBy: string;
+  approvedDecision: 'approved' | 'rejected';
+  approvedAt: string;
+  evidenceVersion: number;
+  payload?: Record<string, unknown>;
+  now?: Date;
+}
+
+export type ClaimPublishRunResult =
+  | {
+      claimed: true;
+      claimToken: string;
+      leaseExpiresAt: string;
+      run: StoryProductionRun;
+    }
+  | {
+      claimed: false;
+      reason: string;
+      run?: StoryProductionRun;
+    };
+
+export interface PublishFencedStoryParams {
+  runId: string;
+  expectedRunVersion: number;
+  claimToken: string;
+  storyId: string;
+  expectedStoryVersion: number;
+  contentFingerprint: string;
+  publishedAt: string;
+  updatedBy?: string | null;
+  goldStandardAudit?: unknown;
+  actorId: string;
+  payload?: Record<string, unknown>;
+  outboxEffects: AutopilotOutboxEffectInput[];
+  now?: Date;
+}
+
+export type PublishFencedStoryResult =
+  | {
+      published: true;
+      publishedAt: string;
+      storyVersion: number;
+      run: StoryProductionRun;
+    }
+  | {
+      published: false;
+      reason: string;
+    };
 
 export interface TopicAutopilotStore {
   getById(id: string): Promise<StoryProductionRun | undefined>;
@@ -143,7 +264,10 @@ export interface TopicAutopilotStore {
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
     outboxEffects?: AutopilotOutboxEffectInput[],
+    transitionOptions?: AutopilotTransitionOptions,
   ): Promise<StoryProductionRun>;
+  claimPublishRun?(params: ClaimPublishRunParams): Promise<ClaimPublishRunResult>;
+  publishFencedStory?(params: PublishFencedStoryParams): Promise<PublishFencedStoryResult>;
   getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]>;
   claimOutboxEffects(
     runId: string,
@@ -152,8 +276,17 @@ export interface TopicAutopilotStore {
   claimPendingOutboxBatch?(
     options?: { limit?: number; leaseSeconds?: number; now?: Date },
   ): Promise<AutopilotOutboxEntry[]>;
-  completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined>;
-  failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
+  completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined>;
+  failOutboxEffect(
+    effectId: string,
+    error: string,
+    now?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined>;
   listDeadLetterOutboxEffects?(limit?: number): Promise<AutopilotOutboxEntry[]>;
   requeueOutboxEffect?(effectId: string, actorId: string, now?: Date): Promise<AutopilotOutboxEntry | undefined>;
   recordConsumerReceipt?(
@@ -218,6 +351,7 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
     outboxEffects?: AutopilotOutboxEffectInput[],
+    transitionOptions?: AutopilotTransitionOptions,
   ): Promise<StoryProductionRun> {
     const current = this.runs.get(runId);
     if (!current) {
@@ -226,10 +360,19 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     if (current.version !== expectedVersion) {
       throw new ConcurrentAutopilotTransitionError(runId, expectedVersion);
     }
+    if (
+      transitionOptions?.expectedPublishClaimToken !== undefined &&
+      current.publishClaimToken !== transitionOptions.expectedPublishClaimToken
+    ) {
+      throw new ConcurrentAutopilotTransitionError(runId, expectedVersion);
+    }
     const nextVersion = current.version + 1;
+    const clearClaim =
+      patch.stage !== undefined && patch.stage !== 'publishing' && !('publishClaimToken' in patch);
     const updated: StoryProductionRun = {
       ...current,
       ...patch,
+      ...(clearClaim ? { publishClaimToken: undefined, publishClaimExpiresAt: undefined } : {}),
       id: current.id,
       idempotencyKey: current.idempotencyKey,
       version: nextVersion,
@@ -262,6 +405,65 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return { ...updated };
   }
 
+  async claimPublishRun(params: ClaimPublishRunParams): Promise<ClaimPublishRunResult> {
+    const nowDate = params.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
+    const current = this.runs.get(params.runId);
+    if (!current) return { claimed: false, reason: 'run_not_found' };
+    if (params.expectedVersion !== undefined && current.version !== params.expectedVersion) {
+      return { claimed: false, reason: 'concurrent_run_transition', run: { ...current } };
+    }
+    if (current.stage === 'published') {
+      return { claimed: false, reason: 'already_published', run: { ...current } };
+    }
+    if (current.stage !== 'awaiting_human_approval' && current.stage !== 'blocked' && current.stage !== 'publishing') {
+      return { claimed: false, reason: 'invalid_stage', run: { ...current } };
+    }
+    if (
+      current.stage === 'publishing' &&
+      current.publishClaimToken &&
+      current.publishClaimExpiresAt &&
+      Date.parse(current.publishClaimExpiresAt) > nowMs
+    ) {
+      return { claimed: false, reason: 'active_publish_claim_held', run: { ...current } };
+    }
+
+    const leaseSeconds = Math.max(1, params.leaseSeconds ?? 60);
+    const claimToken = crypto.randomUUID();
+    const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
+    const nextVersion = current.version + 1;
+    const prevStage = current.stage;
+    const updated: StoryProductionRun = {
+      ...current,
+      stage: 'publishing',
+      version: nextVersion,
+      publishClaimToken: claimToken,
+      publishClaimExpiresAt: leaseExpiresAt,
+      approvedBy: params.approvedBy,
+      approvedDecision: params.approvedDecision,
+      approvedAt: params.approvedAt,
+      evidenceVersion: params.evidenceVersion,
+      lastError: undefined,
+      updatedAt: nowIso,
+    };
+    this.runs.set(current.id, updated);
+    const list = this.events.get(current.id) ?? [];
+    list.push({
+      id: crypto.randomUUID(),
+      runId: current.id,
+      eventType: prevStage === 'publishing' ? 'autopilot.publishing_resumed' : 'autopilot.publishing_claimed',
+      actorId: params.actorId,
+      fromStage: prevStage,
+      toStage: 'publishing',
+      runVersion: nextVersion,
+      payload: { ...(params.payload ?? {}), claimTokenIssued: true, leaseExpiresAt },
+      createdAt: nowIso,
+    });
+    this.events.set(current.id, list);
+    return { claimed: true, claimToken, leaseExpiresAt, run: { ...updated } };
+  }
+
   async getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]> {
     return (this.outbox.get(runId) ?? []).map((e) => ({ ...e }));
   }
@@ -282,6 +484,8 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
       if (entry.status === 'pending' || entry.status === 'failed' || expired) {
         entry.status = 'claimed';
         entry.attempts += 1;
+        entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+        entry.leaseToken = crypto.randomUUID();
         entry.leaseExpiresAt = leaseIso;
         entry.updatedAt = nowIso;
         claimed.push({ ...entry });
@@ -290,14 +494,22 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return claimed;
   }
 
-  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
-    const ts = (completedAt ?? new Date()).toISOString();
+  async completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const nowDate = completedAt ?? new Date();
+    const nowMs = nowDate.getTime();
+    const ts = nowDate.toISOString();
     for (const [runId, box] of this.outbox.entries()) {
       const entry = box.find((e) => e.id === effectId);
       if (!entry) continue;
+      if (!canMutateClaimedOutboxEntry(entry, fencing, nowMs)) return undefined;
       entry.status = 'completed';
       entry.completedAt = ts;
       entry.leaseExpiresAt = undefined;
+      entry.leaseToken = undefined;
       entry.lastError = undefined;
       entry.updatedAt = ts;
       if (box.every((e) => e.status === 'completed')) {
@@ -312,14 +524,23 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
     return undefined;
   }
 
-  async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
-    const ts = (now ?? new Date()).toISOString();
+  async failOutboxEffect(
+    effectId: string,
+    error: string,
+    now?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const nowDate = now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const ts = nowDate.toISOString();
     for (const [runId, box] of this.outbox.entries()) {
       const entry = box.find((e) => e.id === effectId);
       if (!entry) continue;
+      if (!canMutateClaimedOutboxEntry(entry, fencing, nowMs)) return undefined;
       entry.status = entry.attempts >= entry.maxAttempts ? 'dead_letter' : 'failed';
       entry.lastError = error;
       entry.leaseExpiresAt = undefined;
+      entry.leaseToken = undefined;
       entry.updatedAt = ts;
       if (entry.status === 'dead_letter') {
         const list = this.events.get(runId) ?? [];
@@ -358,6 +579,8 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
         if (entry.status === 'pending' || entry.status === 'failed' || expired) {
           entry.status = 'claimed';
           entry.attempts += 1;
+          entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+          entry.leaseToken = crypto.randomUUID();
           entry.leaseExpiresAt = leaseIso;
           entry.updatedAt = nowIso;
           claimed.push({ ...entry });
@@ -386,6 +609,7 @@ export class InMemoryTopicAutopilotStore implements TopicAutopilotStore {
       entry.attempts = 0;
       entry.lastError = undefined;
       entry.leaseExpiresAt = undefined;
+      entry.leaseToken = undefined;
       entry.updatedAt = ts;
       const list = this.events.get(runId) ?? [];
       list.push({
@@ -486,6 +710,7 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
     outboxEffects?: AutopilotOutboxEffectInput[],
+    transitionOptions?: AutopilotTransitionOptions,
   ): Promise<StoryProductionRun> {
     const state = this.readState();
     const idx = state.runs.findIndex((r) => r.id === runId);
@@ -494,10 +719,19 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     if (current.version !== expectedVersion) {
       throw new ConcurrentAutopilotTransitionError(runId, expectedVersion);
     }
+    if (
+      transitionOptions?.expectedPublishClaimToken !== undefined &&
+      current.publishClaimToken !== transitionOptions.expectedPublishClaimToken
+    ) {
+      throw new ConcurrentAutopilotTransitionError(runId, expectedVersion);
+    }
     const nextVersion = current.version + 1;
+    const clearClaim =
+      patch.stage !== undefined && patch.stage !== 'publishing' && !('publishClaimToken' in patch);
     const updated: StoryProductionRun = {
       ...current,
       ...patch,
+      ...(clearClaim ? { publishClaimToken: undefined, publishClaimExpiresAt: undefined } : {}),
       id: current.id,
       idempotencyKey: current.idempotencyKey,
       version: nextVersion,
@@ -527,6 +761,66 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     return { ...updated };
   }
 
+  async claimPublishRun(params: ClaimPublishRunParams): Promise<ClaimPublishRunResult> {
+    const state = this.readState();
+    const nowDate = params.now ?? new Date();
+    const nowMs = nowDate.getTime();
+    const nowIso = nowDate.toISOString();
+    const idx = state.runs.findIndex((r) => r.id === params.runId);
+    if (idx < 0) return { claimed: false, reason: 'run_not_found' };
+    const current = state.runs[idx];
+    if (params.expectedVersion !== undefined && current.version !== params.expectedVersion) {
+      return { claimed: false, reason: 'concurrent_run_transition', run: { ...current } };
+    }
+    if (current.stage === 'published') {
+      return { claimed: false, reason: 'already_published', run: { ...current } };
+    }
+    if (current.stage !== 'awaiting_human_approval' && current.stage !== 'blocked' && current.stage !== 'publishing') {
+      return { claimed: false, reason: 'invalid_stage', run: { ...current } };
+    }
+    if (
+      current.stage === 'publishing' &&
+      current.publishClaimToken &&
+      current.publishClaimExpiresAt &&
+      Date.parse(current.publishClaimExpiresAt) > nowMs
+    ) {
+      return { claimed: false, reason: 'active_publish_claim_held', run: { ...current } };
+    }
+
+    const leaseSeconds = Math.max(1, params.leaseSeconds ?? 60);
+    const claimToken = crypto.randomUUID();
+    const leaseExpiresAt = new Date(nowMs + leaseSeconds * 1000).toISOString();
+    const nextVersion = current.version + 1;
+    const prevStage = current.stage;
+    const updated: StoryProductionRun = {
+      ...current,
+      stage: 'publishing',
+      version: nextVersion,
+      publishClaimToken: claimToken,
+      publishClaimExpiresAt: leaseExpiresAt,
+      approvedBy: params.approvedBy,
+      approvedDecision: params.approvedDecision,
+      approvedAt: params.approvedAt,
+      evidenceVersion: params.evidenceVersion,
+      lastError: undefined,
+      updatedAt: nowIso,
+    };
+    state.runs[idx] = updated;
+    state.events.push({
+      id: crypto.randomUUID(),
+      runId: current.id,
+      eventType: prevStage === 'publishing' ? 'autopilot.publishing_resumed' : 'autopilot.publishing_claimed',
+      actorId: params.actorId,
+      fromStage: prevStage,
+      toStage: 'publishing',
+      runVersion: nextVersion,
+      payload: { ...(params.payload ?? {}), claimTokenIssued: true, leaseExpiresAt },
+      createdAt: nowIso,
+    });
+    this.writeState(state);
+    return { claimed: true, claimToken, leaseExpiresAt, run: { ...updated } };
+  }
+
   async getOutboxEffects(runId: string): Promise<AutopilotOutboxEntry[]> {
     return this.readState().outbox.filter((e) => e.runId === runId);
   }
@@ -547,6 +841,8 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
       if (entry.status === 'pending' || entry.status === 'failed' || expired) {
         entry.status = 'claimed';
         entry.attempts += 1;
+        entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+        entry.leaseToken = crypto.randomUUID();
         entry.leaseExpiresAt = leaseIso;
         entry.updatedAt = nowIso;
         claimed.push({ ...entry });
@@ -556,14 +852,22 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     return claimed;
   }
 
-  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
     const state = this.readState();
     const entry = state.outbox.find((e) => e.id === effectId);
     if (!entry) return undefined;
-    const ts = (completedAt ?? new Date()).toISOString();
+    const nowDate = completedAt ?? new Date();
+    const nowMs = nowDate.getTime();
+    if (!canMutateClaimedOutboxEntry(entry, fencing, nowMs)) return undefined;
+    const ts = nowDate.toISOString();
     entry.status = 'completed';
     entry.completedAt = ts;
     entry.leaseExpiresAt = undefined;
+    entry.leaseToken = undefined;
     entry.lastError = undefined;
     entry.updatedAt = ts;
     const runBox = state.outbox.filter((e) => e.runId === entry.runId);
@@ -578,14 +882,23 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
     return { ...entry };
   }
 
-  async failOutboxEffect(effectId: string, error: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async failOutboxEffect(
+    effectId: string,
+    error: string,
+    now?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
     const state = this.readState();
     const entry = state.outbox.find((e) => e.id === effectId);
     if (!entry) return undefined;
-    const ts = (now ?? new Date()).toISOString();
+    const nowDate = now ?? new Date();
+    const nowMs = nowDate.getTime();
+    if (!canMutateClaimedOutboxEntry(entry, fencing, nowMs)) return undefined;
+    const ts = nowDate.toISOString();
     entry.status = entry.attempts >= entry.maxAttempts ? 'dead_letter' : 'failed';
     entry.lastError = error;
     entry.leaseExpiresAt = undefined;
+    entry.leaseToken = undefined;
     entry.updatedAt = ts;
     if (entry.status === 'dead_letter') {
       const run = state.runs.find((r) => r.id === entry.runId);
@@ -622,6 +935,8 @@ export class FileTopicAutopilotStore implements TopicAutopilotStore {
       if (entry.status === 'pending' || entry.status === 'failed' || expired) {
         entry.status = 'claimed';
         entry.attempts += 1;
+        entry.claimGeneration = (entry.claimGeneration ?? 0) + 1;
+        entry.leaseToken = crypto.randomUUID();
         entry.leaseExpiresAt = leaseIso;
         entry.updatedAt = nowIso;
         claimed.push({ ...entry });
@@ -711,6 +1026,8 @@ interface DbRunRow {
   approved_decision: 'approved' | 'rejected' | null;
   approved_at: string | null;
   evidence_version: number | null;
+  publish_claim_token: string | null;
+  publish_claim_expires_at: string | null;
   published_at: string | null;
   post_effects_completed_at: string | null;
   last_error: string | null;
@@ -741,6 +1058,8 @@ function rowToRun(row: DbRunRow): StoryProductionRun {
     approvedDecision: row.approved_decision ?? undefined,
     approvedAt: row.approved_at ?? undefined,
     evidenceVersion: row.evidence_version ?? undefined,
+    publishClaimToken: row.publish_claim_token ?? undefined,
+    publishClaimExpiresAt: row.publish_claim_expires_at ?? undefined,
     publishedAt: row.published_at ?? undefined,
     postEffectsCompletedAt: row.post_effects_completed_at ?? undefined,
     lastError: row.last_error ?? undefined,
@@ -758,14 +1077,20 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       this.client = client;
       return;
     }
-    const url = process.env.NEXT_PUBLIC_SUPABASE_URL || process.env.SUPABASE_URL;
-    const key = process.env.SUPABASE_SERVICE_ROLE_KEY;
-    if (!url || !key) {
+    let resolved: ReturnType<typeof resolveServerSupabaseConfig>;
+    try {
+      resolved = resolveServerSupabaseConfig();
+    } catch (err) {
+      throw new AutopilotPersistenceError(
+        err instanceof Error ? err.message : 'Supabase autopilot store configuration error.',
+      );
+    }
+    if (resolved.isMockFallback) {
       throw new AutopilotPersistenceError(
         'Supabase autopilot store requires NEXT_PUBLIC_SUPABASE_URL and SUPABASE_SERVICE_ROLE_KEY.',
       );
     }
-    this.client = createClient(url, key, { auth: { persistSession: false } });
+    this.client = createClient(resolved.url, resolved.serviceRoleKey, { auth: { persistSession: false } });
   }
 
   async getById(id: string): Promise<StoryProductionRun | undefined> {
@@ -864,6 +1189,7 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     patch: Partial<StoryProductionRun>,
     auditEvent: Omit<AutopilotAuditEvent, 'id' | 'runVersion'>,
     outboxEffects?: AutopilotOutboxEffectInput[],
+    transitionOptions?: AutopilotTransitionOptions,
   ): Promise<StoryProductionRun> {
     const updateRow: Record<string, unknown> = {
       updated_at: patch.updatedAt ?? new Date().toISOString(),
@@ -882,9 +1208,14 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     if (patch.approvedDecision !== undefined) updateRow.approved_decision = patch.approvedDecision;
     if (patch.approvedAt !== undefined) updateRow.approved_at = patch.approvedAt;
     if (patch.evidenceVersion !== undefined) updateRow.evidence_version = patch.evidenceVersion;
+    if (patch.publishClaimToken !== undefined) updateRow.publish_claim_token = patch.publishClaimToken;
+    if (patch.publishClaimExpiresAt !== undefined) updateRow.publish_claim_expires_at = patch.publishClaimExpiresAt;
     if (patch.publishedAt !== undefined) updateRow.published_at = patch.publishedAt;
     if (patch.postEffectsCompletedAt !== undefined) updateRow.post_effects_completed_at = patch.postEffectsCompletedAt;
     if ('lastError' in patch) updateRow.last_error = patch.lastError ?? null;
+    if (transitionOptions?.expectedPublishClaimToken !== undefined) {
+      updateRow.expected_publish_claim_token = transitionOptions.expectedPublishClaimToken;
+    }
 
     const { data, error } = await this.client
       .schema('newsroom')
@@ -918,6 +1249,102 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     return rowToRun(data as DbRunRow);
   }
 
+  async claimPublishRun(params: ClaimPublishRunParams): Promise<ClaimPublishRunResult> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_claim_publish_run', {
+        p_run_id: params.runId,
+        p_expected_version: params.expectedVersion ?? null,
+        p_claim_token: null,
+        p_lease_seconds: params.leaseSeconds ?? 60,
+        p_actor_id: params.actorId,
+        p_approved_by: params.approvedBy,
+        p_approved_decision: params.approvedDecision,
+        p_approved_at: params.approvedAt,
+        p_evidence_version: params.evidenceVersion,
+        p_payload: params.payload ?? {},
+        p_now: params.now ? params.now.toISOString() : null,
+      });
+
+    if (error || !data) {
+      throw new AutopilotPersistenceError(`claimPublishRun failed: ${error?.message ?? 'empty response'}`);
+    }
+
+    const res = data as {
+      claimed?: boolean;
+      reason?: string;
+      claim_token?: string;
+      lease_expires_at?: string;
+      run?: DbRunRow;
+    };
+
+    if (!res.claimed || !res.claim_token || !res.run) {
+      return {
+        claimed: false,
+        reason: res.reason ?? 'claim_rejected',
+        run: res.run ? rowToRun(res.run) : undefined,
+      };
+    }
+
+    return {
+      claimed: true,
+      claimToken: res.claim_token,
+      leaseExpiresAt: res.lease_expires_at ?? new Date(Date.now() + 60_000).toISOString(),
+      run: rowToRun(res.run),
+    };
+  }
+
+  async publishFencedStory(params: PublishFencedStoryParams): Promise<PublishFencedStoryResult> {
+    const { data, error } = await this.client
+      .schema('newsroom')
+      .rpc('fn_autopilot_publish_story_fenced', {
+        p_run_id: params.runId,
+        p_expected_run_version: params.expectedRunVersion,
+        p_claim_token: params.claimToken,
+        p_story_id: params.storyId,
+        p_expected_story_version: params.expectedStoryVersion,
+        p_content_fingerprint: params.contentFingerprint,
+        p_published_at: params.publishedAt,
+        p_updated_by: params.updatedBy ?? null,
+        p_gold_standard_audit: params.goldStandardAudit ?? null,
+        p_actor_id: params.actorId,
+        p_payload: params.payload ?? {},
+        p_outbox_effects: params.outboxEffects.map((e) => ({
+          story_id: e.storyId,
+          effect_type: e.effectType,
+          effect_key: e.effectKey,
+          payload: e.payload,
+        })),
+        p_now: params.now ? params.now.toISOString() : null,
+      });
+
+    if (error || !data) {
+      throw new AutopilotPersistenceError(`publishFencedStory failed: ${error?.message ?? 'empty response'}`);
+    }
+
+    const res = data as {
+      published?: boolean;
+      reason?: string;
+      published_at?: string;
+      story_version?: number;
+      run?: DbRunRow;
+    };
+
+    if (!res.published || !res.run) {
+      return {
+        published: false,
+        reason: res.reason ?? 'publish_rejected',
+      };
+    }
+
+    return {
+      published: true,
+      publishedAt: res.published_at ?? params.publishedAt,
+      storyVersion: Number(res.story_version ?? params.expectedStoryVersion + 1),
+      run: rowToRun(res.run),
+    };
+  }
+
   private mapOutboxRow(r: any): AutopilotOutboxEntry {
     return {
       id: r.id,
@@ -930,6 +1357,8 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
       attempts: r.attempts,
       maxAttempts: r.max_attempts,
       leaseExpiresAt: r.lease_expires_at ?? undefined,
+      leaseToken: r.lease_token ?? undefined,
+      claimGeneration: r.claim_generation !== undefined && r.claim_generation !== null ? Number(r.claim_generation) : undefined,
       lastError: r.last_error ?? undefined,
       completedAt: r.completed_at ?? undefined,
       createdAt: r.created_at,
@@ -963,24 +1392,47 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
     return (Array.isArray(data) ? data : []).map((r: any) => this.mapOutboxRow(r));
   }
 
-  async completeOutboxEffect(effectId: string, completedAt?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async completeOutboxEffect(
+    effectId: string,
+    completedAt?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const suppliedToken = fencing?.leaseToken;
+    if (typeof suppliedToken !== 'string' || suppliedToken.trim().length === 0) {
+      return undefined;
+    }
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_complete_outbox_effect', {
         p_effect_id: effectId,
+        p_lease_token: suppliedToken,
         p_completed_at: (completedAt ?? new Date()).toISOString(),
+        p_expected_attempts: fencing?.expectedAttempts ?? null,
+        p_expected_generation: fencing?.expectedGeneration ?? null,
       });
     if (error) throw new AutopilotPersistenceError(`completeOutboxEffect failed: ${error.message}`);
     return data ? this.mapOutboxRow(data) : undefined;
   }
 
-  async failOutboxEffect(effectId: string, errMsg: string, now?: Date): Promise<AutopilotOutboxEntry | undefined> {
+  async failOutboxEffect(
+    effectId: string,
+    errMsg: string,
+    now?: Date,
+    fencing?: OutboxFencingOptions,
+  ): Promise<AutopilotOutboxEntry | undefined> {
+    const suppliedToken = fencing?.leaseToken;
+    if (typeof suppliedToken !== 'string' || suppliedToken.trim().length === 0) {
+      return undefined;
+    }
     const { data, error } = await this.client
       .schema('newsroom')
       .rpc('fn_autopilot_fail_outbox_effect', {
         p_effect_id: effectId,
+        p_lease_token: suppliedToken,
         p_error: errMsg,
         p_now: (now ?? new Date()).toISOString(),
+        p_expected_attempts: fencing?.expectedAttempts ?? null,
+        p_expected_generation: fencing?.expectedGeneration ?? null,
       });
     if (error) throw new AutopilotPersistenceError(`failOutboxEffect failed: ${error.message}`);
     return data ? this.mapOutboxRow(data) : undefined;
@@ -1047,10 +1499,17 @@ export function createTopicAutopilotStore(options?: {
   provider?: 'supabase' | 'memory' | 'file';
   filePath?: string;
 }): TopicAutopilotStore {
+  const isProduction = process.env.NODE_ENV === 'production';
   const provider =
     options?.provider ??
     (process.env.AUTOPILOT_STATE_PROVIDER as 'supabase' | 'memory' | 'file' | undefined) ??
-    (process.env.NODE_ENV === 'production' ? 'supabase' : 'memory');
+    (isProduction ? 'supabase' : 'memory');
+
+  if (isProduction && provider !== 'supabase') {
+    throw new AutopilotPersistenceError(
+      `Production autopilot requires AUTOPILOT_STATE_PROVIDER='supabase'; '${provider}' backend is prohibited in production.`,
+    );
+  }
 
   if (provider === 'supabase') return new SupabaseTopicAutopilotStore();
   if (provider === 'file') {
@@ -1072,6 +1531,9 @@ export interface RunTopicAutopilotInput {
   researchCore?: ResearchIntelligenceCore;
   storyRepo: StoryService;
   store: TopicAutopilotStore;
+  gsrRepo?: GsrLedgerRepository;
+  recordPhase6Evidence?: boolean;
+  gsrActorUserId?: string;
   resume?: boolean;
   now?: Date;
 }
@@ -1105,6 +1567,12 @@ function slugifyTopic(topic: string): string {
 export async function runTopicAutopilot(
   input: RunTopicAutopilotInput,
 ): Promise<StoryProductionRun> {
+  if (process.env.NODE_ENV === 'production' && !(input.store instanceof SupabaseTopicAutopilotStore)) {
+    throw new AutopilotPersistenceError(
+      'Production autopilot requires SupabaseTopicAutopilotStore; non-Supabase stores are prohibited in production.',
+    );
+  }
+
   const topic = input.topic.trim();
   if (!topic) {
     throw new Error('Topic is required for autopilot run.');
@@ -1301,7 +1769,9 @@ export async function runTopicAutopilot(
       })),
     ];
 
-    const storyId = run.storyId ?? `story-${run.id}`;
+    const storyId =
+      run.storyId ??
+      (input.store instanceof SupabaseTopicAutopilotStore ? crypto.randomUUID() : `story-${run.id}`);
     const storySlug = run.storySlug ?? `${slugifyTopic(topic)}-${run.id.slice(-6)}`;
     const draftStory: Story = {
       id: storyId,
@@ -1339,7 +1809,7 @@ export async function runTopicAutopilot(
             : undefined,
     };
 
-    await input.storyRepo.saveStory(draftStory);
+    const savedDraft = await input.storyRepo.saveStory(draftStory);
 
     run = await input.store.transitionRun(
       run.id,
@@ -1350,8 +1820,8 @@ export async function runTopicAutopilot(
         researchRunId: researchRun.id,
         storyId,
         storySlug,
-        sourcesCount: sources.length,
-        claimsCount: claims.length,
+        sourcesCount: canonicalSources.length,
+        claimsCount: canonicalClaims.length,
         contradictionsCount: contradictions.length,
       },
       {
@@ -1367,7 +1837,7 @@ export async function runTopicAutopilot(
 
     const gateResult: PublicationGateResult = validateStoryForPublication(
       { storyId, triggeredBy: 'manual' },
-      draftStory,
+      savedDraft,
       now,
     );
 
@@ -1392,6 +1862,41 @@ export async function runTopicAutopilot(
         createdAt: new Date().toISOString(),
       },
     );
+
+    // Execute and bind server-side Phase 6 knowledge-density evidence AFTER transitioning
+    // to 'awaiting_human_approval' so `productionRunVersion` matches the stable pre-approval run version.
+    const shouldProducePhase6 =
+      input.recordPhase6Evidence !== false &&
+      (Boolean(input.gsrRepo) ||
+        input.store instanceof SupabaseTopicAutopilotStore ||
+        process.env.DATA_PROVIDER === 'supabase');
+    if (shouldProducePhase6) {
+      const gsrRepo = input.gsrRepo ?? new SupabaseGsrLedgerRepository();
+      if (gsrRepo instanceof InMemoryGsrLedgerRepository) {
+        gsrRepo.upsertProductionRun({
+          id: run.id,
+          storyId: savedDraft.id,
+          version: run.version,
+          stage: run.stage,
+          sourcesCount: run.sourcesCount,
+          claimsCount: run.claimsCount,
+          createdAt: run.createdAt,
+          updatedAt: run.updatedAt,
+        });
+        gsrRepo.setStoryVersion(savedDraft.id, savedDraft.version ?? 1);
+        gsrRepo.setStoryContentRevision(savedDraft.id, savedDraft.contentRevision ?? 1);
+      }
+      if (!gsrRepo.recordServerPhase6MachineEvidence) {
+        throw new AutopilotPersistenceError(
+          'Phase 6 machine evidence repository does not support server-side recording.',
+        );
+      }
+      await gsrRepo.recordServerPhase6MachineEvidence({
+        story: savedDraft,
+        jobRunId: run.id,
+        recordedByUserId: input.gsrActorUserId ?? input.requestedBy,
+      });
+    }
 
     return run;
   } catch (err) {
@@ -1513,6 +2018,11 @@ export async function dispatchDurableOutboxEffects(
   });
 
   for (const effect of claimed) {
+    const fencing: OutboxFencingOptions = {
+      leaseToken: effect.leaseToken,
+      expectedAttempts: effect.attempts,
+      expectedGeneration: effect.claimGeneration,
+    };
     try {
       if (options.dispatchEffect) {
         await options.dispatchEffect(effect, story, principal, gateResult);
@@ -1521,10 +2031,15 @@ export async function dispatchDurableOutboxEffects(
       } else {
         await defaultDispatchOutboxEffect(effect, story, principal, gateResult);
       }
-      await store.completeOutboxEffect(effect.id);
+      const completed = await store.completeOutboxEffect(effect.id, options.now, fencing);
+      if (!completed) {
+        throw new AutopilotPersistenceError(
+          `Outbox effect '${effect.effectType}' completion rejected due to stale or expired lease.`,
+        );
+      }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      await store.failOutboxEffect(effect.id, reason);
+      await store.failOutboxEffect(effect.id, reason, options.now, fencing);
       throw new AutopilotPersistenceError(`Outbox effect '${effect.effectType}' failed: ${reason}`);
     }
   }
@@ -1538,6 +2053,7 @@ export interface OutboxRecoverySummary {
   completed: number;
   failed: number;
   deadLettered: number;
+  staleRejected: number;
 }
 
 /**
@@ -1568,8 +2084,14 @@ export async function recoverPendingAutopilotOutbox(
   let completed = 0;
   let failed = 0;
   let deadLettered = 0;
+  let staleRejected = 0;
 
   for (const effect of claimed) {
+    const fencing: OutboxFencingOptions = {
+      leaseToken: effect.leaseToken,
+      expectedAttempts: effect.attempts,
+      expectedGeneration: effect.claimGeneration,
+    };
     try {
       const story = await storyRepo.getStory(effect.storyId);
       if (!story) {
@@ -1577,8 +2099,10 @@ export async function recoverPendingAutopilotOutbox(
           effect.id,
           `Story '${effect.storyId}' not found for outbox recovery.`,
           options.now,
+          fencing,
         );
-        if (res?.status === 'dead_letter') deadLettered++;
+        if (!res) staleRejected++;
+        else if (res.status === 'dead_letter') deadLettered++;
         else failed++;
         continue;
       }
@@ -1598,12 +2122,17 @@ export async function recoverPendingAutopilotOutbox(
       } else {
         await defaultDispatchOutboxEffect(effect, story, systemPrincipal, undefined);
       }
-      await store.completeOutboxEffect(effect.id, options.now);
-      completed++;
+      const completedRes = await store.completeOutboxEffect(effect.id, options.now, fencing);
+      if (completedRes) {
+        completed++;
+      } else {
+        staleRejected++;
+      }
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
-      const res = await store.failOutboxEffect(effect.id, reason, options.now);
-      if (res?.status === 'dead_letter') deadLettered++;
+      const res = await store.failOutboxEffect(effect.id, reason, options.now, fencing);
+      if (!res) staleRejected++;
+      else if (res.status === 'dead_letter') deadLettered++;
       else failed++;
     }
   }
@@ -1613,6 +2142,7 @@ export async function recoverPendingAutopilotOutbox(
     completed,
     failed,
     deadLettered,
+    staleRejected,
   };
 }
 
@@ -1628,6 +2158,15 @@ export async function approveAndPublishAutopilotRun(
   store: TopicAutopilotStore,
   options: AutopilotApproveOptions = {},
 ): Promise<{ run: StoryProductionRun; decision: CanonicalPublicationDecision }> {
+  if (
+    process.env.NODE_ENV === 'production' &&
+    (!(store instanceof SupabaseTopicAutopilotStore) || typeof store.publishFencedStory !== 'function')
+  ) {
+    throw new AutopilotPersistenceError(
+      'Production autopilot publication requires SupabaseTopicAutopilotStore with atomic publishFencedStory(); memory/file fallback is prohibited in production.',
+    );
+  }
+
   const run = await store.getById(runId);
   if (!run) {
     throw new Error(`Autopilot run '${runId}' not found.`);
@@ -1732,6 +2271,16 @@ export async function approveAndPublishAutopilotRun(
     };
   }
 
+  // Reject concurrent workers while an active unexpired 'publishing' lease is held.
+  if (
+    run.stage === 'publishing' &&
+    run.publishClaimToken &&
+    run.publishClaimExpiresAt &&
+    Date.parse(run.publishClaimExpiresAt) > now.getTime()
+  ) {
+    throw new ConcurrentAutopilotTransitionError(run.id, run.version);
+  }
+
   if (!run.storyId) {
     throw new Error(`Autopilot run '${runId}' has no compiled story.`);
   }
@@ -1768,94 +2317,207 @@ export async function approveAndPublishAutopilotRun(
     return { run: blocked, decision };
   }
 
-  // Step 1: Acquire atomic OCC claim ('publishing') BEFORE saveStory() — never mark 'published' prematurely
+  // Step 1: Acquire database/store-enforced lease claim ('publishing') BEFORE story mutation
   const evidenceVersion = story.version ?? 1;
-  const claimingEvent = run.stage === 'publishing' ? 'autopilot.publishing_resumed' : 'autopilot.publishing_claimed';
-  const claimedRun = await store.transitionRun(
-    run.id,
-    run.version,
-    {
-      stage: 'publishing',
+  const leaseSeconds = Math.max(1, options.leaseSeconds ?? 60);
+  let claimedRun: StoryProductionRun;
+  let claimToken: string;
+  if (store.claimPublishRun) {
+    const claimResult = await store.claimPublishRun({
+      runId: run.id,
+      expectedVersion: run.version,
+      leaseSeconds,
+      actorId: principal!.userId,
       approvedBy: principal!.userId,
       approvedDecision: 'approved',
       approvedAt: nowIso,
       evidenceVersion,
-      lastError: undefined,
-    },
-    {
-      runId: run.id,
-      eventType: claimingEvent,
-      actorId: principal!.userId,
-      fromStage: run.stage,
-      toStage: 'publishing',
       payload: {
         approvedBy: principal!.userId,
         evidenceVersion,
       },
-      createdAt: nowIso,
-    },
-  );
-
-  // Step 2: Durably persist canonical published story
-  try {
-    await storyRepo.saveStory(decision.updatedStory, { publicationToken: decision.publicationToken });
-  } catch (saveErr) {
-    const reason = saveErr instanceof Error ? saveErr.message : String(saveErr);
-    await store.transitionRun(
-      claimedRun.id,
-      claimedRun.version,
+      now,
+    });
+    if (!claimResult.claimed) {
+      throw new ConcurrentAutopilotTransitionError(run.id, run.version);
+    }
+    claimedRun = claimResult.run;
+    claimToken = claimResult.claimToken;
+  } else {
+    claimToken = crypto.randomUUID();
+    const leaseExpiresAt = new Date(now.getTime() + leaseSeconds * 1000).toISOString();
+    const claimingEvent = run.stage === 'publishing' ? 'autopilot.publishing_resumed' : 'autopilot.publishing_claimed';
+    claimedRun = await store.transitionRun(
+      run.id,
+      run.version,
       {
-        stage: 'failed',
-        lastError: `Publication save failed: ${reason}`,
+        stage: 'publishing',
+        publishClaimToken: claimToken,
+        publishClaimExpiresAt: leaseExpiresAt,
+        approvedBy: principal!.userId,
+        approvedDecision: 'approved',
+        approvedAt: nowIso,
+        evidenceVersion,
+        lastError: undefined,
       },
       {
-        runId: claimedRun.id,
-        eventType: 'autopilot.publish_save_failed',
+        runId: run.id,
+        eventType: claimingEvent,
         actorId: principal!.userId,
-        fromStage: 'publishing',
-        toStage: 'failed',
-        payload: { error: reason },
-        createdAt: new Date().toISOString(),
+        fromStage: run.stage,
+        toStage: 'publishing',
+        payload: {
+          approvedBy: principal!.userId,
+          evidenceVersion,
+          claimTokenIssued: true,
+          leaseExpiresAt,
+        },
+        createdAt: nowIso,
       },
     );
-    throw new AutopilotPersistenceError(`Publication save failed: ${reason}`);
   }
 
-  // Step 3: Atomically transition run to 'published' AND insert durable outbox entries
   const outboxEffects = buildPublicationOutboxEffects(
     claimedRun.id,
     decision.updatedStory,
     principal!,
     decision.gateResult,
   );
-  const publishedRun = await store.transitionRun(
-    claimedRun.id,
-    claimedRun.version,
-    {
-      stage: 'published',
-      publishedAt: decision.updatedStory.publishedAt,
-      lastError: undefined,
-    },
-    {
+
+  let publishedRun: StoryProductionRun;
+  let effectivePublishedStory: Story = decision.updatedStory;
+
+  if (store.publishFencedStory) {
+    // Consume ephemeral local token and rely strictly on the single-transaction PostgreSQL
+    // claim-token + story-version + content-fingerprint fence.
+    consumePublicationToken(decision.publicationToken, decision.updatedStory.id);
+    const contentFingerprint =
+      decision.updatedStory.contentFingerprint ?? computeStoryContentFingerprint(story);
+    const fencedResult = await store.publishFencedStory({
       runId: claimedRun.id,
-      eventType: 'autopilot.published',
+      expectedRunVersion: claimedRun.version,
+      claimToken,
+      storyId: decision.updatedStory.id,
+      expectedStoryVersion: evidenceVersion,
+      contentFingerprint,
+      publishedAt: decision.updatedStory.publishedAt || nowIso,
+      updatedBy: principal!.userId,
+      goldStandardAudit: decision.updatedStory.goldStandardAudit ?? null,
       actorId: principal!.userId,
-      fromStage: 'publishing',
-      toStage: 'published',
       payload: {
         approvedBy: principal!.userId,
         evidenceVersion,
-        publishedAt: decision.updatedStory.publishedAt,
+        publishedAt: decision.updatedStory.publishedAt || nowIso,
       },
-      createdAt: new Date().toISOString(),
-    },
-    outboxEffects,
-  );
+      outboxEffects,
+      now,
+    });
+
+    if (!fencedResult.published) {
+      if (
+        fencedResult.reason === 'claim_ownership_lost' ||
+        fencedResult.reason === 'claim_expired' ||
+        fencedResult.reason === 'run_version_mismatch' ||
+        fencedResult.reason === 'story_version_mismatch' ||
+        fencedResult.reason === 'content_fingerprint_mismatch' ||
+        fencedResult.reason === 'audit_fingerprint_mismatch' ||
+        fencedResult.reason === 'audit_story_fingerprint_mismatch'
+      ) {
+        throw new ConcurrentAutopilotTransitionError(claimedRun.id, claimedRun.version);
+      }
+      throw new AutopilotPersistenceError(`Atomic autopilot publication rejected (${fencedResult.reason}).`);
+    }
+
+    publishedRun = fencedResult.run;
+    effectivePublishedStory = {
+      ...decision.updatedStory,
+      publishedAt: fencedResult.publishedAt,
+      version: fencedResult.storyVersion,
+    };
+  } else {
+    if (process.env.NODE_ENV === 'production') {
+      throw new AutopilotPersistenceError(
+        'Production autopilot publication prohibits non-atomic fallback; SupabaseTopicAutopilotStore.publishFencedStory() is required.',
+      );
+    }
+
+    // Fail-closed revalidation for non-SQL local/test fallback stores before publishing & finalizing.
+    const latestBeforeSave = await store.getById(claimedRun.id);
+    if (
+      !latestBeforeSave ||
+      latestBeforeSave.stage !== 'publishing' ||
+      latestBeforeSave.version !== claimedRun.version ||
+      latestBeforeSave.publishClaimToken !== claimToken ||
+      (latestBeforeSave.publishClaimExpiresAt && Date.parse(latestBeforeSave.publishClaimExpiresAt) <= now.getTime())
+    ) {
+      throw new ConcurrentAutopilotTransitionError(claimedRun.id, claimedRun.version);
+    }
+
+    // Step 2: Durably persist canonical published story with expected story version fence
+    let savedPublishedStory: Story;
+    try {
+      savedPublishedStory = await storyRepo.saveStory(decision.updatedStory, {
+        publicationToken: decision.publicationToken,
+        expectedVersion: story.version,
+        expectedContentFingerprint: decision.updatedStory.contentFingerprint,
+      });
+    } catch (saveErr) {
+      const reason = saveErr instanceof Error ? saveErr.message : String(saveErr);
+      await store.transitionRun(
+        claimedRun.id,
+        claimedRun.version,
+        {
+          stage: 'failed',
+          lastError: `Publication save failed: ${reason}`,
+        },
+        {
+          runId: claimedRun.id,
+          eventType: 'autopilot.publish_save_failed',
+          actorId: principal!.userId,
+          fromStage: 'publishing',
+          toStage: 'failed',
+          payload: { error: reason },
+          createdAt: new Date().toISOString(),
+        },
+        undefined,
+        { expectedPublishClaimToken: claimToken },
+      );
+      throw new AutopilotPersistenceError(`Publication save failed: ${reason}`);
+    }
+
+    effectivePublishedStory = savedPublishedStory ?? decision.updatedStory;
+
+    // Step 3: Atomically transition run to 'published' (fenced by claim token) AND insert durable outbox entries
+    publishedRun = await store.transitionRun(
+      claimedRun.id,
+      claimedRun.version,
+      {
+        stage: 'published',
+        publishedAt: effectivePublishedStory.publishedAt,
+        lastError: undefined,
+      },
+      {
+        runId: claimedRun.id,
+        eventType: 'autopilot.published',
+        actorId: principal!.userId,
+        fromStage: 'publishing',
+        toStage: 'published',
+        payload: {
+          approvedBy: principal!.userId,
+          evidenceVersion,
+          publishedAt: effectivePublishedStory.publishedAt,
+        },
+        createdAt: new Date().toISOString(),
+      },
+      outboxEffects,
+      { expectedPublishClaimToken: claimToken },
+    );
+  }
 
   // Step 4: Dispatch durable outbox effects (at-least-once with lease recovery)
   const completedRun = await dispatchDurableOutboxEffects(
     publishedRun,
-    decision.updatedStory,
+    effectivePublishedStory,
     principal!,
     store,
     decision.gateResult,
