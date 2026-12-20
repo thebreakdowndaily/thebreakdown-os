@@ -345,6 +345,29 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await applySqlFile(client, path.join(migDir, f));
     }
 
+    // Seed adversarial intermediate-role graph + explicitly allowed execution logins BEFORE canonical migration
+    await client.query(`
+      DO $$
+      DECLARE v_r TEXT;
+      BEGIN
+        FOREACH v_r IN ARRAY ARRAY['publisher_worker', 'phase6_evidence_writer', 'publication_security_owner', 'publication_broker', 'p6_intermediate_role', 'p6_intermediate_role_2', 'p6_intermediate_role_3'] LOOP
+          IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_r) THEN
+            EXECUTE format('CREATE ROLE %I NOLOGIN NOINHERIT', v_r);
+          END IF;
+        END LOOP;
+      END $$;
+      GRANT publisher_worker TO p6_intermediate_role;
+      GRANT p6_intermediate_role TO anon;
+      GRANT phase6_evidence_writer TO p6_intermediate_role_2;
+      GRANT p6_intermediate_role_2 TO service_role;
+      GRANT publication_security_owner TO p6_intermediate_role_3;
+      GRANT p6_intermediate_role_3 TO publication_broker;
+      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT;
+      GRANT publisher_worker TO publisher_worker_login;
+      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT;
+      GRANT phase6_evidence_writer TO phase6_runner;
+    `);
+
     if (pathLabel === 'PathB-Staging') {
       // Simulate staging-specific 037/038 prior state & pre-existing 039 executor
       await client.query(`
@@ -369,6 +392,24 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     await applySqlFile(client, canonFile);
     await applySqlFile(client, canonFile);
     assert(true, `${pathLabel}: canonical forward migration applied twice idempotently`);
+
+    // Verify adversarial intermediate-role paths were severed and allowed logins survived
+    const { rows: [advCheck] } = await client.query(`
+      SELECT
+        pg_has_role('anon', 'publisher_worker', 'member') AS anon_via_int,
+        pg_has_role('service_role', 'phase6_evidence_writer', 'member') AS sr_via_int,
+        pg_has_role('publication_broker', 'publication_security_owner', 'member') AS broker_via_int,
+        pg_has_role('publisher_worker_login', 'publisher_worker', 'member') AS pw_login_ok,
+        pg_has_role('phase6_runner', 'phase6_evidence_writer', 'member') AS p6_runner_ok
+    `);
+    assert(
+      advCheck.anon_via_int === false && advCheck.sr_via_int === false && advCheck.broker_via_int === false,
+      `${pathLabel}: migration severed all 3 adversarial intermediate-role paths (anon->p6_intermediate_role->publisher_worker, service_role->p6_intermediate_role_2->phase6_evidence_writer, publication_broker->p6_intermediate_role_3->publication_security_owner)`,
+    );
+    assert(
+      advCheck.pw_login_ok === true && advCheck.p6_runner_ok === true,
+      `${pathLabel}: explicitly allowed publisher_worker_login -> publisher_worker and phase6_runner -> phase6_evidence_writer preserved`,
+    );
 
     // Verify pgcrypto / Ed25519 helper existence
     const { rows: [roleCheck] } = await client.query(`
@@ -468,13 +509,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       [p6EicSharedKeyId, publicKeyPem, pubFp],
     );
 
-    // Verify phase6_evidence_writer is NOLOGIN and test isolated phase6_runner login assuming it
+    // Verify phase6_evidence_writer is NOLOGIN and test pre-seeded isolated phase6_runner login assuming it
     const { rows: [writerMeta] } = await client.query(`SELECT rolcanlogin, rolinherit FROM pg_roles WHERE rolname = 'phase6_evidence_writer'`);
     assert(writerMeta.rolcanlogin === false && writerMeta.rolinherit === false, `${pathLabel}: phase6_evidence_writer is NOLOGIN NOINHERIT`);
-    await client.query(`CREATE ROLE test_phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT`);
-    await client.query(`GRANT phase6_evidence_writer TO test_phase6_runner`);
     const { Client: PgRunnerClient } = await import('pg');
-    runnerClient = new PgRunnerClient({ host: '127.0.0.1', port, user: 'test_phase6_runner', password: runnerPass, database: 'postgres' });
+    runnerClient = new PgRunnerClient({ host: '127.0.0.1', port, user: 'phase6_runner', password: runnerPass, database: 'postgres' });
     await runnerClient.connect();
     await runnerClient.query('SET ROLE phase6_evidence_writer');
     const p6Signer: Phase6SignerContext = { runnerClient, keyId: p6KeyId, privateKey: p6Priv };
@@ -569,12 +608,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     // Restore original title & fingerprint for valid execution test
     await client.query(`UPDATE public.stories SET title = 'Canonical Trust Boundary Story', content_fingerprint = $2 WHERE id = $1`, [storyId, `sha256:${candSha}`]);
 
-    // Create dedicated test LOGIN role holding publisher_worker (only inside disposable cluster)
-    await client.query(`CREATE ROLE test_exec_login LOGIN PASSWORD '${workerPass}' NOINHERIT`);
-    await client.query(`GRANT publisher_worker TO test_exec_login`);
-
+    // Connect as pre-seeded allowed publisher_worker_login (only inside disposable cluster)
     const { Client: PgClient } = await import('pg');
-    workerClient = new PgClient({ host: '127.0.0.1', port, user: 'test_exec_login', password: workerPass, database: 'postgres' });
+    workerClient = new PgClient({ host: '127.0.0.1', port, user: 'publisher_worker_login', password: workerPass, database: 'postgres' });
     await workerClient.connect();
     await workerClient.query('SET ROLE publisher_worker');
 
@@ -1049,13 +1085,13 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await probeClient.end().catch(() => {});
     }
 
-    // Cross-isolation: test_exec_login (publisher_worker) & test_phase6_runner (phase6_evidence_writer) cannot assume other protected roles
+    // Cross-isolation: publisher_worker_login & phase6_runner cannot assume other protected roles
     for (const otherRole of ['publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin'] as const) {
       await workerClient.query('BEGIN');
       await assertRejects(
         () => workerClient.query(`SET LOCAL ROLE ${otherRole}`),
         /42501|permission denied/i,
-        `${pathLabel}: publisher_worker login cannot SET LOCAL ROLE ${otherRole}`,
+        `${pathLabel}: publisher_worker_login cannot SET LOCAL ROLE ${otherRole}`,
       );
       await workerClient.query('ROLLBACK');
     }
@@ -1064,12 +1100,12 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await assertRejects(
         () => runnerClient.query(`SET LOCAL ROLE ${otherRole}`),
         /42501|permission denied/i,
-        `${pathLabel}: phase6_runner login cannot SET LOCAL ROLE ${otherRole}`,
+        `${pathLabel}: phase6_runner cannot SET LOCAL ROLE ${otherRole}`,
       );
       await runnerClient.query('ROLLBACK');
     }
 
-    // Audit pg_auth_members directly: only test_exec_login -> publisher_worker and test_phase6_runner -> phase6_evidence_writer may exist among non-superusers
+    // Audit pg_auth_members directly: only publisher_worker_login -> publisher_worker and phase6_runner -> phase6_evidence_writer may exist among non-superusers
     const { rows: unexpectedEdges } = await client.query(`
       SELECT r.rolname AS target_role, m.rolname AS member_role
       FROM pg_auth_members am
@@ -1077,13 +1113,23 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       JOIN pg_roles m ON m.oid = am.member
       WHERE r.rolname = ANY($1::text[])
         AND NOT m.rolsuper
-        AND NOT (r.rolname = 'publisher_worker' AND m.rolname = 'test_exec_login')
-        AND NOT (r.rolname = 'phase6_evidence_writer' AND m.rolname = 'test_phase6_runner')
+        AND NOT (r.rolname = 'publisher_worker' AND m.rolname = 'publisher_worker_login')
+        AND NOT (r.rolname = 'phase6_evidence_writer' AND m.rolname = 'phase6_runner')
     `, [protectedTrustRoles]);
     assert(
       unexpectedEdges.length === 0,
       `${pathLabel}: pg_auth_members has zero unexpected non-superuser edges into protected trust-boundary roles (found: ${JSON.stringify(unexpectedEdges)})`,
     );
+
+    // Fail-closed abort proof: if an untrusted role is granted an allowlisted login role (anon -> publisher_worker_login -> publisher_worker), migration MUST abort
+    await client.query('BEGIN');
+    await client.query('GRANT publisher_worker_login TO anon');
+    await assertRejects(
+      () => applySqlFile(client, canonFile),
+      /Trust-boundary role-graph violation/i,
+      `${pathLabel}: migration fails closed with explicit exception when indirect path via allowlisted login exists`,
+    );
+    await client.query('ROLLBACK');
 
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE service_role');

@@ -58,14 +58,59 @@ BEGIN
   END LOOP;
 END $$;
 
--- Close legacy 031 PostgREST impersonation path and enforce strict role-graph
--- isolation across all PostgREST-facing roles, publication_broker, and the
--- five protected trust-boundary roles.
+-- Close legacy 031 PostgREST impersonation path and enforce fail-closed
+-- transitive role-graph isolation via pg_auth_members across all protected
+-- trust-boundary roles.
+--
+-- Explicitly permitted non-superuser incoming edges (must be LOGIN NOINHERIT):
+--   - publisher_worker_login         -> publisher_worker
+--   - phase6_runner                  -> phase6_evidence_writer
+--   - eic_key_registry_admin_login   -> eic_key_registry_admin
+--   - phase6_key_registry_admin_login -> phase6_key_registry_admin
 DO $$
 DECLARE
+  v_edge RECORD;
   v_untrusted TEXT;
   v_protected TEXT;
+  v_other TEXT;
 BEGIN
+  -- 1. Enumerate every direct incoming edge in pg_auth_members to the 5 protected
+  --    trust-boundary roles and revoke any edge not in the explicit allowlist.
+  FOR v_edge IN
+    SELECT
+      r.rolname AS target_role,
+      m.rolname AS member_role,
+      m.rolcanlogin AS member_can_login,
+      m.rolinherit AS member_inherit
+    FROM pg_auth_members am
+    JOIN pg_roles r ON r.oid = am.roleid
+    JOIN pg_roles m ON m.oid = am.member
+    WHERE r.rolname = ANY(ARRAY[
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin'
+    ])
+      AND NOT m.rolsuper
+  LOOP
+    IF NOT (
+      (
+        (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
+        OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
+        OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
+        OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
+      )
+      AND v_edge.member_can_login = true
+      AND v_edge.member_inherit = false
+    ) THEN
+      EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+    END IF;
+  END LOOP;
+
+  -- 2. Mandatory fail-closed verification: abort migration if ANY untrusted or
+  --    low-privilege principal still holds effective (direct or transitive)
+  --    membership in any protected trust-boundary role.
   FOREACH v_untrusted IN ARRAY ARRAY['anon', 'authenticated', 'authenticator', 'service_role', 'publication_broker'] LOOP
     IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted) THEN
       FOREACH v_protected IN ARRAY ARRAY[
@@ -75,36 +120,70 @@ BEGIN
         'phase6_evidence_writer',
         'phase6_key_registry_admin'
       ] LOOP
-        IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_protected)
-           AND pg_has_role(v_untrusted, v_protected, 'member') THEN
-          EXECUTE format('REVOKE %I FROM %I', v_protected, v_untrusted);
+        IF pg_has_role(v_untrusted, v_protected, 'member') THEN
+          RAISE EXCEPTION 'Trust-boundary role-graph violation: principal % still holds effective membership in protected role %',
+            v_untrusted, v_protected;
         END IF;
       END LOOP;
     END IF;
   END LOOP;
 
-  -- Also ensure protected roles cannot transitively assume each other.
-  FOREACH v_untrusted IN ARRAY ARRAY[
+  -- 3. Mandatory cross-role check: protected roles must never hold effective
+  --    membership in each other.
+  FOREACH v_protected IN ARRAY ARRAY[
     'publisher_worker',
     'publication_security_owner',
     'eic_key_registry_admin',
     'phase6_evidence_writer',
     'phase6_key_registry_admin'
   ] LOOP
-    FOREACH v_protected IN ARRAY ARRAY[
+    FOREACH v_other IN ARRAY ARRAY[
       'publisher_worker',
       'publication_security_owner',
       'eic_key_registry_admin',
       'phase6_evidence_writer',
       'phase6_key_registry_admin'
     ] LOOP
-      IF v_untrusted <> v_protected
-         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted)
-         AND EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_protected)
-         AND pg_has_role(v_untrusted, v_protected, 'member') THEN
-        EXECUTE format('REVOKE %I FROM %I', v_protected, v_untrusted);
+      IF v_protected <> v_other AND pg_has_role(v_protected, v_other, 'member') THEN
+        RAISE EXCEPTION 'Trust-boundary role-graph violation: protected role % holds effective membership in %',
+          v_protected, v_other;
       END IF;
     END LOOP;
+  END LOOP;
+
+  -- 4. Mandatory pg_auth_members post-revocation audit: abort if any
+  --    unauthorized non-superuser incoming edge remains.
+  FOR v_edge IN
+    SELECT
+      r.rolname AS target_role,
+      m.rolname AS member_role,
+      m.rolcanlogin AS member_can_login,
+      m.rolinherit AS member_inherit
+    FROM pg_auth_members am
+    JOIN pg_roles r ON r.oid = am.roleid
+    JOIN pg_roles m ON m.oid = am.member
+    WHERE r.rolname = ANY(ARRAY[
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin'
+    ])
+      AND NOT m.rolsuper
+  LOOP
+    IF NOT (
+      (
+        (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
+        OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
+        OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
+        OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
+      )
+      AND v_edge.member_can_login = true
+      AND v_edge.member_inherit = false
+    ) THEN
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized incoming pg_auth_members edge % -> % remains after revocation',
+        v_edge.member_role, v_edge.target_role;
+    END IF;
   END LOOP;
 END $$;
 
