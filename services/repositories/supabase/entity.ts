@@ -23,22 +23,35 @@ export const ENTITY_SUMMARY_COLUMNS =
 export const ENTITY_DETAIL_COLUMNS = `${ENTITY_SUMMARY_COLUMNS}, tags, statistics, timeline, faq`;
 
 const UUID_PATTERN = /^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/i;
+const DEFAULT_PAGE_SIZE = 50;
+const MAX_PAGE_SIZE = 100;
 
 function isUuid(value: string): boolean {
   return UUID_PATTERN.test(value);
+}
+
+function normalizeEntityPagination(params?: APIListParams): { page: number; pageSize: number } {
+  const rawPage = params?.page;
+  const rawPageSize = params?.pageSize;
+  const page = typeof rawPage === 'number' && Number.isFinite(rawPage) ? Math.max(1, Math.trunc(rawPage)) : 1;
+  const requested =
+    typeof rawPageSize === 'number' && Number.isFinite(rawPageSize) ? Math.trunc(rawPageSize) : DEFAULT_PAGE_SIZE;
+  const pageSize = Math.min(Math.max(1, requested), MAX_PAGE_SIZE);
+  return { page, pageSize };
 }
 
 function e() { return db().from('entities'); }
 
 export class SupabaseEntityRepository implements RawEntityRepository {
   async getEntities(params?: APIListParams): Promise<APIResponse<Entity[]>> {
-    const page = Math.max(1, params?.page ?? 1);
-    const pageSize = Math.min(Math.max(1, params?.pageSize ?? 50), 100);
+    const { page, pageSize } = normalizeEntityPagination(params);
     const run = async (): Promise<APIResponse<Entity[]>> => withSupabaseBreaker(async () => {
       let query = e().select(ENTITY_SUMMARY_COLUMNS, { count: 'exact' });
       if (params?.search) query = query.or(`name.ilike.%${params.search}%,description.ilike.%${params.search}%`);
       query = query.range((page - 1) * pageSize, page * pageSize - 1);
-      const { data, count, error } = await query.order('name');
+      const { data, count, error } = await query
+        .order('name', { ascending: true })
+        .order('id', { ascending: true });
       if (error) throw error;
       return { data: (data || []).map((row) => rowToEntity(row as EntityRow)), meta: { total: count || 0, page, pageSize } };
     });
@@ -83,7 +96,12 @@ export class SupabaseEntityRepository implements RawEntityRepository {
   async getEntitiesByType(type: EntityKind) {
     return withPublicCache(
       async () => withSupabaseBreaker(async () => {
-        const { data, error } = await e().select(ENTITY_SUMMARY_COLUMNS).eq('type', type).limit(100);
+        const { data, error } = await e()
+          .select(ENTITY_SUMMARY_COLUMNS)
+          .eq('type', type)
+          .order('name', { ascending: true })
+          .order('id', { ascending: true })
+          .limit(100);
         if (error) throw error;
         return (data || []).map((row) => rowToEntity(row as EntityRow));
       }),
@@ -91,6 +109,21 @@ export class SupabaseEntityRepository implements RawEntityRepository {
       [PUBLIC_CACHE_TAGS.ENTITIES],
       PUBLIC_CACHE_TTL_SECONDS,
     );
+  }
+
+  /**
+   * Minimal slug-only projection for static-param enumeration and redirects.
+   * Avoids transferring description, statistics, timeline, faq, and relation arrays.
+   */
+  async getEntitySlugsByType(type: EntityKind): Promise<string[]> {
+    const { data, error } = await e()
+      .select('slug')
+      .eq('type', type)
+      .order('slug', { ascending: true });
+    if (error) throw error;
+    return (data || [])
+      .map((row: { slug?: string | null }) => row.slug)
+      .filter((slug: string | null | undefined): slug is string => typeof slug === 'string' && slug.length > 0);
   }
 
   async save(entity: Entity) {

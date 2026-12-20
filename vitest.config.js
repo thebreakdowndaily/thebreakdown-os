@@ -209,6 +209,7 @@ module.exports = {
       'tests/cloudflare-cache-rules-draft.test.ts',
       'tests/scheduled-publish-polling-resilience.test.ts',
       'tests/security/api-rbac-and-feed-resilience.test.ts',
+      'tests/egress-reduction-entities-api.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],
