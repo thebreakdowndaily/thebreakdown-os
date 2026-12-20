@@ -2339,13 +2339,31 @@ async function runDirectDatabaseTests() {
     }
     assert(badStoryVersionPhase6Blocked, 'Issue #181 DB Phase 6 Trigger: public.stories.version mismatch rejected');
 
+    const srPhase6Denied = await (async () => {
+      await client.query('BEGIN');
+      try {
+        await client.query(`SET LOCAL ROLE service_role`);
+        await client.query(
+          `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
+           VALUES ($1, 2, $2, 1, 'fp-p6-sr', 'phase6-density-v2', now(), repeat('a', 64), true, '{"claimsCount":1}'::jsonb)`,
+          [phase6RunId, gsrStoryId],
+        );
+        return false;
+      } catch (e: unknown) {
+        return (e as { code?: string }).code === '42501';
+      } finally {
+        await client.query('ROLLBACK');
+      }
+    })();
+    assert(srPhase6Denied, 'P0.3 DB Phase 6: service_role denied direct INSERT into gsr_phase6_machine_evidence (42501)');
+
     const validPhase6Row = await client.query(
       `INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics)
        VALUES ($1, 2, $2, 1, 'fp-p6', 'phase6-density-v2', now(), repeat('a', 64), true, '{"claimsCount":1}'::jsonb)
        RETURNING id, execution_source`,
       [phase6RunId, gsrStoryId],
     );
-    assert(validPhase6Row.rows[0]?.execution_source === 'server_machine_execution', 'Issue #181 DB Phase 6: trusted service_role insert bound to real run & story versions succeeds');
+    assert(validPhase6Row.rows[0]?.execution_source === 'server_machine_execution', 'Issue #181 DB Phase 6: privileged evidence insert bound to real run & story versions succeeds');
 
     // Atomic Scheduler Publication RPC fencing in real PostgreSQL
     const schedAuthDenied = await (async () => {

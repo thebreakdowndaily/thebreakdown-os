@@ -45,7 +45,8 @@ BEGIN
     'publication_security_owner',
     'publisher_worker',
     'publication_broker',
-    'eic_key_registry_admin'
+    'eic_key_registry_admin',
+    'phase6_evidence_writer'
   ]
   LOOP
     IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_role) THEN
@@ -72,6 +73,14 @@ BEGIN
   IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
      AND pg_has_role('service_role', 'publication_security_owner', 'member') THEN
     REVOKE publication_security_owner FROM service_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'service_role')
+     AND pg_has_role('service_role', 'phase6_evidence_writer', 'member') THEN
+    REVOKE phase6_evidence_writer FROM service_role;
+  END IF;
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator')
+     AND pg_has_role('authenticator', 'phase6_evidence_writer', 'member') THEN
+    REVOKE phase6_evidence_writer FROM authenticator;
   END IF;
 END $$;
 
@@ -319,6 +328,17 @@ BEGIN
     EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_phase6_machine_evidence TO publication_security_owner';
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence';
     EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_phase6 ON newsroom.gsr_phase6_machine_evidence FOR SELECT TO publication_security_owner USING (true)';
+    -- Dedicated least-privilege Phase 6 evidence writer boundary:
+    -- ordinary service_role CANNOT insert or mutate passing Phase 6 evidence.
+    EXECUTE 'REVOKE INSERT, UPDATE, DELETE ON TABLE newsroom.gsr_phase6_machine_evidence FROM PUBLIC, anon, authenticated, service_role';
+    EXECUTE 'GRANT USAGE ON SCHEMA newsroom TO phase6_evidence_writer';
+    EXECUTE 'GRANT SELECT, INSERT ON TABLE newsroom.gsr_phase6_machine_evidence TO phase6_evidence_writer';
+    EXECUTE 'DROP POLICY IF EXISTS phase6_writer_insert_evidence ON newsroom.gsr_phase6_machine_evidence';
+    EXECUTE 'CREATE POLICY phase6_writer_insert_evidence ON newsroom.gsr_phase6_machine_evidence FOR INSERT TO phase6_evidence_writer WITH CHECK (execution_source = ''server_machine_execution'')';
+    EXECUTE 'DROP POLICY IF EXISTS phase6_writer_select_evidence ON newsroom.gsr_phase6_machine_evidence';
+    EXECUTE 'CREATE POLICY phase6_writer_select_evidence ON newsroom.gsr_phase6_machine_evidence FOR SELECT TO phase6_evidence_writer USING (true)';
+    EXECUTE 'GRANT SELECT ON TABLE newsroom.story_production_runs TO phase6_evidence_writer';
+    EXECUTE 'GRANT SELECT ON TABLE public.stories TO phase6_evidence_writer';
   END IF;
 END $$;
 
@@ -821,6 +841,8 @@ DECLARE
   v_norm_fp      TEXT;
   v_gsr_ev       RECORD;
   v_valid_phases SMALLINT[] := ARRAY[]::smallint[];
+  v_req_key      TEXT;
+  v_extra_keys   TEXT[];
   v_result       JSONB;
 BEGIN
   -- Structural invocation guard: PostgREST terminates as `authenticator` and
@@ -945,56 +967,88 @@ BEGIN
       RAISE EXCEPTION 'Gate Violation: story % no longer matches the authorized candidate digest.', v_op.story_id USING ERRCODE = '23514';
     END IF;
 
-    -- Independently compare EVERY editorial field of the persisted story row
-    -- against the immutable canonical candidate payload (100% parity with
-    -- trg_stories_publication_binding_guard & bump_story_content_revision).
+    -- Strict complete canonical payload schema validation (NO optional omissions,
+    -- NO unknown keys, explicit story identity binding).
     v_payload := v_cand.canonical_payload::jsonb;
-    IF (v_payload ? 'slug') AND v_story.slug IS DISTINCT FROM (v_payload->>'slug') THEN
+    IF jsonb_typeof(v_payload) <> 'object' THEN
+      RAISE EXCEPTION 'Gate Violation: canonical_payload must be a JSON object.' USING ERRCODE = '23514';
+    END IF;
+
+    FOREACH v_req_key IN ARRAY ARRAY[
+      'id', 'slug', 'title', 'headline', 'summary',
+      'heroImage', 'heroImageAlt', 'heroImageIsDecorative',
+      'author', 'category', 'tags',
+      'blocks', 'sources', 'claims', 'timeline', 'faq', 'charts'
+    ]
+    LOOP
+      IF NOT (v_payload ? v_req_key) THEN
+        RAISE EXCEPTION 'Gate Violation: canonical_payload is missing required field "%".', v_req_key
+          USING ERRCODE = '23514';
+      END IF;
+    END LOOP;
+
+    SELECT array_agg(k) INTO v_extra_keys
+      FROM jsonb_object_keys(v_payload) AS k
+     WHERE k <> ALL(ARRAY[
+       'id', 'slug', 'title', 'headline', 'summary',
+       'heroImage', 'heroImageAlt', 'heroImageIsDecorative',
+       'author', 'category', 'tags',
+       'blocks', 'sources', 'claims', 'timeline', 'faq', 'charts'
+     ]);
+    IF v_extra_keys IS NOT NULL AND array_length(v_extra_keys, 1) > 0 THEN
+      RAISE EXCEPTION 'Gate Violation: canonical_payload contains unsupported field(s): %.',
+        array_to_string(v_extra_keys, ', ') USING ERRCODE = '23514';
+    END IF;
+
+    IF (v_payload->>'id') IS DISTINCT FROM v_op.story_id::text THEN
+      RAISE EXCEPTION 'Gate Violation: canonical_payload.id does not match story_id.' USING ERRCODE = '23514';
+    END IF;
+    IF v_story.slug IS DISTINCT FROM (v_payload->>'slug') THEN
       RAISE EXCEPTION 'Gate Violation: story slug does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'title') AND v_story.title IS DISTINCT FROM (v_payload->>'title') THEN
+    IF v_story.title IS DISTINCT FROM (v_payload->>'title') THEN
       RAISE EXCEPTION 'Gate Violation: story title does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'headline') AND COALESCE(v_story.headline, '') IS DISTINCT FROM COALESCE(v_payload->>'headline', '') THEN
+    IF COALESCE(v_story.headline, '') IS DISTINCT FROM COALESCE(v_payload->>'headline', '') THEN
       RAISE EXCEPTION 'Gate Violation: story headline does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'summary') AND COALESCE(v_story.summary, '') IS DISTINCT FROM COALESCE(v_payload->>'summary', '') THEN
+    IF COALESCE(v_story.summary, '') IS DISTINCT FROM COALESCE(v_payload->>'summary', '') THEN
       RAISE EXCEPTION 'Gate Violation: story summary does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'heroImage') AND COALESCE(v_story.hero_image, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImage', '') THEN
+    IF COALESCE(v_story.hero_image, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImage', '') THEN
       RAISE EXCEPTION 'Gate Violation: story hero_image does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'heroImageAlt') AND COALESCE(v_story.hero_image_alt, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImageAlt', '') THEN
+    IF COALESCE(v_story.hero_image_alt, '') IS DISTINCT FROM COALESCE(v_payload->>'heroImageAlt', '') THEN
       RAISE EXCEPTION 'Gate Violation: story hero_image_alt does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'heroImageIsDecorative') AND COALESCE(v_story.hero_image_is_decorative, false) IS DISTINCT FROM COALESCE((v_payload->>'heroImageIsDecorative')::boolean, false) THEN
+    IF COALESCE(v_story.hero_image_is_decorative, false) IS DISTINCT FROM COALESCE((v_payload->>'heroImageIsDecorative')::boolean, false) THEN
       RAISE EXCEPTION 'Gate Violation: story hero_image_is_decorative does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'author') AND COALESCE(v_story.author, '') IS DISTINCT FROM COALESCE(v_payload->>'author', '') THEN
+    IF COALESCE(v_story.author, '') IS DISTINCT FROM COALESCE(v_payload->>'author', '') THEN
       RAISE EXCEPTION 'Gate Violation: story author does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'category') AND COALESCE(v_story.category, '') IS DISTINCT FROM COALESCE(v_payload->>'category', '') THEN
+    IF COALESCE(v_story.category, '') IS DISTINCT FROM COALESCE(v_payload->>'category', '') THEN
       RAISE EXCEPTION 'Gate Violation: story category does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'tags') AND COALESCE(to_jsonb(v_story.tags), '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'tags', '[]'::jsonb) THEN
+    IF COALESCE(to_jsonb(v_story.tags), '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'tags', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story tags do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'blocks') AND COALESCE(v_story.blocks, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'blocks', '[]'::jsonb) THEN
+    IF COALESCE(v_story.blocks, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'blocks', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story blocks do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'sources') AND COALESCE(v_story.sources, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'sources', '[]'::jsonb) THEN
+    IF COALESCE(v_story.sources, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'sources', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story sources do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'claims') AND COALESCE(v_story.claims, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'claims', '[]'::jsonb) THEN
+    IF COALESCE(v_story.claims, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'claims', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story claims do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'timeline') AND COALESCE(v_story.timeline, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'timeline', '[]'::jsonb) THEN
+    IF COALESCE(v_story.timeline, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'timeline', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story timeline does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'faq') AND COALESCE(v_story.faq, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'faq', '[]'::jsonb) THEN
+    IF COALESCE(v_story.faq, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'faq', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story faq does not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
-    IF (v_payload ? 'charts') AND COALESCE(v_story.charts, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'charts', '[]'::jsonb) THEN
+    IF COALESCE(v_story.charts, '[]'::jsonb) IS DISTINCT FROM COALESCE(v_payload->'charts', '[]'::jsonb) THEN
       RAISE EXCEPTION 'Gate Violation: story charts do not match immutable candidate payload.' USING ERRCODE = '23514';
     END IF;
 
