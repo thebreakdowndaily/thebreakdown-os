@@ -1,3 +1,4 @@
+import { createHash, timingSafeEqual } from 'node:crypto';
 import { NextRequest, NextResponse } from 'next/server';
 
 /**
@@ -43,6 +44,125 @@ export interface SubsystemStatus {
   editorialState: SubsystemHealthState;
   researchPlatform: SubsystemHealthState;
   persistence: SubsystemHealthState;
+}
+
+export type PersistenceDiagnosticCategory =
+  | 'ok'
+  | 'config_missing'
+  | 'cross_env_blocked'
+  | 'unexpected_status'
+  | 'unexpected_content_type'
+  | 'timeout'
+  | 'network';
+
+export type PersistenceProbeTarget = 'openapi_root' | 'public_table_read';
+
+export type SupabaseKeyFamily =
+  | 'legacy_service_jwt'
+  | 'legacy_anon_jwt'
+  | 'legacy_jwt'
+  | 'sb_secret'
+  | 'sb_publishable'
+  | 'unknown';
+
+export interface PersistenceProbeResult {
+  state: SubsystemHealthState;
+  category: PersistenceDiagnosticCategory;
+  probeTarget?: PersistenceProbeTarget;
+  upstreamStatus?: number;
+  upstreamContentType?: string;
+  upstreamErrorCode?: string;
+}
+
+const SAFE_ERROR_CODE_RE = /^[A-Z0-9_.-]{1,64}$/i;
+const PUBLIC_READINESS_TABLE_PATH = '/rest/v1/stories?select=slug&limit=1';
+
+/**
+ * Classifies a Supabase API key by prefix and (for legacy JWTs only) the
+ * payload `role` claim without validating signatures or logging key material.
+ */
+export function classifySupabaseKeyFamily(key: string): SupabaseKeyFamily {
+  const trimmed = key.trim();
+  if (trimmed.startsWith('sb_secret_')) return 'sb_secret';
+  if (trimmed.startsWith('sb_publishable_')) return 'sb_publishable';
+  const parts = trimmed.split('.');
+  if (trimmed.startsWith('eyJ') && parts.length === 3) {
+    try {
+      const payloadJson = Buffer.from(parts[1], 'base64url').toString('utf8');
+      const payload = JSON.parse(payloadJson) as { role?: unknown };
+      if (payload.role === 'service_role') return 'legacy_service_jwt';
+      if (payload.role === 'anon') return 'legacy_anon_jwt';
+    } catch {
+      // Unparseable payload falls through to generic legacy_jwt.
+    }
+    return 'legacy_jwt';
+  }
+  return 'unknown';
+}
+
+export function buildSupabaseProbeRequest(
+  baseUrl: string,
+  key: string,
+): { url: string; headers: Record<string, string>; probeTarget: PersistenceProbeTarget } {
+  const cleanBase = baseUrl.replace(/\/+$/, '');
+  const keyFamily = classifySupabaseKeyFamily(key);
+
+  if (keyFamily === 'sb_secret') {
+    return {
+      url: `${cleanBase}/rest/v1/`,
+      headers: {
+        apikey: key,
+        Accept: 'application/openapi+json, application/json',
+      },
+      probeTarget: 'openapi_root',
+    };
+  }
+
+  if (keyFamily === 'sb_publishable') {
+    return {
+      url: `${cleanBase}${PUBLIC_READINESS_TABLE_PATH}`,
+      headers: {
+        apikey: key,
+        Accept: 'application/json',
+      },
+      probeTarget: 'public_table_read',
+    };
+  }
+
+  if (keyFamily === 'legacy_anon_jwt') {
+    return {
+      url: `${cleanBase}${PUBLIC_READINESS_TABLE_PATH}`,
+      headers: {
+        apikey: key,
+        Authorization: `Bearer ${key}`,
+        Accept: 'application/json',
+      },
+      probeTarget: 'public_table_read',
+    };
+  }
+
+  return {
+    url: `${cleanBase}/rest/v1/`,
+    headers: {
+      apikey: key,
+      Authorization: `Bearer ${key}`,
+      Accept: 'application/openapi+json, application/json',
+    },
+    probeTarget: 'openapi_root',
+  };
+}
+
+function sanitizeContentType(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const mediaType = raw.split(';', 1)[0]?.trim().toLowerCase();
+  if (!mediaType || mediaType.length > 80) return undefined;
+  return mediaType;
+}
+
+function sanitizeErrorCode(raw: string | null): string | undefined {
+  if (!raw) return undefined;
+  const trimmed = raw.trim();
+  return SAFE_ERROR_CODE_RE.test(trimmed) ? trimmed : undefined;
 }
 
 const KNOWN_PROD_SUPABASE_REF = 'mskyhaunnlwtwvsqcmav';
@@ -107,7 +227,7 @@ export function resolveEnvironment(req?: Request): TargetEnvironment {
   return (process.env.NODE_ENV as TargetEnvironment) || 'development';
 }
 
-export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+export async function probePersistenceDiagnostics(req?: Request): Promise<PersistenceProbeResult> {
   const env = resolveEnvironment(req);
   let sbUrl = '';
   let sbKey = '';
@@ -116,15 +236,19 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
     // Production readiness must use only production configuration.
     // Cross-environment fallbacks to staging variables are strictly prohibited.
     sbUrl = process.env.SUPABASE_URL || process.env.NEXT_PUBLIC_SUPABASE_URL || '';
-    sbKey = process.env.SUPABASE_SERVICE_ROLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY || '';
+    sbKey =
+      process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
+      '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
 
     // A staging database cannot satisfy production readiness
     if (isStagingSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { state: 'degraded', category: 'cross_env_blocked' };
     }
   } else if (env === 'staging') {
     // Staging readiness must use only staging configuration.
@@ -135,16 +259,18 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
     sbKey =
       process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY ||
-      (process.env.VERCEL_ENV === 'preview' ? process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY : '') ||
+      (process.env.VERCEL_ENV === 'preview'
+        ? process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY || process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
+        : '') ||
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
 
     // A production database cannot satisfy staging readiness
     if (isProdSupabaseHost(sbUrl)) {
-      return 'degraded';
+      return { state: 'degraded', category: 'cross_env_blocked' };
     }
   } else {
     // Test or local development
@@ -155,41 +281,77 @@ export async function probePersistenceReadiness(req?: Request): Promise<Subsyste
       '';
     sbKey =
       process.env.SUPABASE_SERVICE_ROLE_KEY ||
+      process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY ||
       process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY ||
       process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY ||
       '';
 
     if (!sbUrl || !sbKey || sbUrl === 'https://dummy.supabase.co') {
-      return 'not_configured';
+      return { state: 'not_configured', category: 'config_missing' };
     }
   }
 
+  const probe = buildSupabaseProbeRequest(sbUrl, sbKey);
   try {
-    const probeUrl = `${sbUrl.replace(/\/+$/, '')}/rest/v1/`;
-    const res = await fetch(probeUrl, {
+    const res = await fetch(probe.url, {
       method: 'GET',
-      headers: {
-        apikey: sbKey,
-        Authorization: `Bearer ${sbKey}`,
-        Accept: 'application/openapi+json, application/json',
-      },
+      headers: probe.headers,
       signal: AbortSignal.timeout(3000),
     });
+
+    const upstreamContentType = sanitizeContentType(res.headers.get('content-type'));
+    const upstreamErrorCode = sanitizeErrorCode(res.headers.get('sb-error-code'));
 
     // Accept only responses that establish the expected dependency health under the actual configured service contract.
     // HTTP 404 does NOT establish dependency health.
     if (res.status === 200) {
-      const contentType = res.headers.get('content-type') || '';
-      if (contentType.includes('json') || contentType.includes('openapi')) {
-        return 'verified';
+      if (upstreamContentType && (upstreamContentType.includes('json') || upstreamContentType.includes('openapi'))) {
+        return {
+          state: 'verified',
+          category: 'ok',
+          probeTarget: probe.probeTarget,
+          upstreamStatus: 200,
+          upstreamContentType,
+        };
       }
-      return 'degraded';
+      return {
+        state: 'degraded',
+        category: 'unexpected_content_type',
+        probeTarget: probe.probeTarget,
+        upstreamStatus: 200,
+        ...(upstreamContentType ? { upstreamContentType } : {}),
+        ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
+      };
     }
 
-    return 'degraded';
-  } catch {
-    return 'unavailable';
+    return {
+      state: 'degraded',
+      category: 'unexpected_status',
+      probeTarget: probe.probeTarget,
+      upstreamStatus: res.status,
+      ...(upstreamContentType ? { upstreamContentType } : {}),
+      ...(upstreamErrorCode ? { upstreamErrorCode } : {}),
+    };
+  } catch (err) {
+    const isTimeout = err instanceof Error && (err.name === 'TimeoutError' || err.name === 'AbortError');
+    return {
+      state: 'unavailable',
+      category: isTimeout ? 'timeout' : 'network',
+      probeTarget: probe.probeTarget,
+    };
   }
+}
+
+export async function probePersistenceReadiness(req?: Request): Promise<SubsystemHealthState> {
+  const result = await probePersistenceDiagnostics(req);
+  return result.state;
+}
+
+function timingSafeSecretEquals(candidate: string, secret: string): boolean {
+  if (!candidate || !secret) return false;
+  const candidateDigest = createHash('sha256').update(candidate).digest();
+  const secretDigest = createHash('sha256').update(secret).digest();
+  return timingSafeEqual(candidateDigest, secretDigest);
 }
 
 export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
@@ -207,11 +369,16 @@ export function isAuthorizedMonitoring(req?: Request | NextRequest): boolean {
     process.env.CRON_SECRET,
     process.env.SUPABASE_SERVICE_ROLE_KEY,
     process.env.STAGING_SUPABASE_SERVICE_ROLE_KEY,
-  ].filter(Boolean);
+  ].filter((s): s is string => Boolean(s));
 
   if (validSecrets.length === 0) return false;
 
-  return validSecrets.includes(monitorHeader) || validSecrets.includes(token);
+  let matched = false;
+  for (const secret of validSecrets) {
+    if (timingSafeSecretEquals(monitorHeader, secret)) matched = true;
+    if (timingSafeSecretEquals(token, secret)) matched = true;
+  }
+  return matched;
 }
 
 export async function handleHealthCheck(request: Request): Promise<NextResponse> {
@@ -246,7 +413,8 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
   }
 
   // 2. Readiness Check: process responsiveness + verified persistence dependency
-  const persistenceStatus = await probePersistenceReadiness(request);
+  const persistenceResult = await probePersistenceDiagnostics(request);
+  const persistenceStatus = persistenceResult.state;
   // Readiness fails closed: MUST be 'verified' to return healthy 200.
   const isHealthy = persistenceStatus === 'verified';
 
@@ -269,6 +437,21 @@ export async function handleHealthCheck(request: Request): Promise<NextResponse>
 
     baseResponse.environment = resolveEnvironment(request);
     baseResponse.subsystems = subsystems;
+    baseResponse.persistenceDiagnostics = {
+      category: persistenceResult.category,
+      ...(persistenceResult.probeTarget
+        ? { probeTarget: persistenceResult.probeTarget }
+        : {}),
+      ...(persistenceResult.upstreamStatus !== undefined
+        ? { upstreamStatus: persistenceResult.upstreamStatus }
+        : {}),
+      ...(persistenceResult.upstreamContentType
+        ? { upstreamContentType: persistenceResult.upstreamContentType }
+        : {}),
+      ...(persistenceResult.upstreamErrorCode
+        ? { upstreamErrorCode: persistenceResult.upstreamErrorCode }
+        : {}),
+    };
     baseResponse.uptimeSeconds = Math.floor(process.uptime());
     baseResponse.version = '1.0.0-beta';
   }
