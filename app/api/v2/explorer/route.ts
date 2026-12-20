@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { bootstrapServices } from '@/services/bootstrap';
 import { KnowledgeExplorerResultItem, ExplorerSearchResponse, DiscoveryMode, ExplorerResultType, ClaimResult, SourceResult, EvidenceResult } from '@/types/explorer';
 import type { Story, Claim, Source, StoryBlock } from '@/types/canonical';
+import { EntityPaginationIncompleteError, fetchAllEntitiesPaginated } from '@/services/entities/service';
 
 export async function GET(req: NextRequest) {
   const url = new URL(req.url);
@@ -20,16 +21,33 @@ export async function GET(req: NextRequest) {
 
   const services = await bootstrapServices();
 
-  const [storiesRes, topicsRes, entitiesRes, timelinesRes] = await Promise.all([
-    services.stories.getStories({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.topics.getTopics({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.entities.getEntities({ pageSize: 1000 }).catch(() => ({ data: [] })),
-    services.timelines.getTimelines({ pageSize: 1000 }).catch(() => ({ data: [] }))
-  ]);
+  let storiesRes: { data: Story[] };
+  let topicsRes: { data: Awaited<ReturnType<typeof services.topics.getTopics>>['data'] };
+  let entities: Awaited<ReturnType<typeof fetchAllEntitiesPaginated>>;
+  let timelinesRes: { data: Awaited<ReturnType<typeof services.timelines.getTimelines>>['data'] };
+
+  try {
+    [storiesRes, topicsRes, entities, timelinesRes] = await Promise.all([
+      services.stories.getStories({ pageSize: 1000 }).catch(() => ({ data: [] as Story[] })),
+      services.topics.getTopics({ pageSize: 1000 }).catch(() => ({ data: [] })),
+      fetchAllEntitiesPaginated(services.entities),
+      services.timelines.getTimelines({ pageSize: 1000 }).catch(() => ({ data: [] })),
+    ]);
+  } catch (err) {
+    if (err instanceof EntityPaginationIncompleteError) {
+      return NextResponse.json(
+        { error: err.message, code: err.code },
+        { status: 503 },
+      );
+    }
+    return NextResponse.json(
+      { error: 'Failed to load explorer entities', code: 'EXPLORER_ENTITY_LOAD_FAILED' },
+      { status: 500 },
+    );
+  }
 
   const stories = storiesRes.data || [];
   const topics = topicsRes.data || [];
-  const entities = entitiesRes.data || [];
   const timelines = timelinesRes.data || [];
 
   let allResults: KnowledgeExplorerResultItem[] = [];

@@ -1,10 +1,12 @@
 import { redirect } from 'next/navigation';
 import { bootstrapServices } from '@/lib/bootstrap';
 
+export const revalidate = 3600;
+
 export async function generateStaticParams() {
   const services = bootstrapServices({ publicOnly: true });
-  const countries = await services.entities.getEntitiesByType('country');
-  return countries.map((c) => ({ slug: c.slug }));
+  const slugs = await services.entities.getEntitySlugsByType('country');
+  return slugs.map((slug) => ({ slug }));
 }
 
 export default async function CountryRedirect({ params }: { params: Promise<{ slug: string }> }) {

@@ -1,10 +1,12 @@
 import { redirect } from 'next/navigation';
 import { bootstrapServices } from '@/lib/bootstrap';
 
+export const revalidate = 3600;
+
 export async function generateStaticParams() {
   const services = bootstrapServices({ publicOnly: true });
-  const orgs = await services.entities.getEntitiesByType('organization');
-  return orgs.map((org) => ({ slug: org.slug }));
+  const slugs = await services.entities.getEntitySlugsByType('organization');
+  return slugs.map((slug) => ({ slug }));
 }
 
 export default async function OrganizationRedirect({ params }: { params: Promise<{ slug: string }> }) {

@@ -1,5 +1,6 @@
 import type { Graph, GraphNode, GraphEdge, RelationType } from '@/types/canonical';
 import type { Services } from '@/services/registry';
+import { fetchAllEntitiesPaginated } from '@/services/entities/service';
 import { EventBus } from '@/lib/events/event-bus';
 import { getKnowledgeCore } from '@/lib/knowledge/knowledge-core';
 
@@ -355,7 +356,7 @@ export class MemoryGraphProjectionService implements GraphProjectionService {
 
     const stories = (await this.services.stories.getStories()).data;
     const topics = (await this.services.topics.getTopics()).data;
-    const entities = (await this.services.entities.getEntities()).data;
+    const entities = await fetchAllEntitiesPaginated(this.services.entities);
     const timelines = (await this.services.timelines.getTimelines()).data;
     const fixes = (await this.services.fixes.getFixes()).data;
     const datasets = (await this.services.datasets.getDatasets()).data;
