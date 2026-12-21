@@ -56,6 +56,13 @@ BEGIN
       EXECUTE format('ALTER ROLE %I NOLOGIN NOINHERIT', v_role);
     END IF;
   END LOOP;
+
+  -- On Supabase Cloud PostgreSQL 17, the migration role `postgres` is
+  -- NOSUPERUSER with CREATEROLE and needs SET ROLE on `publication_security_owner`
+  -- to execute `ALTER TABLE/FUNCTION ... OWNER TO publication_security_owner`.
+  IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
+    EXECUTE format('GRANT publication_security_owner TO %I WITH INHERIT FALSE, SET TRUE, ADMIN FALSE', current_user);
+  END IF;
 END $$;
 
 -- Close legacy 031 PostgREST impersonation path and enforce fail-closed
@@ -114,6 +121,7 @@ BEGIN
       'phase6_key_registry_admin'
     ])
       AND NOT m.rolsuper
+      AND m.rolname NOT IN ('postgres', 'supabase_admin')
   LOOP
     IF NOT (
       (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
@@ -226,7 +234,7 @@ BEGIN
         'phase6_key_registry_admin'
       ])
         AND (
-          NOT m.rolsuper
+          (NOT m.rolsuper AND m.rolname NOT IN ('postgres', 'supabase_admin'))
           OR m.rolname = ANY(ARRAY[
             'publisher_worker_login',
             'phase6_runner',
@@ -258,7 +266,7 @@ BEGIN
         'phase6_key_registry_admin'
       ])
         AND (
-          NOT m.rolsuper
+          (NOT m.rolsuper AND m.rolname NOT IN ('postgres', 'supabase_admin'))
           OR m.rolname = ANY(ARRAY[
             'publisher_worker_login',
             'phase6_runner',
@@ -452,7 +460,8 @@ CREATE TABLE IF NOT EXISTS public.verified_release_authorizations (
 
 ALTER TABLE public.verified_release_authorizations
   ADD COLUMN IF NOT EXISTS release_after TIMESTAMPTZ,
-  ADD COLUMN IF NOT EXISTS schedule_id UUID;
+  ADD COLUMN IF NOT EXISTS schedule_id UUID,
+  ADD COLUMN IF NOT EXISTS authorization_record JSONB;
 
 CREATE TABLE IF NOT EXISTS public.consumed_release_authorizations (
   authorization_id TEXT PRIMARY KEY,

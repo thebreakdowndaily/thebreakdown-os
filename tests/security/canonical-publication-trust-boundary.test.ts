@@ -207,6 +207,42 @@ interface Phase6SignerContext {
   privateKey: crypto.KeyObject;
 }
 
+async function insertVerifiedReleaseAuth(
+  client: Client,
+  p: {
+    authorizationId: string;
+    storyId: string;
+    nonce: string;
+    candidateSha256: string;
+    packageSha256: string;
+    keyId: string;
+    expiresAt: string;
+    candidateId: string;
+    registryVersion: string;
+    authorizationPayload: string;
+    signature: string;
+  },
+) {
+  const recordJson = JSON.stringify({
+    authorizationId: p.authorizationId,
+    storyId: p.storyId,
+    keyId: p.keyId,
+    nonce: p.nonce,
+    decision: 'authorize_release',
+    signature: p.signature,
+    candidateSha256: p.candidateSha256,
+    registryVersion: p.registryVersion,
+    authorizedBy: 'eic@example.test',
+    role: 'Editor-in-Chief',
+    expiresAt: p.expiresAt,
+  });
+  await client.query(
+    `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature, authorization_record)
+     VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11, $12::jsonb)`,
+    [p.authorizationId, p.storyId, p.nonce, p.candidateSha256, p.packageSha256, p.keyId, p.expiresAt, p.candidateId, p.registryVersion, p.authorizationPayload, p.signature, recordJson],
+  );
+}
+
 async function seedAuthenticatedGsrQuorum(
   client: Client,
   storyId: string,
@@ -391,7 +427,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     `);
 
     if (pathLabel === 'PathB-Staging') {
-      // Simulate staging-specific 037/038 prior state & pre-existing 039 executor
+      // Apply exact archived Staging 038 prerequisites + verbatim Staging 039 (20261204191311, 96,918 bytes)
       await client.query(`
         REVOKE ALL ON newsroom.story_production_runs, newsroom.story_production_audit_events FROM PUBLIC, anon, authenticated;
         GRANT SELECT ON newsroom.story_production_runs, newsroom.story_production_audit_events TO authenticated;
@@ -399,10 +435,52 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
         ALTER TABLE newsroom.story_production_outbox
           ADD COLUMN IF NOT EXISTS lease_token uuid,
           ADD COLUMN IF NOT EXISTS claim_generation integer NOT NULL DEFAULT 0;
-        CREATE ROLE test_staging_eic_stub NOLOGIN;
-        -- Pre-apply canonical 039 once to simulate existing Staging trust boundary
+        CREATE TABLE IF NOT EXISTS public.verified_release_authorizations (
+          authorization_id TEXT PRIMARY KEY,
+          story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE CASCADE,
+          nonce TEXT NOT NULL UNIQUE,
+          candidate_sha256 TEXT NOT NULL,
+          package_sha256 TEXT NOT NULL,
+          key_id TEXT NOT NULL,
+          signer_identity TEXT NOT NULL,
+          decision TEXT NOT NULL DEFAULT 'authorize_release',
+          verified_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          expires_at TIMESTAMPTZ NOT NULL,
+          is_revoked BOOLEAN NOT NULL DEFAULT FALSE,
+          revoked_at TIMESTAMPTZ,
+          revoked_reason TEXT,
+          consumed_at TIMESTAMPTZ DEFAULT NULL
+        );
+        CREATE TABLE IF NOT EXISTS public.consumed_release_authorizations (
+          authorization_id TEXT PRIMARY KEY,
+          story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE CASCADE,
+          nonce TEXT NOT NULL UNIQUE,
+          candidate_sha256 TEXT NOT NULL,
+          package_sha256 TEXT NOT NULL,
+          consumed_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          consumed_by TEXT NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS public.publication_tokens (
+          token TEXT PRIMARY KEY,
+          story_id UUID NOT NULL REFERENCES public.stories(id) ON DELETE CASCADE,
+          expires_at TIMESTAMPTZ NOT NULL,
+          created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+          consumed_at TIMESTAMPTZ DEFAULT NULL
+        );
+        ALTER TABLE public.stories ADD COLUMN IF NOT EXISTS publication_authorization_id TEXT;
+        ALTER TABLE public.stories ADD COLUMN IF NOT EXISTS authorized_candidate_sha256 TEXT;
+        ALTER TABLE public.stories ADD COLUMN IF NOT EXISTS authorized_package_sha256 TEXT;
+        ALTER TABLE public.stories ADD COLUMN IF NOT EXISTS authorization_consumed_at TIMESTAMPTZ;
+        ALTER TABLE public.editorial_schedule ADD COLUMN IF NOT EXISTS publication_authorization_id TEXT;
+        ALTER TABLE public.editorial_schedule ADD COLUMN IF NOT EXISTS published_at TIMESTAMPTZ;
+        ALTER TABLE public.editorial_schedule ADD COLUMN IF NOT EXISTS published_by TEXT;
+        ALTER TABLE public.publication_gate_log ADD COLUMN IF NOT EXISTS operator_id TEXT;
+        ALTER TABLE public.verified_release_authorizations ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.consumed_release_authorizations ENABLE ROW LEVEL SECURITY;
+        ALTER TABLE public.publication_tokens ENABLE ROW LEVEL SECURITY;
       `);
-      await applySqlFile(client, canonFile);
+      const staging039File = path.resolve(migDir, '../../tests/security/fixtures/staging_039_20261204191311.sql');
+      await applySqlFile(client, staging039File);
     }
 
     // Apply all 6 PR #194 forward migrations
@@ -604,8 +682,8 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       [keyId, publicKeyPem, pubFp, regVer],
     );
     await client.query(
-      `INSERT INTO public.eic_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, revoked_at, registry_version, provenance)
-       VALUES ($1, 'ed25519', $2, $3, 'eic@example.test', 'Editor-in-Chief', 'revoked', now() - interval '1 hour', now() + interval '30 days', now(), $4, 'isolated-test')`,
+      `INSERT INTO public.eic_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, revoked_at, revocation_reason, registry_version, provenance)
+       VALUES ($1, 'ed25519', $2, $3, 'eic@example.test', 'Editor-in-Chief', 'revoked', now() - interval '1 hour', now() + interval '30 days', now(), 'test revocation', $4, 'isolated-test')`,
       [revKeyId, publicKeyPem, pubFp, regVer],
     );
 
@@ -673,18 +751,31 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
     });
     const wrongSig = crypto.sign(null, Buffer.from(badPayload, 'utf8'), otherPriv).toString('base64');
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [badAuthId, storyId, badNonce, `sha256:${candSha}`, pkgSha, keyId, badExp, candId, regVer, badPayload, wrongSig],
-    );
-    await client.query(
-      `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
-       VALUES ($1, $2, $3, $4, $5, $6)`,
-      [badOpId, `op-${badOpId}`, storyId, candId, badAuthId, schedId],
-    );
-    const { rows: [badRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [badOpId]);
-    assert(badRes.r.success === false && badRes.r.code === '23514', `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`);
+    let badRejectedAtInsert = false;
+    try {
+      await insertVerifiedReleaseAuth(client, {
+        authorizationId: badAuthId, storyId, nonce: badNonce, candidateSha256: `sha256:${candSha}`,
+        packageSha256: pkgSha, keyId, expiresAt: badExp, candidateId: candId, registryVersion: regVer,
+        authorizationPayload: badPayload, signature: wrongSig,
+      });
+    } catch (err: any) {
+      if (err?.code === '23514' && /Ed25519 cryptographic signature verification failed/i.test(String(err?.message ?? ''))) {
+        badRejectedAtInsert = true;
+      } else {
+        throw err;
+      }
+    }
+    if (badRejectedAtInsert) {
+      assert(true, `${pathLabel}: forged/wrong-key Ed25519 signature rejected at insert trigger (23514)`);
+    } else {
+      await client.query(
+        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [badOpId, `op-${badOpId}`, storyId, candId, badAuthId, schedId],
+      );
+      const { rows: [badRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [badOpId]);
+      assert(badRes.r.success === false && badRes.r.code === '23514', `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`);
+    }
 
     // Test 5b: JSON overallPassed=true WITHOUT authenticated GSR ledger quorum is REJECTED
     const noGsrOpId = crypto.randomUUID();
@@ -697,11 +788,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
     });
     const noGsrSig = crypto.sign(null, Buffer.from(noGsrPayload, 'utf8'), privateKey).toString('base64');
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [noGsrAuthId, storyId, noGsrNonce, `sha256:${candSha}`, pkgSha, keyId, noGsrExp, candId, regVer, noGsrPayload, noGsrSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: noGsrAuthId, storyId, nonce: noGsrNonce, candidateSha256: `sha256:${candSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: noGsrExp, candidateId: candId, registryVersion: regVer,
+      authorizationPayload: noGsrPayload, signature: noGsrSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
        VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -746,11 +837,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [tampCandId, tampStoryId, tampCandPayload, tampSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [tampAuthId, tampStoryId, tampNonce, `sha256:${tampSha}`, pkgSha, keyId, tampExp, tampCandId, regVer, tampPayload, tampSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: tampAuthId, storyId: tampStoryId, nonce: tampNonce, candidateSha256: `sha256:${tampSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: tampExp, candidateId: tampCandId, registryVersion: regVer,
+      authorizationPayload: tampPayload, signature: tampSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -771,11 +862,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       packageSha256: pkgSha, candidateSha256: candSha, registryVersion: regVer, keyId,
     });
     const validSig = crypto.sign(null, Buffer.from(signedPayload, 'utf8'), privateKey).toString('base64');
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [authId, storyId, nonce, `sha256:${candSha}`, pkgSha, keyId, expIso, candId, regVer, signedPayload, validSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: authId, storyId, nonce, candidateSha256: `sha256:${candSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: expIso, candidateId: candId, registryVersion: regVer,
+      authorizationPayload: signedPayload, signature: validSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
        VALUES ($1, $2, $3, $4, $5, $6)`,
@@ -814,13 +905,13 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     const { rows: [reuseRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [reuseOpId]);
     assert(reuseRes.r.success === false && reuseRes.r.code === '23505', `${pathLabel}: reused consumed authorization rejected (23505)`);
 
-    // Test 9: Expired authorization rejected
+    // Test 9: Expired authorization rejected — inserted valid 300ms in future so Staging 039 insert guard accepts it, then expires before execution
     const expStoryId = crypto.randomUUID();
     const expCandId = crypto.randomUUID();
     const expAuthId = `auth-exp-${crypto.randomUUID()}`;
     const expOpId = crypto.randomUUID();
     const expNonce = `nonce-exp-${crypto.randomUUID()}`;
-    const pastIso = new Date(Date.now() - 60_000).toISOString();
+    const pastIso = new Date(Date.now() + 300).toISOString();
     const expPayload = JSON.stringify(makeCanonicalPayload(expStoryId, `exp-${expStoryId.slice(0, 8)}`, 'Expired'));
     const expSha = crypto.createHash('sha256').update(expPayload).digest('hex');
     const expSigned = buildV2Payload({
@@ -839,16 +930,17 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [expCandId, expStoryId, expPayload, expSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [expAuthId, expStoryId, expNonce, `sha256:${expSha}`, pkgSha, keyId, pastIso, expCandId, regVer, expSigned, expSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: expAuthId, storyId: expStoryId, nonce: expNonce, candidateSha256: `sha256:${expSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: pastIso, candidateId: expCandId, registryVersion: regVer,
+      authorizationPayload: expSigned, signature: expSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
       [expOpId, `op-${expOpId}`, expStoryId, expCandId, expAuthId],
     );
+    await new Promise((r) => setTimeout(r, 450));
     const { rows: [expRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [expOpId]);
     assert(expRes.r.success === false && expRes.r.code === '23514', `${pathLabel}: expired authorization rejected (23514)`);
 
@@ -883,11 +975,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [altCandId, altStoryId, altPayloadJson, altSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [altAuthId, altStoryId, altNonce, `sha256:${altSha}`, pkgSha, keyId, altExp, altCandId, regVer, altSigned, altSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: altAuthId, storyId: altStoryId, nonce: altNonce, candidateSha256: `sha256:${altSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: altExp, candidateId: altCandId, registryVersion: regVer,
+      authorizationPayload: altSigned, signature: altSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -927,11 +1019,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [revCandId, revStoryId, revPayloadJson, revSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [revAuthId, revStoryId, revNonce, `sha256:${revSha}`, pkgSha, keyId, revExp, revCandId, regVer, revSigned, revSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: revAuthId, storyId: revStoryId, nonce: revNonce, candidateSha256: `sha256:${revSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: revExp, candidateId: revCandId, registryVersion: regVer,
+      authorizationPayload: revSigned, signature: revSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -1005,25 +1097,37 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
          VALUES ($1, $2, 'Populated Title', 'Populated Headline', 'Populated Summary', 'https://example.test/hero.png', 'Populated Alt', false, 'Populated Author', 'Policy', 'scheduled'::public.story_status, $3, $4::jsonb, false)`,
         [pStoryId, `om-${omittedKey.toLowerCase()}-${pStoryId.slice(0, 8)}`, `sha256:${omPayloadSha}`, JSON.stringify(makePassingGsrAudit(pStoryId, omPayloadSha))],
       );
-      await client.query(
-        `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [pCandId, pStoryId, omPayloadStr, omPayloadSha, regVer],
-      );
-      await client.query(
-        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-        [pAuthId, pStoryId, pNonce, `sha256:${omPayloadSha}`, pkgSha, keyId, pExp, pCandId, regVer, omSigned, omSig],
-      );
-      await client.query(
-        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
-         VALUES ($1, $2, $3, $4, $5)`,
-        [pOpId, `op-${pOpId}`, pStoryId, pCandId, pAuthId],
-      );
-      const { rows: [omRow] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [pOpId]);
-      const expectedErr = omittedKey === 'id' ? /missing required field/i : /missing required field/i;
-      assert(omRow.r.success === false && omRow.r.code === '23514' && expectedErr.test(String(omRow.r.detail ?? '')), `${pathLabel}: omitting canonical key "${omittedKey}" fails closed (23514)`);
-      const { rows: [omAud] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE operation_id = $1 AND event_type = 'publication_executed'`, [pOpId]);
+      let omRejectedAtInsert = false;
+      try {
+        await client.query(
+          `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [pCandId, pStoryId, omPayloadStr, omPayloadSha, regVer],
+        );
+      } catch (err: any) {
+        if (err?.code === '23514' && /Publication Candidate Violation/i.test(String(err?.message ?? ''))) {
+          omRejectedAtInsert = true;
+        } else {
+          throw err;
+        }
+      }
+      if (omRejectedAtInsert) {
+        assert(true, `${pathLabel}: omitting canonical key "${omittedKey}" fails closed at candidate trigger (23514)`);
+      } else {
+        await insertVerifiedReleaseAuth(client, {
+          authorizationId: pAuthId, storyId: pStoryId, nonce: pNonce, candidateSha256: `sha256:${omPayloadSha}`,
+          packageSha256: pkgSha, keyId, expiresAt: pExp, candidateId: pCandId, registryVersion: regVer,
+          authorizationPayload: omSigned, signature: omSig,
+        });
+        await client.query(
+          `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+           VALUES ($1, $2, $3, $4, $5)`,
+          [pOpId, `op-${pOpId}`, pStoryId, pCandId, pAuthId],
+        );
+        const { rows: [omRow] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [pOpId]);
+        assert(omRow.r.success === false && omRow.r.code === '23514' && /missing required field/i.test(String(omRow.r.detail ?? '')), `${pathLabel}: omitting canonical key "${omittedKey}" fails closed (23514)`);
+      }
+      const { rows: [omAud] } = await client.query(`SELECT count(*)::int AS c FROM public.publication_audit_events WHERE story_id = $1 AND event_type = 'publication_executed'`, [pStoryId]);
       assert(omAud.c === 0, `${pathLabel}: zero audit-success rows for omitted key "${omittedKey}"`);
     }
 
@@ -1052,11 +1156,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [exCandId, exStoryId, exJson, exSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [exAuthId, exStoryId, exNonce, `sha256:${exSha}`, pkgSha, keyId, exExp, exCandId, regVer, exSigned, exSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: exAuthId, storyId: exStoryId, nonce: exNonce, candidateSha256: `sha256:${exSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: exExp, candidateId: exCandId, registryVersion: regVer,
+      authorizationPayload: exSigned, signature: exSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
@@ -1366,11 +1470,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
          VALUES ($1, $2, $3, $4, $5)`,
         [rCandId, rStoryId, rPayloadStr, rSha, regVer],
       );
-      await client.query(
-        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-        [rAuthId, rStoryId, rNonce, `sha256:${rSha}`, pkgSha, keyId, rExp, rCandId, regVer, rSigned, rSig],
-      );
+      await insertVerifiedReleaseAuth(client, {
+        authorizationId: rAuthId, storyId: rStoryId, nonce: rNonce, candidateSha256: `sha256:${rSha}`,
+        packageSha256: pkgSha, keyId, expiresAt: rExp, candidateId: rCandId, registryVersion: regVer,
+        authorizationPayload: rSigned, signature: rSig,
+      });
       await client.query(
         `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
          VALUES ($1, $2, $3, $4, $5)`,
@@ -1445,11 +1549,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
          VALUES ($1, $2, $3, $4, $5)`,
         [aCandId, aStoryId, aPayloadStr, aSha, regVer],
       );
-      await client.query(
-        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-        [aAuthId, aStoryId, aNonce, `sha256:${aSha}`, pkgSha, keyId, aExp, aCandId, regVer, aSigned, aSig],
-      );
+      await insertVerifiedReleaseAuth(client, {
+        authorizationId: aAuthId, storyId: aStoryId, nonce: aNonce, candidateSha256: `sha256:${aSha}`,
+        packageSha256: pkgSha, keyId, expiresAt: aExp, candidateId: aCandId, registryVersion: regVer,
+        authorizationPayload: aSigned, signature: aSig,
+      });
       await client.query(
         `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
          VALUES ($1, $2, $3, $4, $5)`,
@@ -1511,11 +1615,11 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
        VALUES ($1, $2, $3, $4, $5)`,
       [missCandId, missStoryId, missPayloadJson, missSha, regVer],
     );
-    await client.query(
-      `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
-       VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
-      [missAuthId, missStoryId, missNonce, `sha256:${missSha}`, pkgSha, keyId, missExp, missCandId, regVer, missSigned, missSig],
-    );
+    await insertVerifiedReleaseAuth(client, {
+      authorizationId: missAuthId, storyId: missStoryId, nonce: missNonce, candidateSha256: `sha256:${missSha}`,
+      packageSha256: pkgSha, keyId, expiresAt: missExp, candidateId: missCandId, registryVersion: regVer,
+      authorizationPayload: missSigned, signature: missSig,
+    });
     await client.query(
       `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
        VALUES ($1, $2, $3, $4, $5)`,
