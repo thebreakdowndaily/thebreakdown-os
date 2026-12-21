@@ -424,7 +424,23 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       GRANT p6_intermediate_role TO publisher_worker_login;
       GRANT pg_read_all_data TO p6_intermediate_role;
       GRANT pg_read_all_data TO publisher_worker;
+      -- IR-005 multi-grantor adversarial test: TWO independent grantors grant publisher_worker -> authenticator
+      CREATE ROLE p6_grantor_a NOLOGIN;
+      GRANT publisher_worker TO p6_grantor_a WITH ADMIN TRUE;
+      GRANT publisher_worker TO authenticator;
     `);
+    await client.query(`SET LOCAL ROLE p6_grantor_a; GRANT publisher_worker TO authenticator; RESET ROLE;`);
+    const { rows: [preDualGrant] } = await client.query(`
+      SELECT count(DISTINCT am.grantor)::int AS grantor_cnt
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      WHERE r.rolname = 'publisher_worker' AND m.rolname = 'authenticator'
+    `);
+    assert(
+      preDualGrant.grantor_cnt === 2,
+      `${pathLabel}: IR-005 seeded 2 distinct grantors for publisher_worker -> authenticator before migration`,
+    );
 
     if (pathLabel === 'PathB-Staging') {
       // Apply exact archived Staging 038 prerequisites + verbatim Staging 039 (20261204191311, 96,918 bytes)
@@ -774,7 +790,12 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
         [badOpId, `op-${badOpId}`, storyId, candId, badAuthId, schedId],
       );
       const { rows: [badRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [badOpId]);
-      assert(badRes.r.success === false && badRes.r.code === '23514', `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`);
+      assert(
+        badRes.r.success === false
+          && badRes.r.code === '23514'
+          && /Ed25519 cryptographic signature verification failed/i.test(String(badRes.r.detail ?? '')),
+        `${pathLabel}: forged/wrong-key Ed25519 signature rejected (23514)`,
+      );
     }
 
     // Test 5b: JSON overallPassed=true WITHOUT authenticated GSR ledger quorum is REJECTED
@@ -1105,14 +1126,21 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
           [pCandId, pStoryId, omPayloadStr, omPayloadSha, regVer],
         );
       } catch (err: any) {
-        if (err?.code === '23514' && /Publication Candidate Violation/i.test(String(err?.message ?? ''))) {
+        const msg = String(err?.message ?? '');
+        const where = String(err?.where ?? '');
+        const expectedTriggerKey = omittedKey === 'id' ? /payload story id \(missing\)/i : new RegExp(omittedKey, 'i');
+        if (
+          err?.code === '23514'
+          && /trg_publication_candidates_guard/i.test(where)
+          && expectedTriggerKey.test(msg)
+        ) {
           omRejectedAtInsert = true;
         } else {
           throw err;
         }
       }
       if (omRejectedAtInsert) {
-        assert(true, `${pathLabel}: omitting canonical key "${omittedKey}" fails closed at candidate trigger (23514)`);
+        assert(true, `${pathLabel}: omitting canonical key "${omittedKey}" fails closed at trg_publication_candidates_guard (23514)`);
       } else {
         await insertVerifiedReleaseAuth(client, {
           authorizationId: pAuthId, storyId: pStoryId, nonce: pNonce, candidateSha256: `sha256:${omPayloadSha}`,
@@ -1250,12 +1278,13 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await runnerClient.query('ROLLBACK');
     }
 
-    // Audit pg_auth_members bidirectionally:
+    // Audit pg_auth_members bidirectionally (including grantor):
     // 1. Incoming edges into the 5 protected roles
     const { rows: authMemberEdges } = await client.query(`
       SELECT
         r.rolname AS target_role,
         m.rolname AS member_role,
+        g.rolname AS grantor_role,
         m.rolcanlogin,
         m.rolinherit,
         m.rolsuper,
@@ -1269,21 +1298,24 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       FROM pg_auth_members am
       JOIN pg_roles r ON r.oid = am.roleid
       JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
       WHERE r.rolname = ANY($1::text[])
         AND NOT m.rolsuper
-      ORDER BY r.rolname, m.rolname
+        AND m.rolname NOT IN ('postgres', 'supabase_admin')
+      ORDER BY r.rolname, m.rolname, g.rolname
     `, [protectedTrustRoles]);
     const expectedAllowedEdges = [
-      { target_role: 'eic_key_registry_admin', member_role: 'eic_key_registry_admin_login' },
-      { target_role: 'phase6_evidence_writer', member_role: 'phase6_runner' },
-      { target_role: 'phase6_key_registry_admin', member_role: 'phase6_key_registry_admin_login' },
-      { target_role: 'publisher_worker', member_role: 'publisher_worker_login' },
+      { target_role: 'eic_key_registry_admin', member_role: 'eic_key_registry_admin_login', grantor_role: 'postgres' },
+      { target_role: 'phase6_evidence_writer', member_role: 'phase6_runner', grantor_role: 'postgres' },
+      { target_role: 'phase6_key_registry_admin', member_role: 'phase6_key_registry_admin_login', grantor_role: 'postgres' },
+      { target_role: 'publisher_worker', member_role: 'publisher_worker_login', grantor_role: 'postgres' },
     ];
     assert(
       authMemberEdges.length === expectedAllowedEdges.length
         && authMemberEdges.every((e: any, idx: number) =>
           e.target_role === expectedAllowedEdges[idx].target_role
           && e.member_role === expectedAllowedEdges[idx].member_role
+          && e.grantor_role === expectedAllowedEdges[idx].grantor_role
           && e.rolcanlogin === true
           && e.rolinherit === false
           && e.rolsuper === false
@@ -1295,26 +1327,41 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
           && e.inherit_option === false
           && e.set_option === true
         ),
-      `${pathLabel}: pg_auth_members incoming audit matches exact 4 least-privilege edges (found: ${JSON.stringify(authMemberEdges)})`,
+      `${pathLabel}: pg_auth_members incoming audit matches exact 4 least-privilege edges with expected grantor (found: ${JSON.stringify(authMemberEdges)})`,
     );
 
-    // 2. Outgoing edges from protected roles (must be 0) and dedicated logins (must be exact 4)
+    // 2. Outgoing edges from protected roles (must be 0) and dedicated logins (must be exact 4, including grantor)
     const { rows: outgoingEdges } = await client.query(`
-      SELECT r.rolname AS target_role, m.rolname AS member_role
+      SELECT r.rolname AS target_role, m.rolname AS member_role, g.rolname AS grantor_role
       FROM pg_auth_members am
       JOIN pg_roles r ON r.oid = am.roleid
       JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
       WHERE m.rolname = ANY($1::text[])
-      ORDER BY r.rolname, m.rolname
+      ORDER BY r.rolname, m.rolname, g.rolname
     `, [[...protectedTrustRoles, 'publisher_worker_login', 'phase6_runner', 'eic_key_registry_admin_login', 'phase6_key_registry_admin_login']]);
     assert(
       outgoingEdges.length === expectedAllowedEdges.length
         && outgoingEdges.every((e: any, idx: number) =>
           e.target_role === expectedAllowedEdges[idx].target_role
           && e.member_role === expectedAllowedEdges[idx].member_role
+          && e.grantor_role === expectedAllowedEdges[idx].grantor_role
         ),
-      `${pathLabel}: pg_auth_members outgoing audit matches exact 4 documented memberships with 0 extra roles (found: ${JSON.stringify(outgoingEdges)})`,
+      `${pathLabel}: pg_auth_members outgoing audit matches exact 4 documented memberships + grantor with 0 extra roles (found: ${JSON.stringify(outgoingEdges)})`,
     );
+
+    // IR-005 Point 5: Even when postgres session executes SET LOCAL ROLE publication_security_owner,
+    // fn_execute_publication MUST still reject because session_user = 'postgres'
+    await client.query('BEGIN');
+    await client.query('SET LOCAL ROLE publication_security_owner');
+    const { rows: [who] } = await client.query(`SELECT session_user AS su, current_user AS cu`);
+    assert(who.su === 'postgres' && who.cu === 'publication_security_owner', `${pathLabel}: session switched current_user to publication_security_owner while session_user remains postgres`);
+    await assertRejects(
+      () => client.query(`SELECT public.fn_execute_publication($1)`, [opId]),
+      /28000|session role postgres may not execute publication/i,
+      `${pathLabel}: IR-005 postgres session CANNOT execute fn_execute_publication even after SET LOCAL ROLE publication_security_owner`,
+    );
+    await client.query('ROLLBACK');
 
     // IR-003: fail-closed abort tests for CREATEDB, REPLICATION, BYPASSRLS
     for (const [attrSql, attrPattern] of [

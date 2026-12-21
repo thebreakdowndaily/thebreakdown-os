@@ -109,10 +109,12 @@ BEGIN
   FOR v_edge IN
     SELECT
       r.rolname AS target_role,
-      m.rolname AS member_role
+      m.rolname AS member_role,
+      g.rolname AS grantor_role
     FROM pg_auth_members am
     JOIN pg_roles r ON r.oid = am.roleid
     JOIN pg_roles m ON m.oid = am.member
+    JOIN pg_roles g ON g.oid = am.grantor
     WHERE r.rolname = ANY(ARRAY[
       'publisher_worker',
       'publication_security_owner',
@@ -129,7 +131,11 @@ BEGIN
       OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
       OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
     ) THEN
-      EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      IF v_pg_version_num >= 160000 AND v_edge.grantor_role IS DISTINCT FROM current_user THEN
+        EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
+      ELSE
+        EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      END IF;
     END IF;
   END LOOP;
 
@@ -139,10 +145,12 @@ BEGIN
   FOR v_edge IN
     SELECT
       r.rolname AS target_role,
-      m.rolname AS member_role
+      m.rolname AS member_role,
+      g.rolname AS grantor_role
     FROM pg_auth_members am
     JOIN pg_roles r ON r.oid = am.roleid
     JOIN pg_roles m ON m.oid = am.member
+    JOIN pg_roles g ON g.oid = am.grantor
     WHERE m.rolname = ANY(ARRAY[
       'publisher_worker',
       'publication_security_owner',
@@ -161,7 +169,11 @@ BEGIN
       OR (v_edge.member_role = 'eic_key_registry_admin_login' AND v_edge.target_role = 'eic_key_registry_admin')
       OR (v_edge.member_role = 'phase6_key_registry_admin_login' AND v_edge.target_role = 'phase6_key_registry_admin')
     ) THEN
-      EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      IF v_pg_version_num >= 160000 AND v_edge.grantor_role IS DISTINCT FROM current_user THEN
+        EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
+      ELSE
+        EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      END IF;
     END IF;
   END LOOP;
 
@@ -216,6 +228,7 @@ BEGIN
       SELECT
         r.rolname AS target_role,
         m.rolname AS member_role,
+        g.rolname AS grantor_role,
         m.rolcanlogin AS member_can_login,
         m.rolinherit AS member_inherit,
         m.rolsuper AS member_super,
@@ -226,6 +239,7 @@ BEGIN
       FROM pg_auth_members am
       JOIN pg_roles r ON r.oid = am.roleid
       JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
       WHERE r.rolname = ANY(ARRAY[
         'publisher_worker',
         'publication_security_owner',
@@ -248,6 +262,7 @@ BEGIN
       SELECT
         r.rolname AS target_role,
         m.rolname AS member_role,
+        g.rolname AS grantor_role,
         m.rolcanlogin AS member_can_login,
         m.rolinherit AS member_inherit,
         m.rolsuper AS member_super,
@@ -258,6 +273,7 @@ BEGIN
       FROM pg_auth_members am
       JOIN pg_roles r ON r.oid = am.roleid
       JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
       WHERE r.rolname = ANY(ARRAY[
         'publisher_worker',
         'publication_security_owner',
@@ -284,8 +300,8 @@ BEGIN
       OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
       OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
     ) THEN
-      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized incoming pg_auth_members edge % -> % remains after revocation',
-        v_edge.member_role, v_edge.target_role;
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized incoming pg_auth_members edge % -> % (granted by %) remains after revocation',
+        v_edge.member_role, v_edge.target_role, v_edge.grantor_role;
     END IF;
 
     IF NOT (
@@ -316,10 +332,12 @@ BEGIN
   FOR v_edge IN
     SELECT
       r.rolname AS target_role,
-      m.rolname AS member_role
+      m.rolname AS member_role,
+      g.rolname AS grantor_role
     FROM pg_auth_members am
     JOIN pg_roles r ON r.oid = am.roleid
     JOIN pg_roles m ON m.oid = am.member
+    JOIN pg_roles g ON g.oid = am.grantor
     WHERE m.rolname = ANY(ARRAY[
       'publisher_worker',
       'publication_security_owner',
@@ -338,8 +356,8 @@ BEGIN
       OR (v_edge.member_role = 'eic_key_registry_admin_login' AND v_edge.target_role = 'eic_key_registry_admin')
       OR (v_edge.member_role = 'phase6_key_registry_admin_login' AND v_edge.target_role = 'phase6_key_registry_admin')
     ) THEN
-      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized outgoing pg_auth_members edge % -> % remains after revocation',
-        v_edge.member_role, v_edge.target_role;
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized outgoing pg_auth_members edge % -> % (granted by %) remains after revocation',
+        v_edge.member_role, v_edge.target_role, v_edge.grantor_role;
     END IF;
   END LOOP;
 
