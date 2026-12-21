@@ -1,18 +1,18 @@
-# Environment Provisioning Requirements (P0.4.3 Update)
+# Environment Provisioning Requirements (P0.4.4 Update)
 
 These prerequisites are **external** to the repository and were **NOT** modified during this task (Supabase Free-plan compatible; no paid services required):
 
-## Permitted Incoming `pg_auth_members` Role Graph (Strict Allowlist)
+## Permitted Incoming `pg_auth_members` Role Graph (Strict Allowlist & Options)
 
-Migration `20261220160000_canonical_publication_trust_boundary.sql` enumerates `pg_auth_members` for all five protected `NOLOGIN NOINHERIT` trust-boundary roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`), **revokes every unauthorized non-superuser incoming edge** (including intermediate `NOLOGIN` groups), and **aborts with an exception** if any untrusted principal (`anon`, `authenticated`, `authenticator`, `service_role`, `publication_broker`) or cross-role edge retains effective membership after revocation.
+Migration `20261220160000_canonical_publication_trust_boundary.sql` enumerates `pg_auth_members` for all five protected `NOLOGIN NOINHERIT` trust-boundary roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`), **revokes every unauthorized non-superuser incoming edge** (including intermediate `NOLOGIN` groups), and **aborts with an exception** if any untrusted principal (`anon`, `authenticated`, `authenticator`, `service_role`, `publication_broker`) or cross-role edge retains effective membership, or if any allowlisted login role/edge has invalid attributes or membership options.
 
-Only these four explicitly documented `LOGIN NOINHERIT` incoming edges are preserved by the migration:
-- `publisher_worker_login` → `publisher_worker`
-- `phase6_runner` → `phase6_evidence_writer`
-- `eic_key_registry_admin_login` → `eic_key_registry_admin`
-- `phase6_key_registry_admin_login` → `phase6_key_registry_admin`
+Only these four explicitly documented `LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE` incoming edges are preserved by the migration, and on PostgreSQL 16+ they **must** be granted with `WITH ADMIN FALSE, INHERIT FALSE, SET TRUE` (`admin_option = false`, `inherit_option = false`, `set_option = true` in `pg_auth_members`; on PostgreSQL < 16 `admin_option = false` and `rolinherit = false` are enforced, and missing catalog columns fail clearly):
+- `publisher_worker_login` → `publisher_worker` (`GRANT publisher_worker TO publisher_worker_login WITH INHERIT FALSE, SET TRUE;`)
+- `phase6_runner` → `phase6_evidence_writer` (`GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT FALSE, SET TRUE;`)
+- `eic_key_registry_admin_login` → `eic_key_registry_admin` (`GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;`)
+- `phase6_key_registry_admin_login` → `phase6_key_registry_admin` (`GRANT phase6_key_registry_admin TO phase6_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;`)
 
-Any other intermediate group or unapproved login role granted to a protected role is automatically revoked during migration (and if an untrusted role is granted an allowlisted login role such as `anon -> publisher_worker_login`, the migration fails closed and aborts).
+Any other intermediate group or unapproved login role granted to a protected role is automatically revoked during migration. If an untrusted role is granted an allowlisted login role (e.g. `anon -> publisher_worker_login`), or an allowlisted edge has `ADMIN OPTION`, `INHERIT OPTION`, missing `SET OPTION`, `CREATEROLE`, `SUPERUSER`, `INHERIT`, or `NOLOGIN`, the migration **fails closed and aborts**.
 
 1. **Dedicated `publisher_worker_login` Execution Login (out-of-band):**
    - Preserve `publisher_worker` and `publication_security_owner` as `NOLOGIN NOINHERIT`.

@@ -62,26 +62,47 @@ END $$;
 -- transitive role-graph isolation via pg_auth_members across all protected
 -- trust-boundary roles.
 --
--- Explicitly permitted non-superuser incoming edges (must be LOGIN NOINHERIT):
---   - publisher_worker_login         -> publisher_worker
---   - phase6_runner                  -> phase6_evidence_writer
---   - eic_key_registry_admin_login   -> eic_key_registry_admin
+-- Explicitly permitted non-superuser incoming edges (must be LOGIN NOINHERIT,
+-- NOSUPERUSER, NOCREATEROLE, with pg_auth_members options:
+-- admin_option=false, inherit_option=false, set_option=true on PG16+):
+--   - publisher_worker_login          -> publisher_worker
+--   - phase6_runner                   -> phase6_evidence_writer
+--   - eic_key_registry_admin_login    -> eic_key_registry_admin
 --   - phase6_key_registry_admin_login -> phase6_key_registry_admin
 DO $$
 DECLARE
+  v_pg_version_num INTEGER := current_setting('server_version_num')::integer;
+  v_has_admin_opt BOOLEAN;
+  v_has_inherit_opt BOOLEAN;
+  v_has_set_opt BOOLEAN;
   v_edge RECORD;
   v_untrusted TEXT;
   v_protected TEXT;
   v_other TEXT;
+  v_audit_sql TEXT;
 BEGIN
+  -- 0. Major-version compatibility check for pg_auth_members option columns.
+  SELECT
+    EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pg_catalog.pg_auth_members'::regclass AND attname = 'admin_option' AND NOT attisdropped),
+    EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pg_catalog.pg_auth_members'::regclass AND attname = 'inherit_option' AND NOT attisdropped),
+    EXISTS (SELECT 1 FROM pg_attribute WHERE attrelid = 'pg_catalog.pg_auth_members'::regclass AND attname = 'set_option' AND NOT attisdropped)
+  INTO v_has_admin_opt, v_has_inherit_opt, v_has_set_opt;
+
+  IF NOT v_has_admin_opt THEN
+    RAISE EXCEPTION 'Trust-boundary role-graph check failed: pg_auth_members.admin_option column unavailable on PostgreSQL %', v_pg_version_num;
+  END IF;
+  IF v_pg_version_num >= 160000 AND (NOT v_has_inherit_opt OR NOT v_has_set_opt) THEN
+    RAISE EXCEPTION 'Trust-boundary role-graph check failed: pg_auth_members.inherit_option/set_option unavailable on PostgreSQL %', v_pg_version_num;
+  END IF;
+
   -- 1. Enumerate every direct incoming edge in pg_auth_members to the 5 protected
-  --    trust-boundary roles and revoke any edge not in the explicit allowlist.
+  --    trust-boundary roles and revoke any edge outside the 4-pair allowlist.
+  --    Allowlisted pairs are NOT silently revoked here so that invalid role
+  --    attributes or invalid membership options fail closed in Step 4.
   FOR v_edge IN
     SELECT
       r.rolname AS target_role,
-      m.rolname AS member_role,
-      m.rolcanlogin AS member_can_login,
-      m.rolinherit AS member_inherit
+      m.rolname AS member_role
     FROM pg_auth_members am
     JOIN pg_roles r ON r.oid = am.roleid
     JOIN pg_roles m ON m.oid = am.member
@@ -95,14 +116,10 @@ BEGIN
       AND NOT m.rolsuper
   LOOP
     IF NOT (
-      (
-        (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
-        OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
-        OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
-        OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
-      )
-      AND v_edge.member_can_login = true
-      AND v_edge.member_inherit = false
+      (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
+      OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
+      OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
+      OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
     ) THEN
       EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
     END IF;
@@ -151,38 +168,105 @@ BEGIN
     END LOOP;
   END LOOP;
 
-  -- 4. Mandatory pg_auth_members post-revocation audit: abort if any
-  --    unauthorized non-superuser incoming edge remains.
-  FOR v_edge IN
-    SELECT
-      r.rolname AS target_role,
-      m.rolname AS member_role,
-      m.rolcanlogin AS member_can_login,
-      m.rolinherit AS member_inherit
-    FROM pg_auth_members am
-    JOIN pg_roles r ON r.oid = am.roleid
-    JOIN pg_roles m ON m.oid = am.member
-    WHERE r.rolname = ANY(ARRAY[
-      'publisher_worker',
-      'publication_security_owner',
-      'eic_key_registry_admin',
-      'phase6_evidence_writer',
-      'phase6_key_registry_admin'
-    ])
-      AND NOT m.rolsuper
-  LOOP
+  -- 4. Mandatory pg_auth_members + pg_roles post-migration audit:
+  --    Abort if any unauthorized incoming edge remains, or if any allowlisted
+  --    login identity or membership option deviates from exact requirements.
+  IF v_pg_version_num >= 160000 THEN
+    v_audit_sql := $q$
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        m.rolcanlogin AS member_can_login,
+        m.rolinherit AS member_inherit,
+        m.rolsuper AS member_super,
+        m.rolcreaterole AS member_createrole,
+        am.admin_option AS admin_option,
+        am.inherit_option AS inherit_option,
+        am.set_option AS set_option
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      WHERE r.rolname = ANY(ARRAY[
+        'publisher_worker',
+        'publication_security_owner',
+        'eic_key_registry_admin',
+        'phase6_evidence_writer',
+        'phase6_key_registry_admin'
+      ])
+        AND (
+          NOT m.rolsuper
+          OR m.rolname = ANY(ARRAY[
+            'publisher_worker_login',
+            'phase6_runner',
+            'eic_key_registry_admin_login',
+            'phase6_key_registry_admin_login'
+          ])
+        )
+    $q$;
+  ELSE
+    v_audit_sql := $q$
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        m.rolcanlogin AS member_can_login,
+        m.rolinherit AS member_inherit,
+        m.rolsuper AS member_super,
+        m.rolcreaterole AS member_createrole,
+        am.admin_option AS admin_option,
+        false AS inherit_option,
+        true AS set_option
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      WHERE r.rolname = ANY(ARRAY[
+        'publisher_worker',
+        'publication_security_owner',
+        'eic_key_registry_admin',
+        'phase6_evidence_writer',
+        'phase6_key_registry_admin'
+      ])
+        AND (
+          NOT m.rolsuper
+          OR m.rolname = ANY(ARRAY[
+            'publisher_worker_login',
+            'phase6_runner',
+            'eic_key_registry_admin_login',
+            'phase6_key_registry_admin_login'
+          ])
+        )
+    $q$;
+  END IF;
+
+  FOR v_edge IN EXECUTE v_audit_sql LOOP
     IF NOT (
-      (
-        (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
-        OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
-        OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
-        OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
-      )
-      AND v_edge.member_can_login = true
-      AND v_edge.member_inherit = false
+      (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
+      OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
+      OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
+      OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
     ) THEN
       RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized incoming pg_auth_members edge % -> % remains after revocation',
         v_edge.member_role, v_edge.target_role;
+    END IF;
+
+    IF NOT (
+      v_edge.member_can_login = true
+      AND v_edge.member_inherit = false
+      AND v_edge.member_super = false
+      AND v_edge.member_createrole = false
+    ) THEN
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: allowlisted login role % -> % has invalid role attributes (rolcanlogin=%, rolinherit=%, rolsuper=%, rolcreaterole=%; expected true, false, false, false)',
+        v_edge.member_role, v_edge.target_role,
+        v_edge.member_can_login, v_edge.member_inherit, v_edge.member_super, v_edge.member_createrole;
+    END IF;
+
+    IF NOT (
+      v_edge.admin_option = false
+      AND v_edge.inherit_option = false
+      AND v_edge.set_option = true
+    ) THEN
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: allowlisted membership % -> % has invalid pg_auth_members options (admin_option=%, inherit_option=%, set_option=%; expected false, false, true)',
+        v_edge.member_role, v_edge.target_role,
+        v_edge.admin_option, v_edge.inherit_option, v_edge.set_option;
     END IF;
   END LOOP;
 END $$;

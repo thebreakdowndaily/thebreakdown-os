@@ -345,12 +345,22 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await applySqlFile(client, path.join(migDir, f));
     }
 
-    // Seed adversarial intermediate-role graph + explicitly allowed execution logins BEFORE canonical migration
+    // Seed adversarial intermediate-role graph + all 4 explicitly allowed execution logins BEFORE canonical migration
     await client.query(`
       DO $$
       DECLARE v_r TEXT;
       BEGIN
-        FOREACH v_r IN ARRAY ARRAY['publisher_worker', 'phase6_evidence_writer', 'publication_security_owner', 'publication_broker', 'p6_intermediate_role', 'p6_intermediate_role_2', 'p6_intermediate_role_3'] LOOP
+        FOREACH v_r IN ARRAY ARRAY[
+          'publisher_worker',
+          'phase6_evidence_writer',
+          'publication_security_owner',
+          'eic_key_registry_admin',
+          'phase6_key_registry_admin',
+          'publication_broker',
+          'p6_intermediate_role',
+          'p6_intermediate_role_2',
+          'p6_intermediate_role_3'
+        ] LOOP
           IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_r) THEN
             EXECUTE format('CREATE ROLE %I NOLOGIN NOINHERIT', v_r);
           END IF;
@@ -362,10 +372,14 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       GRANT p6_intermediate_role_2 TO service_role;
       GRANT publication_security_owner TO p6_intermediate_role_3;
       GRANT p6_intermediate_role_3 TO publication_broker;
-      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT;
-      GRANT publisher_worker TO publisher_worker_login;
-      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT;
-      GRANT phase6_evidence_writer TO phase6_runner;
+      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      GRANT publisher_worker TO publisher_worker_login WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE eic_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE phase6_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      GRANT phase6_key_registry_admin TO phase6_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
     `);
 
     if (pathLabel === 'PathB-Staging') {
@@ -393,22 +407,24 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     await applySqlFile(client, canonFile);
     assert(true, `${pathLabel}: canonical forward migration applied twice idempotently`);
 
-    // Verify adversarial intermediate-role paths were severed and allowed logins survived
+    // Verify adversarial intermediate-role paths were severed and all 4 allowed logins survived
     const { rows: [advCheck] } = await client.query(`
       SELECT
         pg_has_role('anon', 'publisher_worker', 'member') AS anon_via_int,
         pg_has_role('service_role', 'phase6_evidence_writer', 'member') AS sr_via_int,
         pg_has_role('publication_broker', 'publication_security_owner', 'member') AS broker_via_int,
         pg_has_role('publisher_worker_login', 'publisher_worker', 'member') AS pw_login_ok,
-        pg_has_role('phase6_runner', 'phase6_evidence_writer', 'member') AS p6_runner_ok
+        pg_has_role('phase6_runner', 'phase6_evidence_writer', 'member') AS p6_runner_ok,
+        pg_has_role('eic_key_registry_admin_login', 'eic_key_registry_admin', 'member') AS eic_admin_ok,
+        pg_has_role('phase6_key_registry_admin_login', 'phase6_key_registry_admin', 'member') AS p6_admin_ok
     `);
     assert(
       advCheck.anon_via_int === false && advCheck.sr_via_int === false && advCheck.broker_via_int === false,
       `${pathLabel}: migration severed all 3 adversarial intermediate-role paths (anon->p6_intermediate_role->publisher_worker, service_role->p6_intermediate_role_2->phase6_evidence_writer, publication_broker->p6_intermediate_role_3->publication_security_owner)`,
     );
     assert(
-      advCheck.pw_login_ok === true && advCheck.p6_runner_ok === true,
-      `${pathLabel}: explicitly allowed publisher_worker_login -> publisher_worker and phase6_runner -> phase6_evidence_writer preserved`,
+      advCheck.pw_login_ok === true && advCheck.p6_runner_ok === true && advCheck.eic_admin_ok === true && advCheck.p6_admin_ok === true,
+      `${pathLabel}: all 4 explicitly allowed login -> privilege-role memberships preserved`,
     );
 
     // Verify pgcrypto / Ed25519 helper existence
@@ -1105,29 +1121,91 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await runnerClient.query('ROLLBACK');
     }
 
-    // Audit pg_auth_members directly: only publisher_worker_login -> publisher_worker and phase6_runner -> phase6_evidence_writer may exist among non-superusers
-    const { rows: unexpectedEdges } = await client.query(`
-      SELECT r.rolname AS target_role, m.rolname AS member_role
+    // Audit pg_auth_members directly: validate BOTH membership identity AND membership options + role attributes
+    const { rows: authMemberEdges } = await client.query(`
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        m.rolcanlogin,
+        m.rolinherit,
+        m.rolsuper,
+        m.rolcreaterole,
+        am.admin_option,
+        am.inherit_option,
+        am.set_option
       FROM pg_auth_members am
       JOIN pg_roles r ON r.oid = am.roleid
       JOIN pg_roles m ON m.oid = am.member
       WHERE r.rolname = ANY($1::text[])
         AND NOT m.rolsuper
-        AND NOT (r.rolname = 'publisher_worker' AND m.rolname = 'publisher_worker_login')
-        AND NOT (r.rolname = 'phase6_evidence_writer' AND m.rolname = 'phase6_runner')
+      ORDER BY r.rolname, m.rolname
     `, [protectedTrustRoles]);
+    const expectedAllowedEdges = [
+      { target_role: 'eic_key_registry_admin', member_role: 'eic_key_registry_admin_login' },
+      { target_role: 'phase6_evidence_writer', member_role: 'phase6_runner' },
+      { target_role: 'phase6_key_registry_admin', member_role: 'phase6_key_registry_admin_login' },
+      { target_role: 'publisher_worker', member_role: 'publisher_worker_login' },
+    ];
     assert(
-      unexpectedEdges.length === 0,
-      `${pathLabel}: pg_auth_members has zero unexpected non-superuser edges into protected trust-boundary roles (found: ${JSON.stringify(unexpectedEdges)})`,
+      authMemberEdges.length === expectedAllowedEdges.length
+        && authMemberEdges.every((e: any, idx: number) =>
+          e.target_role === expectedAllowedEdges[idx].target_role
+          && e.member_role === expectedAllowedEdges[idx].member_role
+          && e.rolcanlogin === true
+          && e.rolinherit === false
+          && e.rolsuper === false
+          && e.rolcreaterole === false
+          && e.admin_option === false
+          && e.inherit_option === false
+          && e.set_option === true
+        ),
+      `${pathLabel}: pg_auth_members has exact 4 allowlisted edges with LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE and admin_option=false, inherit_option=false, set_option=true (found: ${JSON.stringify(authMemberEdges)})`,
     );
 
-    // Fail-closed abort proof: if an untrusted role is granted an allowlisted login role (anon -> publisher_worker_login -> publisher_worker), migration MUST abort
+    // Fail-closed abort proof: indirect path via allowlisted login
     await client.query('BEGIN');
     await client.query('GRANT publisher_worker_login TO anon');
     await assertRejects(
       () => applySqlFile(client, canonFile),
       /Trust-boundary role-graph violation/i,
       `${pathLabel}: migration fails closed with explicit exception when indirect path via allowlisted login exists`,
+    );
+    await client.query('ROLLBACK');
+
+    // Adversarial membership-option tests (P0.4.4): ADMIN OPTION, INHERIT OPTION, missing SET OPTION, CREATEROLE
+    await client.query('BEGIN');
+    await client.query('GRANT publisher_worker TO publisher_worker_login WITH ADMIN TRUE');
+    await assertRejects(
+      () => applySqlFile(client, canonFile),
+      /Trust-boundary role-graph violation.*admin_option=(?:t|true)/i,
+      `${pathLabel}: allowlisted edge with ADMIN OPTION fails closed`,
+    );
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await client.query('GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT TRUE');
+    await assertRejects(
+      () => applySqlFile(client, canonFile),
+      /Trust-boundary role-graph violation.*inherit_option=(?:t|true)/i,
+      `${pathLabel}: allowlisted edge with INHERIT OPTION fails closed`,
+    );
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await client.query('GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH SET FALSE');
+    await assertRejects(
+      () => applySqlFile(client, canonFile),
+      /Trust-boundary role-graph violation.*set_option=(?:f|false)/i,
+      `${pathLabel}: allowlisted edge without SET OPTION fails closed`,
+    );
+    await client.query('ROLLBACK');
+
+    await client.query('BEGIN');
+    await client.query('ALTER ROLE phase6_key_registry_admin_login CREATEROLE');
+    await assertRejects(
+      () => applySqlFile(client, canonFile),
+      /Trust-boundary role-graph violation.*rolcreaterole=(?:t|true)/i,
+      `${pathLabel}: allowlisted login with CREATEROLE fails closed`,
     );
     await client.query('ROLLBACK');
 
