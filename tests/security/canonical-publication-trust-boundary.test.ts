@@ -372,14 +372,22 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       GRANT p6_intermediate_role_2 TO service_role;
       GRANT publication_security_owner TO p6_intermediate_role_3;
       GRANT p6_intermediate_role_3 TO publication_broker;
-      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
       GRANT publisher_worker TO publisher_worker_login WITH INHERIT FALSE, SET TRUE;
-      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
       GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT FALSE, SET TRUE;
-      CREATE ROLE eic_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      CREATE ROLE eic_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
       GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
-      CREATE ROLE phase6_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE;
+      CREATE ROLE phase6_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
       GRANT phase6_key_registry_admin TO phase6_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
+      -- IR-001 adversarial outgoing memberships & intermediate paths (must be stripped by migration)
+      GRANT pg_read_all_data TO publisher_worker_login;
+      GRANT pg_read_all_data TO phase6_runner;
+      GRANT service_role TO publisher_worker_login;
+      GRANT service_role TO phase6_runner;
+      GRANT p6_intermediate_role TO publisher_worker_login;
+      GRANT pg_read_all_data TO p6_intermediate_role;
+      GRANT pg_read_all_data TO publisher_worker;
     `);
 
     if (pathLabel === 'PathB-Staging') {
@@ -425,6 +433,23 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     assert(
       advCheck.pw_login_ok === true && advCheck.p6_runner_ok === true && advCheck.eic_admin_ok === true && advCheck.p6_admin_ok === true,
       `${pathLabel}: all 4 explicitly allowed login -> privilege-role memberships preserved`,
+    );
+
+    // IR-001: verify outgoing pg_read_all_data / service_role / intermediate memberships were stripped
+    const { rows: [outCheck] } = await client.query(`
+      SELECT
+        pg_has_role('publisher_worker_login', 'pg_read_all_data', 'member') AS pw_read_all,
+        pg_has_role('phase6_runner', 'pg_read_all_data', 'member') AS p6_read_all,
+        pg_has_role('publisher_worker_login', 'service_role', 'member') AS pw_sr,
+        pg_has_role('phase6_runner', 'service_role', 'member') AS p6_sr,
+        pg_has_role('publisher_worker_login', 'p6_intermediate_role', 'member') AS pw_int,
+        pg_has_role('publisher_worker', 'pg_read_all_data', 'member') AS prot_read_all
+    `);
+    assert(
+      outCheck.pw_read_all === false && outCheck.p6_read_all === false
+        && outCheck.pw_sr === false && outCheck.p6_sr === false
+        && outCheck.pw_int === false && outCheck.prot_read_all === false,
+      `${pathLabel}: IR-001 stripped all outgoing pg_read_all_data, service_role, and intermediate memberships from dedicated logins and protected roles`,
     );
 
     // Verify pgcrypto / Ed25519 helper existence
@@ -1101,27 +1126,28 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       await probeClient.end().catch(() => {});
     }
 
-    // Cross-isolation: publisher_worker_login & phase6_runner cannot assume other protected roles
-    for (const otherRole of ['publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin'] as const) {
+    // Cross-isolation & IR-001 non-superuser login checks: workerClient & runnerClient cannot assume pg_read_all_data, service_role, or other protected roles
+    for (const forbiddenRole of ['pg_read_all_data', 'service_role', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin'] as const) {
       await workerClient.query('BEGIN');
       await assertRejects(
-        () => workerClient.query(`SET LOCAL ROLE ${otherRole}`),
+        () => workerClient.query(`SET LOCAL ROLE ${forbiddenRole}`),
         /42501|permission denied/i,
-        `${pathLabel}: publisher_worker_login cannot SET LOCAL ROLE ${otherRole}`,
+        `${pathLabel}: publisher_worker_login cannot SET LOCAL ROLE ${forbiddenRole}`,
       );
       await workerClient.query('ROLLBACK');
     }
-    for (const otherRole of ['publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_key_registry_admin'] as const) {
+    for (const forbiddenRole of ['pg_read_all_data', 'service_role', 'publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_key_registry_admin'] as const) {
       await runnerClient.query('BEGIN');
       await assertRejects(
-        () => runnerClient.query(`SET LOCAL ROLE ${otherRole}`),
+        () => runnerClient.query(`SET LOCAL ROLE ${forbiddenRole}`),
         /42501|permission denied/i,
-        `${pathLabel}: phase6_runner cannot SET LOCAL ROLE ${otherRole}`,
+        `${pathLabel}: phase6_runner cannot SET LOCAL ROLE ${forbiddenRole}`,
       );
       await runnerClient.query('ROLLBACK');
     }
 
-    // Audit pg_auth_members directly: validate BOTH membership identity AND membership options + role attributes
+    // Audit pg_auth_members bidirectionally:
+    // 1. Incoming edges into the 5 protected roles
     const { rows: authMemberEdges } = await client.query(`
       SELECT
         r.rolname AS target_role,
@@ -1130,6 +1156,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
         m.rolinherit,
         m.rolsuper,
         m.rolcreaterole,
+        m.rolcreatedb,
+        m.rolreplication,
+        m.rolbypassrls,
         am.admin_option,
         am.inherit_option,
         am.set_option
@@ -1155,12 +1184,49 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
           && e.rolinherit === false
           && e.rolsuper === false
           && e.rolcreaterole === false
+          && e.rolcreatedb === false
+          && e.rolreplication === false
+          && e.rolbypassrls === false
           && e.admin_option === false
           && e.inherit_option === false
           && e.set_option === true
         ),
-      `${pathLabel}: pg_auth_members has exact 4 allowlisted edges with LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE and admin_option=false, inherit_option=false, set_option=true (found: ${JSON.stringify(authMemberEdges)})`,
+      `${pathLabel}: pg_auth_members incoming audit matches exact 4 least-privilege edges (found: ${JSON.stringify(authMemberEdges)})`,
     );
+
+    // 2. Outgoing edges from protected roles (must be 0) and dedicated logins (must be exact 4)
+    const { rows: outgoingEdges } = await client.query(`
+      SELECT r.rolname AS target_role, m.rolname AS member_role
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      WHERE m.rolname = ANY($1::text[])
+      ORDER BY r.rolname, m.rolname
+    `, [[...protectedTrustRoles, 'publisher_worker_login', 'phase6_runner', 'eic_key_registry_admin_login', 'phase6_key_registry_admin_login']]);
+    assert(
+      outgoingEdges.length === expectedAllowedEdges.length
+        && outgoingEdges.every((e: any, idx: number) =>
+          e.target_role === expectedAllowedEdges[idx].target_role
+          && e.member_role === expectedAllowedEdges[idx].member_role
+        ),
+      `${pathLabel}: pg_auth_members outgoing audit matches exact 4 documented memberships with 0 extra roles (found: ${JSON.stringify(outgoingEdges)})`,
+    );
+
+    // IR-003: fail-closed abort tests for CREATEDB, REPLICATION, BYPASSRLS
+    for (const [attrSql, attrPattern] of [
+      ['CREATEDB', /rolcreatedb=(?:t|true)/i],
+      ['REPLICATION', /rolreplication=(?:t|true)/i],
+      ['BYPASSRLS', /rolbypassrls=(?:t|true)/i],
+    ] as const) {
+      await client.query('BEGIN');
+      await client.query(`ALTER ROLE publisher_worker_login ${attrSql}`);
+      await assertRejects(
+        () => applySqlFile(client, canonFile),
+        attrPattern,
+        `${pathLabel}: IR-003 dedicated login with ${attrSql} fails closed`,
+      );
+      await client.query('ROLLBACK');
+    }
 
     // Fail-closed abort proof: indirect path via allowlisted login
     await client.query('BEGIN');
@@ -1226,6 +1292,96 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       `${pathLabel}: service_role denied INSERT on gsr_phase6_signing_keys`,
     );
     await client.query('ROLLBACK');
+
+    // IR-002 Adversarial Canonical Ed25519 Key Tests:
+    // 1. Different actual keys have different canonical_key_fingerprint values
+    const { rows: [fpCompare] } = await client.query(
+      `SELECT
+         (SELECT canonical_key_fingerprint FROM public.eic_signing_keys WHERE key_id = $1) AS eic_cfp,
+         (SELECT canonical_key_fingerprint FROM newsroom.gsr_phase6_signing_keys WHERE key_id = $2) AS p6_cfp`,
+      [keyId, p6KeyId],
+    );
+    assert(
+      typeof fpCompare.eic_cfp === 'string' && fpCompare.eic_cfp.length === 64
+        && typeof fpCompare.p6_cfp === 'string' && fpCompare.p6_cfp.length === 64
+        && fpCompare.eic_cfp !== fpCompare.p6_cfp,
+      `${pathLabel}: IR-002 distinct Ed25519 keys have distinct 64-hex canonical_key_fingerprint values`,
+    );
+
+    // 2. Malformed SPKI, invalid curve point, and mismatched fingerprint rejected (23514)
+    const badPemCases: Array<[string, string, string]> = [
+      ['malformed_spki_no_markers', 'MCowBQYDK2VwAyEA' + 'A'.repeat(43) + '=', 'f'.repeat(64)],
+      ['wrong_oid_spki', '-----BEGIN PUBLIC KEY-----\n' + Buffer.concat([Buffer.from('302a300506032b6571032100', 'hex'), Buffer.alloc(32, 7)]).toString('base64') + '\n-----END PUBLIC KEY-----', 'f'.repeat(64)],
+      ['invalid_ed25519_point', '-----BEGIN PUBLIC KEY-----\n' + Buffer.concat([Buffer.from('302a300506032b6570032100', 'hex'), Buffer.from('02' + '00'.repeat(31), 'hex')]).toString('base64') + '\n-----END PUBLIC KEY-----', 'f'.repeat(64)],
+      ['mismatched_fingerprint', p6PubPem, '0'.repeat(64)],
+    ];
+    for (const [caseName, badPem, badFp] of badPemCases) {
+      await client.query('BEGIN');
+      await assertRejects(
+        () => client.query(
+          `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
+           VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '1 day', 'v1')`,
+          [`bad-${caseName}-${crypto.randomUUID().slice(0, 6)}`, badPem, badFp],
+        ),
+        /23514|malformed|non-Ed25519|does not match/i,
+        `${pathLabel}: IR-002 rejects ${caseName}`,
+      );
+      await client.query('ROLLBACK');
+    }
+
+    // 3. Reusing EIC key in Phase 6 with CRLF vs LF or custom PEM line-wrapping is rejected by fn_execute_publication (23514)
+    const eicB64Body = publicKeyPem.replace(/-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|\s+/g, '');
+    const eicCrlfPem = publicKeyPem.replace(/\r?\n/g, '\r\n');
+    const eicWrapped32Pem = `-----BEGIN PUBLIC KEY-----\n${(eicB64Body.match(/.{1,32}/g) ?? []).join('\n')}\n-----END PUBLIC KEY-----\n`;
+    for (const [fmtLabel, altPem] of [['crlf_pem', eicCrlfPem], ['wrapped32_pem', eicWrapped32Pem]] as const) {
+      const altKeyId = `p6-alt-${fmtLabel}-${crypto.randomUUID().slice(0, 6)}`;
+      const altFp = crypto.createHash('sha256').update(altPem).digest('hex');
+      await client.query(
+        `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
+         VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '30 days', 'v2026-12')`,
+        [altKeyId, altPem, altFp],
+      );
+      const rStoryId = crypto.randomUUID();
+      const rCandId = crypto.randomUUID();
+      const rOpId = crypto.randomUUID();
+      const rAuthId = `auth-ir002-${fmtLabel}-${crypto.randomUUID().slice(0, 6)}`;
+      const rNonce = `nonce-ir002-${fmtLabel}-${crypto.randomUUID().slice(0, 6)}`;
+      const rExp = new Date(Date.now() + 3600_000).toISOString();
+      const rPayloadStr = JSON.stringify(makeCanonicalPayload(rStoryId, `ir002-${fmtLabel}-${rStoryId.slice(0, 6)}`, `IR002 ${fmtLabel}`));
+      const rSha = crypto.createHash('sha256').update(rPayloadStr).digest('hex');
+      const rSigned = buildV2Payload({
+        authorizationId: rAuthId, storyId: rStoryId, signerIdentity: 'eic@example.test',
+        signerRole: 'Editor-in-Chief', expiresAtIso: rExp, nonce: rNonce,
+        packageSha256: pkgSha, candidateSha256: rSha, registryVersion: regVer, keyId,
+      });
+      const rSig = crypto.sign(null, Buffer.from(rSigned, 'utf8'), privateKey).toString('base64');
+      await client.query(
+        `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact)
+         VALUES ($1, $2, $3, 'scheduled'::public.story_status, $4, $5::jsonb, false)`,
+        [rStoryId, `ir002-${fmtLabel}-${rStoryId.slice(0, 6)}`, `IR002 ${fmtLabel}`, `sha256:${rSha}`, JSON.stringify(makePassingGsrAudit(rStoryId, rSha))],
+      );
+      await seedAuthenticatedGsrQuorum(client, rStoryId, rSha, { p6Signer: { runnerClient, keyId: altKeyId, privateKey } });
+      await client.query(
+        `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [rCandId, rStoryId, rPayloadStr, rSha, regVer],
+      );
+      await client.query(
+        `INSERT INTO public.verified_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, key_id, signer_identity, decision, expires_at, candidate_id, signer_role, registry_version, authorization_payload, signature)
+         VALUES ($1, $2, $3, $4, $5, $6, 'eic@example.test', 'authorize_release', $7, $8, 'Editor-in-Chief', $9, $10, $11)`,
+        [rAuthId, rStoryId, rNonce, `sha256:${rSha}`, pkgSha, keyId, rExp, rCandId, regVer, rSigned, rSig],
+      );
+      await client.query(
+        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [rOpId, `op-${rOpId}`, rStoryId, rCandId, rAuthId],
+      );
+      const { rows: [altRes] } = await workerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [rOpId]);
+      assert(
+        altRes.r.success === false && altRes.r.code === '23514' && /distinct from EIC/i.test(String(altRes.r.detail ?? '')),
+        `${pathLabel}: IR-002 rejects EIC key reuse in Phase 6 via ${fmtLabel} (23514)`,
+      );
+    }
 
     for (const attCase of ['forged_sig', 'altered_metrics', 'expired_attestation', 'revoked_key', 'eic_key_reuse'] as const) {
       const aStoryId = crypto.randomUUID();

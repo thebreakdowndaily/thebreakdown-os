@@ -1,12 +1,12 @@
-# Environment Provisioning Requirements (P0.4.4 Update)
+# Environment Provisioning Requirements (P0.4.5 Update)
 
 These prerequisites are **external** to the repository and were **NOT** modified during this task (Supabase Free-plan compatible; no paid services required):
 
-## Permitted Incoming `pg_auth_members` Role Graph (Strict Allowlist & Options)
+## Permitted Bidirectional `pg_auth_members` Role Graph (Strict Allowlist & Attributes)
 
-Migration `20261220160000_canonical_publication_trust_boundary.sql` enumerates `pg_auth_members` for all five protected `NOLOGIN NOINHERIT` trust-boundary roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`), **revokes every unauthorized non-superuser incoming edge** (including intermediate `NOLOGIN` groups), and **aborts with an exception** if any untrusted principal (`anon`, `authenticated`, `authenticator`, `service_role`, `publication_broker`) or cross-role edge retains effective membership, or if any allowlisted login role/edge has invalid attributes or membership options.
+Migration `20261220160000_canonical_publication_trust_boundary.sql` audits `pg_auth_members` in **both directions** for the five protected `NOLOGIN NOINHERIT` trust-boundary roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`) and the four dedicated login identities, **revokes every unauthorized edge** (including intermediate `NOLOGIN` groups, `pg_read_all_data`, and `service_role`), and **aborts with an exception** if any forbidden membership or unexpected role attribute remains.
 
-Only these four explicitly documented `LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE` incoming edges are preserved by the migration, and on PostgreSQL 16+ they **must** be granted with `WITH ADMIN FALSE, INHERIT FALSE, SET TRUE` (`admin_option = false`, `inherit_option = false`, `set_option = true` in `pg_auth_members`; on PostgreSQL < 16 `admin_option = false` and `rolinherit = false` are enforced, and missing catalog columns fail clearly):
+Only these four explicitly documented `LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS` edges are preserved, and on PostgreSQL 16+ they **must** be granted with `WITH ADMIN FALSE, INHERIT FALSE, SET TRUE` (`admin_option = false`, `inherit_option = false`, `set_option = true` in `pg_auth_members`; on PostgreSQL < 16 `admin_option = false` and `rolinherit = false` are enforced, and missing catalog columns fail clearly):
 - `publisher_worker_login` → `publisher_worker` (`GRANT publisher_worker TO publisher_worker_login WITH INHERIT FALSE, SET TRUE;`)
 - `phase6_runner` → `phase6_evidence_writer` (`GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT FALSE, SET TRUE;`)
 - `eic_key_registry_admin_login` → `eic_key_registry_admin` (`GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;`)

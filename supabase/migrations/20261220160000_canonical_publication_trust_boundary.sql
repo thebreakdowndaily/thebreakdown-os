@@ -95,10 +95,10 @@ BEGIN
     RAISE EXCEPTION 'Trust-boundary role-graph check failed: pg_auth_members.inherit_option/set_option unavailable on PostgreSQL %', v_pg_version_num;
   END IF;
 
-  -- 1. Enumerate every direct incoming edge in pg_auth_members to the 5 protected
-  --    trust-boundary roles and revoke any edge outside the 4-pair allowlist.
-  --    Allowlisted pairs are NOT silently revoked here so that invalid role
-  --    attributes or invalid membership options fail closed in Step 4.
+  -- 1A. Enumerate every direct incoming edge in pg_auth_members to the 5 protected
+  --     trust-boundary roles and revoke any edge outside the 4-pair allowlist.
+  --     Allowlisted pairs are NOT silently revoked here so that invalid role
+  --     attributes or invalid membership options fail closed in Step 4.
   FOR v_edge IN
     SELECT
       r.rolname AS target_role,
@@ -120,6 +120,38 @@ BEGIN
       OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
       OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
       OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
+    ) THEN
+      EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+    END IF;
+  END LOOP;
+
+  -- 1B. Audit the outgoing direction of pg_auth_members:
+  --     (a) Protected privilege roles must hold ZERO memberships in any role.
+  --     (b) Dedicated login identities may hold ONLY their single documented edge.
+  FOR v_edge IN
+    SELECT
+      r.rolname AS target_role,
+      m.rolname AS member_role
+    FROM pg_auth_members am
+    JOIN pg_roles r ON r.oid = am.roleid
+    JOIN pg_roles m ON m.oid = am.member
+    WHERE m.rolname = ANY(ARRAY[
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin',
+      'publisher_worker_login',
+      'phase6_runner',
+      'eic_key_registry_admin_login',
+      'phase6_key_registry_admin_login'
+    ])
+  LOOP
+    IF NOT (
+      (v_edge.member_role = 'publisher_worker_login' AND v_edge.target_role = 'publisher_worker')
+      OR (v_edge.member_role = 'phase6_runner' AND v_edge.target_role = 'phase6_evidence_writer')
+      OR (v_edge.member_role = 'eic_key_registry_admin_login' AND v_edge.target_role = 'eic_key_registry_admin')
+      OR (v_edge.member_role = 'phase6_key_registry_admin_login' AND v_edge.target_role = 'phase6_key_registry_admin')
     ) THEN
       EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
     END IF;
@@ -267,6 +299,74 @@ BEGIN
       RAISE EXCEPTION 'Trust-boundary role-graph violation: allowlisted membership % -> % has invalid pg_auth_members options (admin_option=%, inherit_option=%, set_option=%; expected false, false, true)',
         v_edge.member_role, v_edge.target_role,
         v_edge.admin_option, v_edge.inherit_option, v_edge.set_option;
+    END IF;
+  END LOOP;
+
+  -- 4B. Mandatory outgoing pg_auth_members audit:
+  --     Protected roles must have ZERO outgoing memberships; dedicated login
+  --     identities may hold ONLY their single documented target role.
+  FOR v_edge IN
+    SELECT
+      r.rolname AS target_role,
+      m.rolname AS member_role
+    FROM pg_auth_members am
+    JOIN pg_roles r ON r.oid = am.roleid
+    JOIN pg_roles m ON m.oid = am.member
+    WHERE m.rolname = ANY(ARRAY[
+      'publisher_worker',
+      'publication_security_owner',
+      'eic_key_registry_admin',
+      'phase6_evidence_writer',
+      'phase6_key_registry_admin',
+      'publisher_worker_login',
+      'phase6_runner',
+      'eic_key_registry_admin_login',
+      'phase6_key_registry_admin_login'
+    ])
+  LOOP
+    IF NOT (
+      (v_edge.member_role = 'publisher_worker_login' AND v_edge.target_role = 'publisher_worker')
+      OR (v_edge.member_role = 'phase6_runner' AND v_edge.target_role = 'phase6_evidence_writer')
+      OR (v_edge.member_role = 'eic_key_registry_admin_login' AND v_edge.target_role = 'eic_key_registry_admin')
+      OR (v_edge.member_role = 'phase6_key_registry_admin_login' AND v_edge.target_role = 'phase6_key_registry_admin')
+    ) THEN
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized outgoing pg_auth_members edge % -> % remains after revocation',
+        v_edge.member_role, v_edge.target_role;
+    END IF;
+  END LOOP;
+
+  -- 4C. IR-003: Least-privilege attributes for all 4 dedicated login identities
+  --     (LOGIN, NOINHERIT, NOSUPERUSER, NOCREATEROLE, NOCREATEDB, NOREPLICATION, NOBYPASSRLS).
+  FOR v_edge IN
+    SELECT
+      rolname,
+      rolcanlogin,
+      rolinherit,
+      rolsuper,
+      rolcreaterole,
+      rolcreatedb,
+      rolreplication,
+      rolbypassrls
+    FROM pg_roles
+    WHERE rolname = ANY(ARRAY[
+      'publisher_worker_login',
+      'phase6_runner',
+      'eic_key_registry_admin_login',
+      'phase6_key_registry_admin_login'
+    ])
+  LOOP
+    IF NOT (
+      v_edge.rolcanlogin = true
+      AND v_edge.rolinherit = false
+      AND v_edge.rolsuper = false
+      AND v_edge.rolcreaterole = false
+      AND v_edge.rolcreatedb = false
+      AND v_edge.rolreplication = false
+      AND v_edge.rolbypassrls = false
+    ) THEN
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: dedicated login % violates least-privilege attributes (rolcanlogin=%, rolinherit=%, rolsuper=%, rolcreaterole=%, rolcreatedb=%, rolreplication=%, rolbypassrls=%)',
+        v_edge.rolname, v_edge.rolcanlogin, v_edge.rolinherit, v_edge.rolsuper,
+        v_edge.rolcreaterole, v_edge.rolcreatedb, v_edge.rolreplication, v_edge.rolbypassrls;
     END IF;
   END LOOP;
 END $$;
@@ -728,8 +828,18 @@ DECLARE
   v_der BYTEA;
 BEGIN
   IF p_pem IS NULL THEN RETURN NULL; END IF;
-  v_b64 := regexp_replace(p_pem, '-----BEGIN PUBLIC KEY-----|-----END PUBLIC KEY-----|[[:space:]]+', '', 'g');
-  IF length(v_b64) = 0 THEN RETURN NULL; END IF;
+  IF position('-----BEGIN PUBLIC KEY-----' IN p_pem) = 0
+     OR position('-----END PUBLIC KEY-----' IN p_pem) = 0
+     OR position('-----BEGIN PUBLIC KEY-----' IN p_pem) >= position('-----END PUBLIC KEY-----' IN p_pem) THEN
+    RETURN NULL;
+  END IF;
+  v_b64 := regexp_replace(
+    split_part(split_part(p_pem, '-----BEGIN PUBLIC KEY-----', 2), '-----END PUBLIC KEY-----', 1),
+    '[[:space:]]+',
+    '',
+    'g'
+  );
+  IF length(v_b64) = 0 OR v_b64 ~ '[^A-Za-z0-9+/=]' THEN RETURN NULL; END IF;
   BEGIN
     v_der := decode(v_b64, 'base64');
   EXCEPTION WHEN OTHERS THEN
@@ -930,6 +1040,114 @@ ALTER FUNCTION public.fn_ed25519_point_decompress(bytea) OWNER TO publication_se
 ALTER FUNCTION public.fn_ed25519_is_prime_subgroup_point(numeric[]) OWNER TO publication_security_owner;
 ALTER FUNCTION public.fn_verify_ed25519(bytea, text, text) OWNER TO publication_security_owner;
 
+-- Canonical Ed25519 SPKI key-material fingerprint: decodes PEM SPKI, validates
+-- exact 44-byte Ed25519 OID header + 32-byte curve point, and returns SHA-256
+-- hex of the canonical 32-byte raw public key.
+CREATE OR REPLACE FUNCTION public.fn_ed25519_canonical_fingerprint(p_pem text)
+ RETURNS text
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_raw_pub BYTEA;
+  v_pt      NUMERIC[];
+BEGIN
+  v_raw_pub := public.fn_ed25519_decode_spki_pem(p_pem);
+  IF v_raw_pub IS NULL OR octet_length(v_raw_pub) <> 32 THEN
+    RETURN NULL;
+  END IF;
+  v_pt := public.fn_ed25519_point_decompress(v_raw_pub);
+  IF v_pt IS NULL THEN
+    RETURN NULL;
+  END IF;
+  RETURN encode(pg_catalog.sha256(v_raw_pub), 'hex');
+END;
+$function$;
+
+ALTER FUNCTION public.fn_ed25519_canonical_fingerprint(text) OWNER TO publication_security_owner;
+REVOKE ALL ON FUNCTION public.fn_ed25519_canonical_fingerprint(text) FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+DO $$
+BEGIN
+  IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'authenticator') THEN
+    EXECUTE 'REVOKE ALL ON FUNCTION public.fn_ed25519_canonical_fingerprint(text) FROM authenticator';
+  END IF;
+END $$;
+
+-- Idempotent forward-compatible canonical_key_fingerprint columns & guard triggers
+ALTER TABLE public.eic_signing_keys
+  ADD COLUMN IF NOT EXISTS canonical_key_fingerprint TEXT;
+UPDATE public.eic_signing_keys
+   SET canonical_key_fingerprint = public.fn_ed25519_canonical_fingerprint(public_key_pem)
+ WHERE canonical_key_fingerprint IS NULL
+   AND public.fn_ed25519_canonical_fingerprint(public_key_pem) IS NOT NULL;
+
+DO $$
+BEGIN
+  IF to_regclass('newsroom.gsr_phase6_signing_keys') IS NOT NULL THEN
+    ALTER TABLE newsroom.gsr_phase6_signing_keys
+      ADD COLUMN IF NOT EXISTS canonical_key_fingerprint TEXT;
+    UPDATE newsroom.gsr_phase6_signing_keys
+       SET canonical_key_fingerprint = public.fn_ed25519_canonical_fingerprint(public_key_pem)
+     WHERE canonical_key_fingerprint IS NULL
+       AND public.fn_ed25519_canonical_fingerprint(public_key_pem) IS NOT NULL;
+  END IF;
+END $$;
+
+CREATE OR REPLACE FUNCTION public.fn_signing_key_canonical_guard()
+ RETURNS trigger
+ LANGUAGE plpgsql
+ SECURITY DEFINER
+ SET search_path TO 'pg_catalog', 'public', 'pg_temp'
+AS $function$
+DECLARE
+  v_canon_fp   TEXT;
+  v_pem_sha    TEXT;
+  v_stored_fp  TEXT;
+BEGIN
+  IF NEW.algorithm IS DISTINCT FROM 'ed25519' THEN
+    RAISE EXCEPTION 'Signing key % must use ed25519 algorithm (got %).', COALESCE(NEW.key_id, '(null)'), COALESCE(NEW.algorithm, '(null)')
+      USING ERRCODE = '23514';
+  END IF;
+  v_canon_fp := public.fn_ed25519_canonical_fingerprint(NEW.public_key_pem);
+  IF v_canon_fp IS NULL THEN
+    RAISE EXCEPTION 'Signing key % has malformed or non-Ed25519 SPKI public_key_pem.', COALESCE(NEW.key_id, '(null)')
+      USING ERRCODE = '23514';
+  END IF;
+  v_pem_sha := encode(pg_catalog.sha256(convert_to(NEW.public_key_pem, 'UTF8')), 'hex');
+  v_stored_fp := lower(regexp_replace(COALESCE(NEW.public_key_fingerprint, ''), '^sha256:', '', 'i'));
+  IF v_stored_fp <> v_canon_fp AND v_stored_fp <> v_pem_sha THEN
+    RAISE EXCEPTION 'Signing key % stored public_key_fingerprint (%) does not match decoded Ed25519 key.', COALESCE(NEW.key_id, '(null)'), COALESCE(NEW.public_key_fingerprint, '(null)')
+      USING ERRCODE = '23514';
+  END IF;
+  IF NEW.canonical_key_fingerprint IS NOT NULL
+     AND lower(regexp_replace(NEW.canonical_key_fingerprint, '^sha256:', '', 'i')) <> v_canon_fp THEN
+    RAISE EXCEPTION 'Signing key % canonical_key_fingerprint (%) does not match decoded 32-byte Ed25519 public key (%).', COALESCE(NEW.key_id, '(null)'), NEW.canonical_key_fingerprint, v_canon_fp
+      USING ERRCODE = '23514';
+  END IF;
+  NEW.canonical_key_fingerprint := v_canon_fp;
+  RETURN NEW;
+END;
+$function$;
+
+ALTER FUNCTION public.fn_signing_key_canonical_guard() OWNER TO publication_security_owner;
+REVOKE ALL ON FUNCTION public.fn_signing_key_canonical_guard() FROM PUBLIC, anon, authenticated, service_role, publication_broker, publisher_worker;
+
+DROP TRIGGER IF EXISTS trg_eic_signing_keys_canonical_guard ON public.eic_signing_keys;
+CREATE TRIGGER trg_eic_signing_keys_canonical_guard
+  BEFORE INSERT OR UPDATE ON public.eic_signing_keys
+  FOR EACH ROW EXECUTE FUNCTION public.fn_signing_key_canonical_guard();
+
+DO $$
+BEGIN
+  IF to_regclass('newsroom.gsr_phase6_signing_keys') IS NOT NULL THEN
+    DROP TRIGGER IF EXISTS trg_p6_signing_keys_canonical_guard ON newsroom.gsr_phase6_signing_keys;
+    CREATE TRIGGER trg_p6_signing_keys_canonical_guard
+      BEFORE INSERT OR UPDATE ON newsroom.gsr_phase6_signing_keys
+      FOR EACH ROW EXECUTE FUNCTION public.fn_signing_key_canonical_guard();
+  END IF;
+END $$;
+
 CREATE OR REPLACE FUNCTION public.fn_verify_release_authorization_crypto(
   p_auth public.verified_release_authorizations,
   p_key public.eic_signing_keys,
@@ -1108,6 +1326,9 @@ DECLARE
   v_p6_metrics   JSONB;
   v_p6_thresh    JSONB;
   v_p6_passed    BOOLEAN;
+  v_eic_canon_fp TEXT;
+  v_p6_canon_fp  TEXT;
+  v_pem_sha      TEXT;
   v_result       JSONB;
 BEGIN
   -- Structural invocation guard: PostgREST terminates as `authenticator` and
@@ -1208,6 +1429,18 @@ BEGIN
     END IF;
     IF v_key.registry_version <> v_auth.registry_version OR v_cand.registry_version <> v_auth.registry_version THEN
       RAISE EXCEPTION 'Gate Violation: registry version mismatch between key, authorization and candidate.' USING ERRCODE = '23514';
+    END IF;
+
+    -- Independently validate EIC canonical 32-byte Ed25519 key & stored fingerprint
+    v_eic_canon_fp := public.fn_ed25519_canonical_fingerprint(v_key.public_key_pem);
+    v_pem_sha := encode(pg_catalog.sha256(convert_to(v_key.public_key_pem, 'UTF8')), 'hex');
+    IF v_eic_canon_fp IS NULL
+       OR (lower(regexp_replace(COALESCE(v_key.public_key_fingerprint, ''), '^sha256:', '', 'i')) <> v_eic_canon_fp
+           AND lower(regexp_replace(COALESCE(v_key.public_key_fingerprint, ''), '^sha256:', '', 'i')) <> v_pem_sha)
+       OR (v_key.canonical_key_fingerprint IS NOT NULL
+           AND lower(regexp_replace(v_key.canonical_key_fingerprint, '^sha256:', '', 'i')) <> v_eic_canon_fp) THEN
+      RAISE EXCEPTION 'Gate Violation: EIC signing key % failed canonical Ed25519 SPKI/fingerprint validation.', v_key.key_id
+        USING ERRCODE = '23514';
     END IF;
 
     PERFORM public.fn_verify_release_authorization_crypto(v_auth, v_key, v_cand);
@@ -1544,12 +1777,26 @@ BEGIN
         USING ERRCODE = '23514';
     END IF;
 
-    -- Keep Phase 6 machine keys strictly separate from EIC release-signing keys.
+    -- Independently decode & validate Phase 6 canonical 32-byte Ed25519 key & stored fingerprint
+    v_p6_canon_fp := public.fn_ed25519_canonical_fingerprint(v_p6_key.public_key_pem);
+    v_pem_sha := encode(pg_catalog.sha256(convert_to(v_p6_key.public_key_pem, 'UTF8')), 'hex');
+    IF v_p6_canon_fp IS NULL
+       OR (lower(regexp_replace(COALESCE(v_p6_key.public_key_fingerprint, ''), '^sha256:', '', 'i')) <> v_p6_canon_fp
+           AND lower(regexp_replace(COALESCE(v_p6_key.public_key_fingerprint, ''), '^sha256:', '', 'i')) <> v_pem_sha)
+       OR (v_p6_key.canonical_key_fingerprint IS NOT NULL
+           AND lower(regexp_replace(v_p6_key.canonical_key_fingerprint, '^sha256:', '', 'i')) <> v_p6_canon_fp) THEN
+      RAISE EXCEPTION 'Gate Violation: Phase 6 signing key % failed canonical Ed25519 SPKI/fingerprint validation.', v_p6_key.key_id
+        USING ERRCODE = '23514';
+    END IF;
+
+    -- Keep Phase 6 machine keys strictly separate from EIC release-signing keys
+    -- using canonical 32-byte Ed25519 key material (independent of PEM formatting).
     IF EXISTS (
       SELECT 1 FROM public.eic_signing_keys ek
        WHERE ek.key_id = v_p6_key.key_id
-          OR lower(ek.public_key_fingerprint) = lower(v_p6_key.public_key_fingerprint)
-          OR ek.public_key_pem = v_p6_key.public_key_pem
+          OR public.fn_ed25519_canonical_fingerprint(ek.public_key_pem) = v_p6_canon_fp
+          OR lower(regexp_replace(COALESCE(ek.canonical_key_fingerprint, ''), '^sha256:', '', 'i')) = v_p6_canon_fp
+          OR lower(regexp_replace(COALESCE(ek.public_key_fingerprint, ''), '^sha256:', '', 'i')) = v_p6_canon_fp
     ) THEN
       RAISE EXCEPTION 'Gate Violation: Phase 6 machine key % must be distinct from EIC release-signing keys.', v_p6_key.key_id
         USING ERRCODE = '23514';
