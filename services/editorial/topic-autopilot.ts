@@ -235,6 +235,8 @@ export interface PublishFencedStoryParams {
   payload?: Record<string, unknown>;
   outboxEffects: AutopilotOutboxEffectInput[];
   now?: Date;
+  operationId?: string;
+  publicationExecutor?: import('@/lib/editorial/canonical-publication-broker').CanonicalPublicationExecutor;
 }
 
 export type PublishFencedStoryResult =
@@ -1295,53 +1297,52 @@ export class SupabaseTopicAutopilotStore implements TopicAutopilotStore {
   }
 
   async publishFencedStory(params: PublishFencedStoryParams): Promise<PublishFencedStoryResult> {
-    const { data, error } = await this.client
-      .schema('newsroom')
-      .rpc('fn_autopilot_publish_story_fenced', {
-        p_run_id: params.runId,
-        p_expected_run_version: params.expectedRunVersion,
-        p_claim_token: params.claimToken,
-        p_story_id: params.storyId,
-        p_expected_story_version: params.expectedStoryVersion,
-        p_content_fingerprint: params.contentFingerprint,
-        p_published_at: params.publishedAt,
-        p_updated_by: params.updatedBy ?? null,
-        p_gold_standard_audit: params.goldStandardAudit ?? null,
-        p_actor_id: params.actorId,
-        p_payload: params.payload ?? {},
-        p_outbox_effects: params.outboxEffects.map((e) => ({
-          story_id: e.storyId,
-          effect_type: e.effectType,
-          effect_key: e.effectKey,
-          payload: e.payload,
-        })),
-        p_now: params.now ? params.now.toISOString() : null,
-      });
+    // Canonical publication authority: `newsroom.fn_autopilot_publish_story_fenced`
+    // is retired. Service-role callers must NEVER mutate public.stories.status directly.
+    // Route strictly through `public.fn_execute_publication(uuid)` via a dedicated
+    // publisher_worker executor; fail closed when credentials or operationId are absent.
+    const { executeCanonicalPublication } = await import('@/lib/editorial/canonical-publication-broker');
+    const execResult = await executeCanonicalPublication(
+      {
+        operationId: params.operationId ?? '',
+        storyId: params.storyId,
+        claimToken: params.claimToken,
+        expectedStoryVersion: params.expectedStoryVersion,
+        contentFingerprint: params.contentFingerprint,
+      },
+      params.publicationExecutor,
+    );
 
-    if (error || !data) {
-      throw new AutopilotPersistenceError(`publishFencedStory failed: ${error?.message ?? 'empty response'}`);
-    }
-
-    const res = data as {
-      published?: boolean;
-      reason?: string;
-      published_at?: string;
-      story_version?: number;
-      run?: DbRunRow;
-    };
-
-    if (!res.published || !res.run) {
-      return {
-        published: false,
-        reason: res.reason ?? 'publish_rejected',
-      };
-    }
+    const effectivePublishedAt = execResult.publishedAt ?? params.publishedAt;
+    const updatedRun = await this.transitionRun(
+      params.runId,
+      params.expectedRunVersion,
+      {
+        stage: 'published',
+        publishedAt: effectivePublishedAt,
+      },
+      {
+        runId: params.runId,
+        eventType: 'autopilot.published',
+        actorId: params.actorId,
+        fromStage: 'publishing',
+        toStage: 'published',
+        payload: {
+          ...(params.payload ?? {}),
+          operationId: execResult.operationId,
+          authorizationId: execResult.authorizationId,
+          executorRole: execResult.executorRole,
+        },
+        createdAt: (params.now ?? new Date(effectivePublishedAt)).toISOString(),
+      },
+      params.outboxEffects,
+    );
 
     return {
       published: true,
-      publishedAt: res.published_at ?? params.publishedAt,
-      storyVersion: Number(res.story_version ?? params.expectedStoryVersion + 1),
-      run: rowToRun(res.run),
+      publishedAt: effectivePublishedAt,
+      storyVersion: params.expectedStoryVersion + 1,
+      run: updatedRun,
     };
   }
 

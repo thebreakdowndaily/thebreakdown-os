@@ -210,6 +210,7 @@ module.exports = {
       'tests/scheduled-publish-polling-resilience.test.ts',
       'tests/security/api-rbac-and-feed-resilience.test.ts',
       'tests/egress-reduction-entities-api.test.ts',
+      'tests/canonical-publication-broker.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

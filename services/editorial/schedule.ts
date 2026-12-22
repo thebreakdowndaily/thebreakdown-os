@@ -46,6 +46,8 @@ export interface ValidateAndPublishOptions {
   staleClaimMaxAgeMinutes?: number;
   vault?: import('@/services/intelligence/evidence-vault.service').EvidenceVaultService;
   gsrLedger?: import('@/services/editorial/gsr-ledger.service').GsrLedgerService;
+  publicationOperationId?: string;
+  publicationExecutor?: import('@/lib/editorial/canonical-publication-broker').CanonicalPublicationExecutor;
 }
 import { validateStoryForPublication } from '@/lib/editorial/publication-gate';
 import type {
@@ -604,48 +606,24 @@ async function validateAndPublishEntry(
       null;
 
     try {
-      const rpcResult = await withSupabaseBreaker(
-        async () => {
-          const { data, error } = await db.rpc('fn_publish_scheduled_story_fenced', {
-            p_schedule_id: scheduleId,
-            p_story_id: storyId,
-            p_claim_fence: claimFence,
-            p_expected_story_version: expectedStoryVersion,
-            p_published_at: publishedAt,
-            p_updated_by: null,
-            p_gold_standard_audit: decision.updatedStory?.goldStandardAudit ?? null,
-            p_content_fingerprint: approvedFingerprint,
-          });
-          if (error) {
-            throw error;
-          }
-          return (data as {
-            published?: boolean;
-            reason?: string;
-            published_at?: string;
-          } | null) ?? null;
+      // Canonical publication authority: direct service_role RPC publication
+      // (`fn_publish_scheduled_story_fenced`) is retired. Route strictly via
+      // `public.fn_execute_publication(uuid)` through a dedicated publisher_worker
+      // executor; fail closed if no durable operation / executor credentials exist.
+      const { executeCanonicalPublication } = await import('@/lib/editorial/canonical-publication-broker');
+      const execResult = await executeCanonicalPublication(
+        {
+          operationId: options.publicationOperationId ?? '',
+          storyId,
+          scheduleId,
+          claimToken: claimFence,
+          expectedStoryVersion,
+          contentFingerprint: approvedFingerprint,
         },
-        { breaker, signal: options.signal },
+        options.publicationExecutor,
       );
 
-      if (!rpcResult || (!rpcResult.published && rpcResult.reason === 'claim_ownership_lost')) {
-        claimContext.ownedClaimFence = null;
-        throw new ScheduleClaimOwnershipError(
-          `Lost scheduler claim ownership during atomic story publication for schedule entry ${scheduleId}`,
-          false,
-        );
-      }
-
-      if (!rpcResult.published && rpcResult.reason === 'already_published') {
-        result.publishedAt = rpcResult.published_at || publishedAt;
-        return result;
-      }
-
-      if (!rpcResult.published) {
-        throw new Error(`Atomic publication rejected (${rpcResult.reason || 'unknown_reason'})`);
-      }
-
-      const effectivePublishedAt = rpcResult.published_at || publishedAt;
+      const effectivePublishedAt = execResult.publishedAt || publishedAt;
       result.publishedAt = effectivePublishedAt;
 
       executePostPublicationEffects(
