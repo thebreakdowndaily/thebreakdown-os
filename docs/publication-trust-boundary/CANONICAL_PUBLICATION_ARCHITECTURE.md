@@ -1,4 +1,4 @@
-# Canonical Publication Architecture (P0.4.5 Update)
+# Canonical Publication Architecture (P0.4.6 / IR-006 Update)
 
 ## Sole Database Authority
 
@@ -17,7 +17,7 @@ Authenticated editorial reviewers (Supabase Auth)
   -> Single-transaction atomic publication, attestation & authorization consumption, gate log & immutable audit
 ```
 
-## Exact Allowed Role Graph (IR-001 / IR-003)
+## Exact Allowed Role Graph (IR-001 / IR-003 / IR-005 / IR-006)
 
 Only four `LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS` identities may hold non-superuser `pg_auth_members` edges into the five protected `NOLOGIN NOINHERIT` trust-boundary roles (with `admin_option=false`, `inherit_option=false`, `set_option=true` on PostgreSQL 16+):
 - `publisher_worker_login` → `publisher_worker`
@@ -25,7 +25,9 @@ Only four `LOGIN NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOB
 - `eic_key_registry_admin_login` → `eic_key_registry_admin`
 - `phase6_key_registry_admin_login` → `phase6_key_registry_admin`
 
-Protected roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`) hold **zero** outgoing memberships, and dedicated logins hold **only** their single documented membership (no `pg_read_all_data`, `service_role`, or intermediate roles).
+Protected roles (`publisher_worker`, `publication_security_owner`, `eic_key_registry_admin`, `phase6_evidence_writer`, `phase6_key_registry_admin`) hold **zero** outgoing memberships, dedicated logins hold **only** their single documented membership (no `pg_read_all_data`, `service_role`, or intermediate roles), and non-superuser migration roles (`postgres` / `current_user`) are permitted **only** `publication_security_owner` (DDL ownership) or `CREATEROLE` admin-only edges (`inherit_option=false, set_option=false`) on the other 4 protected roles (`SET` and `USAGE` forbidden). Unauthorized incoming edges owned by uninherited grantors fail closed transactionally (`P0001`) with explicit out-of-band remediation rather than failing with unguarded `42501` or `2BP01` errors.
+
+**Active Execution Guard:** `public.fn_execute_publication(uuid)` rejects `postgres`, `supabase_admin`, and PostgREST roles by `session_user`, and on PostgreSQL 16+ requires `pg_has_role(session_user, 'publisher_worker', 'SET') OR pg_has_role(session_user, 'publisher_worker', 'USAGE')` (preventing a `CREATEROLE` migration role holding only `ADMIN OPTION` + inherited `publication_security_owner` from invoking publication).
 
 ## Canonical Ed25519 Key Fingerprint Definition (IR-002)
 

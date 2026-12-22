@@ -53,6 +53,32 @@ async function assertRejects(fn: () => Promise<unknown>, expectedMsgOrCode: RegE
   }
 }
 
+async function assertRejectsExact(
+  fn: () => Promise<unknown>,
+  expectedCode: string,
+  expectedPattern: RegExp,
+  label: string,
+  expectedWherePattern?: RegExp,
+) {
+  try {
+    await fn();
+    console.error(`  FAIL: ${label} (expected rejection ${expectedCode}, but succeeded)`);
+    failed++;
+  } catch (err: unknown) {
+    const e = err as { code?: string; message?: string; where?: string };
+    const codeOk = e.code === expectedCode;
+    const msgOk = expectedPattern.test(String(e.message ?? ''));
+    const whereOk = expectedWherePattern ? expectedWherePattern.test(String(e.where ?? '')) : true;
+    if (codeOk && msgOk && whereOk) {
+      console.log(`  PASS: ${label} [${e.code}]`);
+      passed++;
+    } else {
+      console.error(`  FAIL: ${label} (got code=${e.code}, msg=${e.message}, where=${e.where})`);
+      failed++;
+    }
+  }
+}
+
 function freePort(): Promise<number> {
   return new Promise((resolve, reject) => {
     const srv = net.createServer();
@@ -584,18 +610,20 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     // Test RLS role boundaries with SET ROLE
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE publication_broker');
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`INSERT INTO public.consumed_release_authorizations (authorization_id, story_id, nonce, candidate_sha256, package_sha256, consumed_by) VALUES ('x', gen_random_uuid(), 'n', 'c', 'p', 'broker')`),
-      /42501|permission denied/i,
+      '42501',
+      /permission denied for table consumed_release_authorizations/i,
       `${pathLabel}: publication_broker denied INSERT on consumed_release_authorizations`,
     );
     await client.query('ROLLBACK');
 
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE eic_key_registry_admin');
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`SELECT public.fn_execute_publication(gen_random_uuid())`),
-      /42501|permission denied/i,
+      '42501',
+      /permission denied for function fn_execute_publication/i,
       `${pathLabel}: eic_key_registry_admin denied EXECUTE on fn_execute_publication`,
     );
     await client.query('ROLLBACK');
@@ -704,34 +732,37 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     );
 
     // Test 1: service_role CANNOT update story to published directly
-    await assertRejects(
+    await assertRejectsExact(
       async () => {
         await client.query('BEGIN');
         await client.query('SET LOCAL ROLE service_role');
         await client.query(`UPDATE public.stories SET status = 'published'::public.story_status, published_at = now() WHERE id = $1`, [storyId]);
         await client.query('COMMIT');
       },
-      /28000|Publication Authorization Violation|permission denied/i,
+      '42501',
+      /permission denied for table stories/i,
       `${pathLabel}: service_role cannot directly publish story`,
     );
     await client.query('ROLLBACK').catch(() => {});
 
     // Test 2: postgres CANNOT update story to published directly either
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`UPDATE public.stories SET status = 'published'::public.story_status, published_at = now() WHERE id = $1`, [storyId]),
-      /28000|Publication Authorization Violation/i,
+      '28000',
+      /Publication Authorization Violation/i,
       `${pathLabel}: postgres cannot directly publish story`,
     );
 
     // Test 3: ordinary authenticated role cannot publish
-    await assertRejects(
+    await assertRejectsExact(
       async () => {
         await client.query('BEGIN');
         await client.query('SET LOCAL ROLE authenticated');
         await client.query(`SELECT public.fn_execute_publication($1)`, [opId]);
         await client.query('COMMIT');
       },
-      /42501|28000|permission denied/i,
+      '42501',
+      /permission denied for function fn_execute_publication/i,
       `${pathLabel}: authenticated cannot invoke fn_execute_publication`,
     );
     await client.query('ROLLBACK').catch(() => {});
@@ -910,9 +941,10 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     assert(auditCount.c === 1, `${pathLabel}: exactly 1 durable publication_executed audit event recorded`);
 
     // Test 7: consumed_release_authorizations is append-only
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`DELETE FROM public.consumed_release_authorizations WHERE authorization_id = $1`, [authId]),
-      /28000|append-only/i,
+      '28000',
+      /append-only/i,
       `${pathLabel}: consumed_release_authorizations rejects DELETE`,
     );
 
@@ -1246,9 +1278,10 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
           );
           await probeClient.query('BEGIN');
           await probeClient.query(`SET LOCAL ROLE ${untrusted}`);
-          await assertRejects(
+          await assertRejectsExact(
             () => probeClient.query(`SET LOCAL ROLE ${protectedRole}`),
-            /42501|permission denied/i,
+            '42501',
+            new RegExp(`permission denied to set role "${protectedRole}"`, 'i'),
             `${pathLabel}: ${untrusted} cannot SET LOCAL ROLE ${protectedRole}`,
           );
           await probeClient.query('ROLLBACK');
@@ -1261,18 +1294,20 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     // Cross-isolation & IR-001 non-superuser login checks: workerClient & runnerClient cannot assume pg_read_all_data, service_role, or other protected roles
     for (const forbiddenRole of ['pg_read_all_data', 'service_role', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin'] as const) {
       await workerClient.query('BEGIN');
-      await assertRejects(
+      await assertRejectsExact(
         () => workerClient.query(`SET LOCAL ROLE ${forbiddenRole}`),
-        /42501|permission denied/i,
+        '42501',
+        new RegExp(`permission denied to set role "${forbiddenRole}"`, 'i'),
         `${pathLabel}: publisher_worker_login cannot SET LOCAL ROLE ${forbiddenRole}`,
       );
       await workerClient.query('ROLLBACK');
     }
     for (const forbiddenRole of ['pg_read_all_data', 'service_role', 'publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_key_registry_admin'] as const) {
       await runnerClient.query('BEGIN');
-      await assertRejects(
+      await assertRejectsExact(
         () => runnerClient.query(`SET LOCAL ROLE ${forbiddenRole}`),
-        /42501|permission denied/i,
+        '42501',
+        new RegExp(`permission denied to set role "${forbiddenRole}"`, 'i'),
         `${pathLabel}: phase6_runner cannot SET LOCAL ROLE ${forbiddenRole}`,
       );
       await runnerClient.query('ROLLBACK');
@@ -1356,9 +1391,10 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     await client.query('SET LOCAL ROLE publication_security_owner');
     const { rows: [who] } = await client.query(`SELECT session_user AS su, current_user AS cu`);
     assert(who.su === 'postgres' && who.cu === 'publication_security_owner', `${pathLabel}: session switched current_user to publication_security_owner while session_user remains postgres`);
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`SELECT public.fn_execute_publication($1)`, [opId]),
-      /28000|session role postgres may not execute publication/i,
+      '28000',
+      /Publication Authorization Violation: session role postgres may not execute publication/i,
       `${pathLabel}: IR-005 postgres session CANNOT execute fn_execute_publication even after SET LOCAL ROLE publication_security_owner`,
     );
     await client.query('ROLLBACK');
@@ -1371,8 +1407,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     ] as const) {
       await client.query('BEGIN');
       await client.query(`ALTER ROLE publisher_worker_login ${attrSql}`);
-      await assertRejects(
+      await assertRejectsExact(
         () => applySqlFile(client, canonFile),
+        'P0001',
         attrPattern,
         `${pathLabel}: IR-003 dedicated login with ${attrSql} fails closed`,
       );
@@ -1382,8 +1419,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     // Fail-closed abort proof: indirect path via allowlisted login
     await client.query('BEGIN');
     await client.query('GRANT publisher_worker_login TO anon');
-    await assertRejects(
+    await assertRejectsExact(
       () => applySqlFile(client, canonFile),
+      'P0001',
       /Trust-boundary role-graph violation/i,
       `${pathLabel}: migration fails closed with explicit exception when indirect path via allowlisted login exists`,
     );
@@ -1392,8 +1430,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     // Adversarial membership-option tests (P0.4.4): ADMIN OPTION, INHERIT OPTION, missing SET OPTION, CREATEROLE
     await client.query('BEGIN');
     await client.query('GRANT publisher_worker TO publisher_worker_login WITH ADMIN TRUE');
-    await assertRejects(
+    await assertRejectsExact(
       () => applySqlFile(client, canonFile),
+      'P0001',
       /Trust-boundary role-graph violation.*admin_option=(?:t|true)/i,
       `${pathLabel}: allowlisted edge with ADMIN OPTION fails closed`,
     );
@@ -1401,8 +1440,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
 
     await client.query('BEGIN');
     await client.query('GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT TRUE');
-    await assertRejects(
+    await assertRejectsExact(
       () => applySqlFile(client, canonFile),
+      'P0001',
       /Trust-boundary role-graph violation.*inherit_option=(?:t|true)/i,
       `${pathLabel}: allowlisted edge with INHERIT OPTION fails closed`,
     );
@@ -1410,8 +1450,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
 
     await client.query('BEGIN');
     await client.query('GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH SET FALSE');
-    await assertRejects(
+    await assertRejectsExact(
       () => applySqlFile(client, canonFile),
+      'P0001',
       /Trust-boundary role-graph violation.*set_option=(?:f|false)/i,
       `${pathLabel}: allowlisted edge without SET OPTION fails closed`,
     );
@@ -1419,8 +1460,9 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
 
     await client.query('BEGIN');
     await client.query('ALTER ROLE phase6_key_registry_admin_login CREATEROLE');
-    await assertRejects(
+    await assertRejectsExact(
       () => applySqlFile(client, canonFile),
+      'P0001',
       /Trust-boundary role-graph violation.*rolcreaterole=(?:t|true)/i,
       `${pathLabel}: allowlisted login with CREATEROLE fails closed`,
     );
@@ -1428,18 +1470,20 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
 
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE service_role');
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`INSERT INTO newsroom.gsr_phase6_machine_evidence (job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version, executed_at, output_digest, passed, metrics, execution_source, run_stage_at_execution, story_content_revision) VALUES (gen_random_uuid(), 1, gen_random_uuid(), 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1)`),
-      /42501|permission denied/i,
+      '42501',
+      /permission denied for table gsr_phase6_machine_evidence/i,
       `${pathLabel}: service_role denied INSERT on gsr_phase6_machine_evidence`,
     );
     await client.query('ROLLBACK');
 
     await client.query('BEGIN');
     await client.query('SET LOCAL ROLE service_role');
-    await assertRejects(
+    await assertRejectsExact(
       () => client.query(`INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version) VALUES ('sr-forged-p6-key', '-----BEGIN PUBLIC KEY-----\nAAAA\n-----END PUBLIC KEY-----', repeat('b', 64), 'sr@example.test', 'phase6_machine_runner', 'active', now(), now() + interval '1 day', 'v1')`),
-      /42501|permission denied/i,
+      '42501',
+      /permission denied for table gsr_phase6_signing_keys/i,
       `${pathLabel}: service_role denied INSERT on gsr_phase6_signing_keys`,
     );
     await client.query('ROLLBACK');
@@ -1468,13 +1512,14 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
     ];
     for (const [caseName, badPem, badFp] of badPemCases) {
       await client.query('BEGIN');
-      await assertRejects(
+      await assertRejectsExact(
         () => client.query(
           `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
            VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '1 day', 'v1')`,
           [`bad-${caseName}-${crypto.randomUUID().slice(0, 6)}`, badPem, badFp],
         ),
-        /23514|malformed|non-Ed25519|does not match/i,
+        '23514',
+        /malformed|non-Ed25519|does not match/i,
         `${pathLabel}: IR-002 rejects ${caseName}`,
       );
       await client.query('ROLLBACK');
@@ -1624,7 +1669,7 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
       [repRunId, `idem-${repRunId}`, repStoryId],
     );
     const { rows: [usedNonceRow] } = await client.query(`SELECT attestation_nonce FROM newsroom.gsr_phase6_consumed_attestations LIMIT 1`);
-    await assertRejects(
+    await assertRejectsExact(
       () => runnerClient!.query(
         `INSERT INTO newsroom.gsr_phase6_machine_evidence (
            job_run_id, production_run_version, story_id, story_version, content_fingerprint, ruleset_version,
@@ -1633,7 +1678,8 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
          ) VALUES ($1, 1, $2, 1, 'fp', 'v1', now(), repeat('a', 64), true, '{}'::jsonb, '{}'::jsonb, 'server_machine_execution', 'awaiting_human_approval', 1, $3, $4, now() + interval '1 hour', 'p', 's')`,
         [repRunId, repStoryId, p6KeyId, usedNonceRow.attestation_nonce],
       ),
-      /23505|unique/i,
+      '23505',
+      /duplicate key value violates unique constraint/i,
       `${pathLabel}: replayed Phase 6 attestation nonce rejected (23505)`,
     );
 
@@ -1691,6 +1737,466 @@ async function runTestsForPath(pathLabel: 'PathA-Prod' | 'PathB-Staging', forwar
   }
 }
 
+async function runHostedPg17Simulation(forwardFiles: string[], migDir: string, canonFile: string) {
+  console.log('\n=== HostedPG17-NOSUPERUSER-CREATEROLE (IR-006 Tests A-F) ===');
+  const { pg, port, dataDir } = await createCluster('hosted-pg17');
+  const superClient = pg.getPgClient('postgres', '127.0.0.1');
+  const hostedPass = 'hosted_pg_pw_local_only';
+  const unrelatedPass = 'unrelated_grantor_pw_local_only';
+  const workerPass = 'hosted_worker_pw_local_only';
+  const runnerPass = 'hosted_runner_pw_local_only';
+  const { Client: PgClient } = await import('pg');
+  let hostedClient: Client | null = null;
+  let unrelatedClient: Client | null = null;
+
+  try {
+    await superClient.connect();
+    await superClient.query(BOOTSTRAP_SQL);
+    await superClient.query(`
+      CREATE SCHEMA IF NOT EXISTS extensions;
+      CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA extensions;
+    `);
+
+    const allFiles = fs.readdirSync(migDir).filter((f) => f.endsWith('.sql')).sort();
+    const baseFiles = allFiles.filter((f) => {
+      const m = f.match(/^(\d{3})_/);
+      return m && Number(m[1]) <= 36;
+    });
+    for (const f of baseFiles) {
+      await applySqlFile(superClient, path.join(migDir, f));
+    }
+    for (const f of forwardFiles) {
+      await applySqlFile(superClient, path.join(migDir, f));
+    }
+
+    // Create hosted_postgres (exact Supabase Cloud postgres attributes: LOGIN NOSUPERUSER CREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS)
+    // and unrelated_grantor + supabase_admin (SUPERUSER).
+    await superClient.query(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'supabase_admin') THEN
+          CREATE ROLE supabase_admin SUPERUSER CREATEROLE LOGIN PASSWORD '${hostedPass}';
+        END IF;
+        CREATE ROLE hosted_postgres LOGIN PASSWORD '${hostedPass}' NOSUPERUSER CREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+        CREATE ROLE unrelated_grantor LOGIN PASSWORD '${unrelatedPass}' NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+      END $$;
+      GRANT ALL ON DATABASE postgres TO hosted_postgres;
+      GRANT ALL ON SCHEMA public, newsroom, audit TO hosted_postgres;
+      GRANT ALL ON SCHEMA extensions TO hosted_postgres WITH GRANT OPTION;
+      GRANT USAGE ON SCHEMA auth TO hosted_postgres;
+      GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA auth TO hosted_postgres;
+      GRANT ALL ON ALL TABLES IN SCHEMA public, newsroom, audit TO hosted_postgres;
+      GRANT ALL ON ALL SEQUENCES IN SCHEMA public, newsroom, audit TO hosted_postgres;
+      GRANT EXECUTE ON ALL FUNCTIONS IN SCHEMA public, newsroom, audit, extensions TO hosted_postgres;
+      ALTER SCHEMA public OWNER TO hosted_postgres;
+      ALTER SCHEMA newsroom OWNER TO hosted_postgres;
+      ALTER SCHEMA audit OWNER TO hosted_postgres;
+      DO $$
+      DECLARE
+        v_tbl RECORD;
+        v_seq RECORD;
+        v_fn RECORD;
+      BEGIN
+        FOR v_tbl IN
+          SELECT schemaname, tablename
+          FROM pg_tables
+          WHERE schemaname IN ('public', 'newsroom', 'audit')
+        LOOP
+          EXECUTE format('ALTER TABLE %I.%I OWNER TO hosted_postgres', v_tbl.schemaname, v_tbl.tablename);
+        END LOOP;
+        FOR v_seq IN
+          SELECT sequence_schema, sequence_name
+          FROM information_schema.sequences
+          WHERE sequence_schema IN ('public', 'newsroom', 'audit')
+        LOOP
+          EXECUTE format('ALTER SEQUENCE %I.%I OWNER TO hosted_postgres', v_seq.sequence_schema, v_seq.sequence_name);
+        END LOOP;
+        FOR v_fn IN
+          SELECT n.nspname, p.proname, pg_get_function_identity_arguments(p.oid) AS args
+          FROM pg_proc p
+          JOIN pg_namespace n ON n.oid = p.pronamespace
+          WHERE n.nspname IN ('public', 'newsroom', 'audit')
+        LOOP
+          EXECUTE format('ALTER FUNCTION %I.%I(%s) OWNER TO hosted_postgres', v_fn.nspname, v_fn.proname, v_fn.args);
+        END LOOP;
+      END $$;
+    `);
+
+    hostedClient = new PgClient({ host: '127.0.0.1', port, user: 'hosted_postgres', password: hostedPass, database: 'postgres' });
+    await hostedClient.connect();
+    unrelatedClient = new PgClient({ host: '127.0.0.1', port, user: 'unrelated_grantor', password: unrelatedPass, database: 'postgres' });
+    await unrelatedClient.connect();
+
+    // Test A: Verify hosted migration identity attributes & zero supabase_admin privilege
+    const { rows: [hpMeta] } = await hostedClient.query(`
+      SELECT
+        rolname,
+        rolcanlogin,
+        rolinherit,
+        rolsuper,
+        rolcreaterole,
+        rolcreatedb,
+        rolreplication,
+        rolbypassrls,
+        pg_has_role('hosted_postgres', 'supabase_admin', 'member') AS has_supa_admin
+      FROM pg_roles
+      WHERE rolname = 'hosted_postgres'
+    `);
+    assert(
+      hpMeta.rolcanlogin === true
+        && hpMeta.rolsuper === false
+        && hpMeta.rolcreaterole === true
+        && hpMeta.rolcreatedb === false
+        && hpMeta.rolreplication === false
+        && hpMeta.rolbypassrls === false
+        && hpMeta.has_supa_admin === false,
+      'HostedPG17 Test A: hosted_postgres is LOGIN NOSUPERUSER CREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS without supabase_admin',
+    );
+    await assertRejectsExact(
+      () => hostedClient!.query('SET LOCAL ROLE supabase_admin'),
+      '42501',
+      /permission denied to set role "supabase_admin"/i,
+      'HostedPG17 Test A: hosted_postgres cannot SET LOCAL ROLE supabase_admin',
+    );
+
+    // Test B: Multiple independent grantors (hosted_postgres, unrelated_grantor, postgres superuser)
+    // Match live Supabase Cloud: superuser previously granted publisher_worker ADMIN OPTION to hosted_postgres
+    await superClient.query(`
+      DO $$ BEGIN
+        IF NOT EXISTS (SELECT 1 FROM pg_roles WHERE rolname = 'publisher_worker') THEN
+          CREATE ROLE publisher_worker NOLOGIN NOINHERIT;
+        END IF;
+      END $$;
+      GRANT publisher_worker TO hosted_postgres WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+      GRANT publisher_worker TO unrelated_grantor WITH ADMIN TRUE, INHERIT FALSE, SET FALSE;
+      GRANT publisher_worker TO authenticator;
+    `);
+    await hostedClient.query(`GRANT publisher_worker TO authenticator;`);
+    await unrelatedClient.query(`GRANT publisher_worker TO authenticator;`);
+
+    const { rows: multiGrantRows } = await superClient.query(`
+      SELECT
+        g.rolname AS grantor_role,
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        am.admin_option,
+        am.inherit_option,
+        am.set_option
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
+      WHERE r.rolname = 'publisher_worker' AND m.rolname = 'authenticator'
+      ORDER BY g.rolname
+    `);
+    assert(
+      multiGrantRows.length === 3
+        && multiGrantRows.map((r: { grantor_role: string }) => r.grantor_role).join(',') === 'hosted_postgres,postgres,unrelated_grantor',
+      `HostedPG17 Test B: 3 independent grantors recorded in pg_auth_members (${JSON.stringify(multiGrantRows)})`,
+    );
+
+    // Test C: Attempt unauthorized grantor revocation as hosted_postgres (must fail with 42501)
+    await assertRejectsExact(
+      () => hostedClient!.query('REVOKE publisher_worker FROM authenticator GRANTED BY postgres'),
+      '42501',
+      /must be able to SET ROLE|permission denied/i,
+      'HostedPG17 Test C: hosted_postgres cannot REVOKE ... GRANTED BY postgres (superuser)',
+    );
+    await assertRejectsExact(
+      () => hostedClient!.query('REVOKE publisher_worker FROM authenticator GRANTED BY unrelated_grantor'),
+      '42501',
+      /must be able to SET ROLE|permission denied/i,
+      'HostedPG17 Test C: hosted_postgres cannot REVOKE ... GRANTED BY unrelated_grantor',
+    );
+
+    // Test D: Migration fails closed when unrevocable grantor edge remains, naming grantor, role, and member
+    await assertRejectsExact(
+      () => applySqlFile(hostedClient!, canonFile),
+      'P0001',
+      /Trust-boundary role-graph violation: executing role hosted_postgres lacks authority to revoke unauthorized incoming pg_auth_members edge authenticator -> publisher_worker granted by (postgres|unrelated_grantor)\. Administrative remediation required under grantor (postgres|unrelated_grantor): REVOKE publisher_worker FROM authenticator GRANTED BY (postgres|unrelated_grantor);/i,
+      'HostedPG17 Test D: migration aborts transactionally and names exact offending grantor, role, and member',
+    );
+
+    // Verify transactional rollback: fn_execute_publication does NOT exist yet after abort
+    const { rows: [postAbortFn] } = await superClient.query(`SELECT to_regprocedure('public.fn_execute_publication(uuid)') AS fn_oid`);
+    assert(postAbortFn.fn_oid === null, 'HostedPG17 Test D: aborted migration rolled back cleanly (no partial executor created)');
+
+    // Test E: Safe authorized remediation under actual grantor identities (WITHOUT elevating hosted_postgres)
+    await superClient.query('REVOKE publisher_worker FROM authenticator GRANTED BY postgres');
+    await unrelatedClient.query('REVOKE publisher_worker FROM authenticator GRANTED BY unrelated_grantor');
+    await superClient.query('REVOKE publisher_worker FROM unrelated_grantor GRANTED BY postgres');
+    // Note: hosted_postgres's own grant (`GRANT publisher_worker TO authenticator`) is still present and will be cleaned by the migration!
+    await applySqlFile(hostedClient, canonFile);
+    await applySqlFile(hostedClient, canonFile);
+    assert(true, 'HostedPG17 Test E: migration applied twice idempotently as hosted_postgres (NOSUPERUSER CREATEROLE) after grantor remediation');
+
+    const { rows: [afterRem] } = await superClient.query(`
+      SELECT
+        pg_has_role('authenticator', 'publisher_worker', 'member') AS auth_has_pw,
+        pg_has_role('hosted_postgres', 'supabase_admin', 'member') AS hp_has_supa
+    `);
+    assert(
+      afterRem.auth_has_pw === false && afterRem.hp_has_supa === false,
+      'HostedPG17 Test E: authenticator->publisher_worker revoked by migration and hosted_postgres has zero supabase_admin privilege',
+    );
+
+    // Log local PostgreSQL server version for transparent environment reporting
+    const { rows: [pgVerRow] } = await superClient.query('SELECT version() AS ver');
+    console.log(`  [HostedPG17] Local test PostgreSQL engine: ${pgVerRow.ver}`);
+
+    // Test F: Regression protections under hosted_postgres with all 4 dedicated logins
+    await hostedClient.query(`
+      CREATE ROLE publisher_worker_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+      GRANT publisher_worker TO publisher_worker_login WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE phase6_runner LOGIN PASSWORD '${runnerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+      GRANT phase6_evidence_writer TO phase6_runner WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE eic_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+      GRANT eic_key_registry_admin TO eic_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
+      CREATE ROLE phase6_key_registry_admin_login LOGIN PASSWORD '${workerPass}' NOINHERIT NOSUPERUSER NOCREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS;
+      GRANT phase6_key_registry_admin TO phase6_key_registry_admin_login WITH INHERIT FALSE, SET TRUE;
+    `);
+    await applySqlFile(hostedClient, canonFile);
+
+    // Inspect ALL incoming pg_auth_members edges on the 5 protected roles in the hosted_postgres cluster
+    const { rows: allProtectedIncoming } = await superClient.query(`
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        g.rolname AS grantor_role,
+        m.rolsuper AS member_super,
+        am.admin_option,
+        am.inherit_option,
+        am.set_option
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
+      WHERE r.rolname IN ('publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin')
+      ORDER BY r.rolname, m.rolname, g.rolname
+    `);
+    const hostedNonAllowlistedOk = allProtectedIncoming.every((e: any) => {
+      if (e.member_super) return true;
+      if (
+        (e.target_role === 'publisher_worker' && e.member_role === 'publisher_worker_login')
+        || (e.target_role === 'phase6_evidence_writer' && e.member_role === 'phase6_runner')
+        || (e.target_role === 'eic_key_registry_admin' && e.member_role === 'eic_key_registry_admin_login')
+        || (e.target_role === 'phase6_key_registry_admin' && e.member_role === 'phase6_key_registry_admin_login')
+      ) {
+        return e.grantor_role === 'hosted_postgres' && e.admin_option === false && e.inherit_option === false && e.set_option === true;
+      }
+      if (e.member_role === 'hosted_postgres') {
+        if (e.target_role === 'publication_security_owner') return true;
+        return e.admin_option === true && e.inherit_option === false && e.set_option === false;
+      }
+      return false;
+    });
+    assert(
+      hostedNonAllowlistedOk && allProtectedIncoming.filter((e: any) => e.member_role.endsWith('_login') || e.member_role === 'phase6_runner').length === 4,
+      `HostedPG17 Test F: complete pg_auth_members incoming graph valid under hosted_postgres (rows=${JSON.stringify(allProtectedIncoming)})`,
+    );
+
+    // Narrow exception proof 1: self-granted INHERIT/SET escalation on publisher_worker is cleaned up by migration
+    await hostedClient.query('GRANT publisher_worker TO hosted_postgres WITH INHERIT TRUE, SET TRUE');
+    await applySqlFile(hostedClient, canonFile);
+    const { rows: [hpSetCheck] } = await superClient.query(`
+      SELECT
+        pg_has_role('hosted_postgres', 'publisher_worker', 'SET') AS can_set,
+        pg_has_role('hosted_postgres', 'publisher_worker', 'USAGE') AS can_use
+    `);
+    assert(
+      hpSetCheck.can_set === false && hpSetCheck.can_use === false,
+      'HostedPG17 Test F: self-granted hosted_postgres -> publisher_worker WITH INHERIT TRUE, SET TRUE is revoked by migration',
+    );
+
+    // Narrow exception proof 2: superuser-granted SET/INHERIT escalation on hosted_postgres -> publisher_worker fails closed naming postgres grantor
+    await superClient.query('GRANT publisher_worker TO hosted_postgres WITH INHERIT TRUE, SET TRUE GRANTED BY postgres');
+    await assertRejectsExact(
+      () => applySqlFile(hostedClient!, canonFile),
+      'P0001',
+      /Trust-boundary role-graph violation: executing role hosted_postgres lacks authority to revoke unauthorized incoming pg_auth_members edge hosted_postgres -> publisher_worker granted by postgres\. Administrative remediation required under grantor postgres: REVOKE publisher_worker FROM hosted_postgres GRANTED BY postgres;/i,
+      'HostedPG17 Test F: superuser-granted hosted_postgres SET escalation fails closed with exact grantor remediation',
+    );
+    await superClient.query(`
+      REVOKE INHERIT OPTION FOR publisher_worker FROM hosted_postgres GRANTED BY postgres;
+      REVOKE SET OPTION FOR publisher_worker FROM hosted_postgres GRANTED BY postgres;
+    `);
+
+    // Verify protected roles are NOLOGIN NOINHERIT and dedicated logins cannot SET ROLE pg_read_all_data/service_role
+    const { rows: protAttrs } = await superClient.query(`
+      SELECT rolname, rolcanlogin, rolinherit
+      FROM pg_roles
+      WHERE rolname IN ('publisher_worker', 'publication_security_owner', 'eic_key_registry_admin', 'phase6_evidence_writer', 'phase6_key_registry_admin', 'publication_broker')
+    `);
+    assert(
+      protAttrs.length === 6 && protAttrs.every((r: any) => r.rolcanlogin === false && r.rolinherit === false),
+      'HostedPG17 Test F: all 5 protected roles + publication_broker are NOLOGIN NOINHERIT',
+    );
+
+    // Verify hosted_postgres cannot SET ROLE publisher_worker, cannot execute fn_execute_publication, and cannot bypass trg_stories_b_publication_fence even via publication_security_owner
+    await hostedClient.query('BEGIN');
+    await assertRejectsExact(
+      () => hostedClient!.query('SET LOCAL ROLE publisher_worker'),
+      '42501',
+      /permission denied to set role "publisher_worker"/i,
+      'HostedPG17 Test F: hosted_postgres cannot SET LOCAL ROLE publisher_worker',
+    );
+    await hostedClient.query('ROLLBACK');
+
+    await assertRejectsExact(
+      () => hostedClient!.query(`SELECT public.fn_execute_publication(gen_random_uuid())`),
+      '28000',
+      /Publication Authorization Violation: session role hosted_postgres lacks active publisher_worker privilege/i,
+      'HostedPG17 Test F: hosted_postgres (admin-only CREATEROLE edge + publication_security_owner inherit) rejected by fn_execute_publication (28000)',
+    );
+
+    // Verify postgres superuser still cannot bypass fn_execute_publication
+    await assertRejectsExact(
+      () => superClient.query(`SELECT public.fn_execute_publication(gen_random_uuid())`),
+      '28000',
+      /Publication Authorization Violation: session role postgres may not execute publication/i,
+      'HostedPG17 Test F: session_user = postgres rejected by fn_execute_publication (28000)',
+    );
+
+    // End-to-end publisher_worker_login publication proof inside hosted_postgres-migrated cluster
+    const hpWorkerClient = new PgClient({ host: '127.0.0.1', port, user: 'publisher_worker_login', password: workerPass, database: 'postgres' });
+    const hpRunnerClient = new PgClient({ host: '127.0.0.1', port, user: 'phase6_runner', password: runnerPass, database: 'postgres' });
+    try {
+      await hpWorkerClient.connect();
+      await hpRunnerClient.connect();
+      await hpRunnerClient.query('SET ROLE phase6_evidence_writer');
+
+      await hpWorkerClient.query('BEGIN');
+      await assertRejectsExact(
+        () => hpWorkerClient.query('SET LOCAL ROLE pg_read_all_data'),
+        '42501',
+        /permission denied to set role "pg_read_all_data"/i,
+        'HostedPG17 Test F: publisher_worker_login cannot SET LOCAL ROLE pg_read_all_data',
+      );
+      await hpWorkerClient.query('ROLLBACK');
+
+      await hpWorkerClient.query('SET ROLE publisher_worker');
+
+      const hpKeyPair = crypto.generateKeyPairSync('ed25519');
+      const hpPubPem = hpKeyPair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const hpPubFp = crypto.createHash('sha256').update(hpPubPem).digest('hex');
+      const hpP6Pair = crypto.generateKeyPairSync('ed25519');
+      const hpP6Pem = hpP6Pair.publicKey.export({ type: 'spki', format: 'pem' }).toString();
+      const hpP6Fp = crypto.createHash('sha256').update(hpP6Pem).digest('hex');
+
+      const hpStoryId = crypto.randomUUID();
+      const hpSchedId = crypto.randomUUID();
+      const hpCandId = crypto.randomUUID();
+      const hpOpId = crypto.randomUUID();
+      const hpAuthId = `hp-auth-${crypto.randomUUID()}`;
+      const hpNonce = `hp-nonce-${crypto.randomUUID()}`;
+      const hpKeyId = `hp-eic-${crypto.randomUUID().slice(0, 8)}`;
+      const hpP6KeyId = `hp-p6-${crypto.randomUUID().slice(0, 8)}`;
+      const hpRegVer = 'v2026-12';
+      const hpPkgSha = crypto.createHash('sha256').update('hp-pkg-v1').digest('hex');
+      const hpCandPayload = JSON.stringify(
+        makeCanonicalPayload(
+          hpStoryId,
+          `hp-story-${hpStoryId.slice(0, 8)}`,
+          'Hosted PG17 E2E Story',
+          { claims: [{ claim: 'Hosted PG17 verified claim', archiveId: 'arch-hp-001', isLegacy: false }] },
+        ),
+      );
+      const hpCandSha = crypto.createHash('sha256').update(hpCandPayload).digest('hex');
+      const hpGsrAudit = makePassingGsrAudit(hpStoryId, hpCandSha);
+
+      await hostedClient.query(
+        `INSERT INTO public.stories (id, slug, title, status, content_fingerprint, gold_standard_audit, is_test_artifact, claims)
+         VALUES ($1, $2, $3, 'scheduled'::public.story_status, $4, $5::jsonb, false, $6::jsonb)`,
+        [
+          hpStoryId,
+          `hp-story-${hpStoryId.slice(0, 8)}`,
+          'Hosted PG17 E2E Story',
+          `sha256:${hpCandSha}`,
+          JSON.stringify(hpGsrAudit),
+          JSON.stringify([{ claim: 'Hosted PG17 verified claim', archiveId: 'arch-hp-001', isLegacy: false }]),
+        ],
+      );
+      await hostedClient.query(
+        `INSERT INTO public.editorial_schedule (id, story_id, slot_date, status)
+         VALUES ($1, $2, CURRENT_DATE, 'validated')`,
+        [hpSchedId, hpStoryId],
+      );
+
+      await hostedClient.query(`SET ROLE publication_security_owner`);
+      await hostedClient.query(
+        `INSERT INTO public.eic_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version, provenance)
+         VALUES ($1, 'ed25519', $2, $3, 'eic@example.test', 'Editor-in-Chief', 'active', now() - interval '1 hour', now() + interval '30 days', $4, 'hosted-pg17-test')`,
+        [hpKeyId, hpPubPem, hpPubFp, hpRegVer],
+      );
+      await hostedClient.query(
+        `INSERT INTO newsroom.gsr_phase6_signing_keys (key_id, algorithm, public_key_pem, public_key_fingerprint, owner_identity, signer_role, status, valid_from, expires_at, registry_version)
+         VALUES ($1, 'ed25519', $2, $3, 'phase6-runner@internal', 'phase6_machine_runner', 'active', now() - interval '1 hour', now() + interval '30 days', $4)`,
+        [hpP6KeyId, hpP6Pem, hpP6Fp, hpRegVer],
+      );
+      // Verify hosted_postgres even after SET ROLE publication_security_owner CANNOT directly set status='published'
+      await assertRejectsExact(
+        () => hostedClient!.query(`UPDATE public.stories SET status = 'published'::public.story_status, published_at = now() WHERE id = $1`, [hpStoryId]),
+        '28000',
+        /Publication Authorization Violation/i,
+        'HostedPG17 Test F: hosted_postgres (even as publication_security_owner) cannot directly publish story (28000)',
+      );
+      await hostedClient.query(
+        `INSERT INTO public.publication_candidates (candidate_id, story_id, canonical_payload, candidate_sha256, registry_version)
+         VALUES ($1, $2, $3, $4, $5)`,
+        [hpCandId, hpStoryId, hpCandPayload, hpCandSha, hpRegVer],
+      );
+      await hostedClient.query(`RESET ROLE`);
+
+      await seedAuthenticatedGsrQuorum(superClient, hpStoryId, hpCandSha, {
+        p6Signer: {
+          runnerClient: hpRunnerClient,
+          keyId: hpP6KeyId,
+          privateKey: hpP6Pair.privateKey,
+        },
+      });
+
+      const hpExpIso = new Date(Date.now() + 3600_000).toISOString();
+      const hpSignedPayload = buildV2Payload({
+        authorizationId: hpAuthId, storyId: hpStoryId, signerIdentity: 'eic@example.test',
+        signerRole: 'Editor-in-Chief', expiresAtIso: hpExpIso, nonce: hpNonce,
+        packageSha256: hpPkgSha, candidateSha256: hpCandSha, registryVersion: hpRegVer, keyId: hpKeyId,
+      });
+      const hpValidSig = crypto.sign(null, Buffer.from(hpSignedPayload, 'utf8'), hpKeyPair.privateKey).toString('base64');
+      await insertVerifiedReleaseAuth(superClient, {
+        authorizationId: hpAuthId, storyId: hpStoryId, nonce: hpNonce, candidateSha256: `sha256:${hpCandSha}`,
+        packageSha256: hpPkgSha, keyId: hpKeyId, expiresAt: hpExpIso, candidateId: hpCandId, registryVersion: hpRegVer,
+        authorizationPayload: hpSignedPayload, signature: hpValidSig,
+      });
+      await superClient.query(
+        `INSERT INTO public.publication_operations (operation_id, operation_key, story_id, candidate_id, authorization_id, schedule_id)
+         VALUES ($1, $2, $3, $4, $5, $6)`,
+        [hpOpId, `hp-op-${hpOpId}`, hpStoryId, hpCandId, hpAuthId, hpSchedId],
+      );
+
+      const { rows: [hpExec] } = await hpWorkerClient.query(`SELECT public.fn_execute_publication($1) AS r`, [hpOpId]);
+      assert(
+        hpExec.r.success === true,
+        `HostedPG17 Test F: E2E publisher_worker_login publication succeeded on hosted_postgres-migrated DB (${JSON.stringify(hpExec.r)})`,
+      );
+
+      const { rows: [hpStory] } = await superClient.query(`SELECT status, publication_authorization_id FROM public.stories WHERE id = $1`, [hpStoryId]);
+      assert(
+        hpStory.status === 'published' && hpStory.publication_authorization_id === hpAuthId,
+        'HostedPG17 Test F: E2E story status transitioned atomically to published',
+      );
+    } finally {
+      await hpRunnerClient.end().catch(() => {});
+      await hpWorkerClient.end().catch(() => {});
+      await hostedClient.query(`RESET ROLE`).catch(() => {});
+    }
+  } finally {
+    await unrelatedClient?.end().catch(() => {});
+    await hostedClient?.end().catch(() => {});
+    await superClient.end().catch(() => {});
+    await pg.stop().catch(() => {});
+    fs.rmSync(dataDir, { recursive: true, force: true });
+  }
+}
+
 async function main() {
   const migDir = path.resolve('supabase/migrations');
   const forwardFiles = [
@@ -1706,6 +2212,7 @@ async function main() {
   console.log('Canonical Publication Trust-Boundary Three-Path Suite');
   await runTestsForPath('PathA-Prod', forwardFiles, migDir, canonFile);
   await runTestsForPath('PathB-Staging', forwardFiles, migDir, canonFile);
+  await runHostedPg17Simulation(forwardFiles, migDir, canonFile);
 
   console.log(`\nTrust-Boundary Suite Complete: ${passed} passed, ${failed} failed`);
   process.exit(failed > 0 ? 1 : 0);

@@ -58,10 +58,12 @@ BEGIN
   END LOOP;
 
   -- On Supabase Cloud PostgreSQL 17, the migration role `postgres` is
-  -- NOSUPERUSER with CREATEROLE and needs SET ROLE on `publication_security_owner`
-  -- to execute `ALTER TABLE/FUNCTION ... OWNER TO publication_security_owner`.
+  -- NOSUPERUSER with CREATEROLE and needs INHERIT + SET privileges on
+  -- `publication_security_owner` (matching Staging 038_reconcile_039_role_ownership)
+  -- so `ALTER TABLE/FUNCTION ... OWNER TO` and subsequent `GRANT`/`REVOKE`/
+  -- `CREATE POLICY`/`CREATE TRIGGER` DDL on those owned objects succeed cleanly.
   IF NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user) THEN
-    EXECUTE format('GRANT publication_security_owner TO %I WITH INHERIT FALSE, SET TRUE, ADMIN FALSE', current_user);
+    EXECUTE format('GRANT publication_security_owner TO %I WITH INHERIT TRUE, SET TRUE, ADMIN FALSE', current_user);
   END IF;
 END $$;
 
@@ -83,6 +85,7 @@ DECLARE
   v_has_inherit_opt BOOLEAN;
   v_has_set_opt BOOLEAN;
   v_edge RECORD;
+  v_revoked_any BOOLEAN;
   v_untrusted TEXT;
   v_protected TEXT;
   v_other TEXT;
@@ -103,39 +106,155 @@ BEGIN
   END IF;
 
   -- 1A. Enumerate every direct incoming edge in pg_auth_members to the 5 protected
-  --     trust-boundary roles and revoke any edge outside the 4-pair allowlist.
-  --     Allowlisted pairs are NOT silently revoked here so that invalid role
-  --     attributes or invalid membership options fail closed in Step 4.
-  FOR v_edge IN
-    SELECT
-      r.rolname AS target_role,
-      m.rolname AS member_role,
-      g.rolname AS grantor_role
-    FROM pg_auth_members am
-    JOIN pg_roles r ON r.oid = am.roleid
-    JOIN pg_roles m ON m.oid = am.member
-    JOIN pg_roles g ON g.oid = am.grantor
-    WHERE r.rolname = ANY(ARRAY[
-      'publisher_worker',
-      'publication_security_owner',
-      'eic_key_registry_admin',
-      'phase6_evidence_writer',
-      'phase6_key_registry_admin'
-    ])
-      AND NOT m.rolsuper
-      AND m.rolname NOT IN ('postgres', 'supabase_admin')
+  --     trust-boundary roles and revoke any edge outside the 4-pair allowlist
+  --     when the executing role is authorized for that grantor.
+  --     Narrow exception for non-superuser `postgres` / `current_user`:
+  --       - `publication_security_owner` (required for CREATEROLE OWNER TO DDL), OR
+  --       - PG16+ `CREATEROLE` admin-only edge (`inherit_option = false` AND `set_option = false`)
+  --         on the remaining 4 protected roles (cannot `SET ROLE` or `INHERIT`).
+  --     Any `INHERIT TRUE` or `SET TRUE` edge to those 4 roles for `postgres`/`current_user`,
+  --     or any unauthorized edge granted by an unrelated grantor (e.g. `supabase_admin`)
+  --     that `current_user` does not inherit, fails closed with explicit remediation.
+  IF v_pg_version_num >= 160000 THEN
+    v_audit_sql := $q$
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        g.rolname AS grantor_role,
+        (
+          am.admin_option = true
+          AND EXISTS (
+            SELECT 1
+            FROM pg_auth_members dep
+            WHERE dep.roleid = am.roleid
+              AND dep.grantor = am.member
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pg_auth_members alt
+            WHERE alt.roleid = am.roleid
+              AND alt.member = am.member
+              AND alt.grantor <> am.grantor
+              AND alt.admin_option = true
+          )
+        ) AS has_dependents
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
+      WHERE r.rolname = ANY(ARRAY[
+        'publisher_worker',
+        'publication_security_owner',
+        'eic_key_registry_admin',
+        'phase6_evidence_writer',
+        'phase6_key_registry_admin'
+      ])
+        AND NOT m.rolsuper
+        AND m.rolname <> 'supabase_admin'
+        AND NOT (
+          (m.rolname = 'postgres' OR m.rolname = current_user)
+          AND (
+            r.rolname = 'publication_security_owner'
+            OR (am.inherit_option = false AND am.set_option = false)
+          )
+        )
+      ORDER BY has_dependents ASC, target_role, member_role, grantor_role
+    $q$;
+  ELSE
+    v_audit_sql := $q$
+      SELECT
+        r.rolname AS target_role,
+        m.rolname AS member_role,
+        g.rolname AS grantor_role,
+        (
+          am.admin_option = true
+          AND EXISTS (
+            SELECT 1
+            FROM pg_auth_members dep
+            WHERE dep.roleid = am.roleid
+              AND dep.grantor = am.member
+          )
+          AND NOT EXISTS (
+            SELECT 1
+            FROM pg_auth_members alt
+            WHERE alt.roleid = am.roleid
+              AND alt.member = am.member
+              AND alt.grantor <> am.grantor
+              AND alt.admin_option = true
+          )
+        ) AS has_dependents
+      FROM pg_auth_members am
+      JOIN pg_roles r ON r.oid = am.roleid
+      JOIN pg_roles m ON m.oid = am.member
+      JOIN pg_roles g ON g.oid = am.grantor
+      WHERE r.rolname = ANY(ARRAY[
+        'publisher_worker',
+        'publication_security_owner',
+        'eic_key_registry_admin',
+        'phase6_evidence_writer',
+        'phase6_key_registry_admin'
+      ])
+        AND NOT m.rolsuper
+        AND m.rolname <> 'supabase_admin'
+        AND m.rolname <> 'postgres'
+        AND m.rolname <> current_user
+      ORDER BY has_dependents ASC, target_role, member_role, grantor_role
+    $q$;
+  END IF;
+
+  -- Revoke unauthorized incoming edges leaf-first across passes so dependent
+  -- grants (e.g. grantor_role -> target_member) are checked/revoked before the
+  -- upstream admin grant without blind CASCADE bypassing grantor checks.
   LOOP
+    v_revoked_any := false;
+    FOR v_edge IN EXECUTE v_audit_sql LOOP
+      IF NOT (
+        (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
+        OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
+        OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
+        OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
+      ) THEN
+        IF v_edge.has_dependents THEN
+          CONTINUE;
+        END IF;
+        IF v_edge.grantor_role = current_user THEN
+          EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+          v_revoked_any := true;
+        ELSIF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+              OR pg_has_role(current_user, v_edge.grantor_role, 'usage') THEN
+          IF v_pg_version_num >= 160000 THEN
+            EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
+          ELSE
+            EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+          END IF;
+          v_revoked_any := true;
+        ELSE
+          RAISE EXCEPTION 'Trust-boundary role-graph violation: executing role % lacks authority to revoke unauthorized incoming pg_auth_members edge % -> % granted by %. Administrative remediation required under grantor %: REVOKE % FROM % GRANTED BY %;',
+            current_user, v_edge.member_role, v_edge.target_role, v_edge.grantor_role,
+            v_edge.grantor_role, v_edge.target_role, v_edge.member_role, v_edge.grantor_role;
+        END IF;
+      END IF;
+    END LOOP;
+    EXIT WHEN NOT v_revoked_any;
+  END LOOP;
+
+  -- Fail closed if any unauthorized incoming edge with dependent grants remains.
+  FOR v_edge IN EXECUTE v_audit_sql LOOP
     IF NOT (
       (v_edge.target_role = 'publisher_worker' AND v_edge.member_role = 'publisher_worker_login')
       OR (v_edge.target_role = 'phase6_evidence_writer' AND v_edge.member_role = 'phase6_runner')
       OR (v_edge.target_role = 'eic_key_registry_admin' AND v_edge.member_role = 'eic_key_registry_admin_login')
       OR (v_edge.target_role = 'phase6_key_registry_admin' AND v_edge.member_role = 'phase6_key_registry_admin_login')
     ) THEN
-      IF v_pg_version_num >= 160000 AND v_edge.grantor_role IS DISTINCT FROM current_user THEN
-        EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
-      ELSE
-        EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      IF v_edge.grantor_role <> current_user
+         AND NOT (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+         AND NOT pg_has_role(current_user, v_edge.grantor_role, 'usage') THEN
+        RAISE EXCEPTION 'Trust-boundary role-graph violation: executing role % lacks authority to revoke unauthorized incoming pg_auth_members edge % -> % granted by %. Administrative remediation required under grantor %: REVOKE % FROM % GRANTED BY %;',
+          current_user, v_edge.member_role, v_edge.target_role, v_edge.grantor_role,
+          v_edge.grantor_role, v_edge.target_role, v_edge.member_role, v_edge.grantor_role;
       END IF;
+      RAISE EXCEPTION 'Trust-boundary role-graph violation: unauthorized incoming pg_auth_members edge % -> % (granted by %) has dependent privilege grants that block safe revocation. Revoke dependent grants first before re-running migration.',
+        v_edge.member_role, v_edge.target_role, v_edge.grantor_role;
     END IF;
   END LOOP;
 
@@ -169,10 +288,19 @@ BEGIN
       OR (v_edge.member_role = 'eic_key_registry_admin_login' AND v_edge.target_role = 'eic_key_registry_admin')
       OR (v_edge.member_role = 'phase6_key_registry_admin_login' AND v_edge.target_role = 'phase6_key_registry_admin')
     ) THEN
-      IF v_pg_version_num >= 160000 AND v_edge.grantor_role IS DISTINCT FROM current_user THEN
-        EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
-      ELSE
+      IF v_edge.grantor_role = current_user THEN
         EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+      ELSIF (SELECT rolsuper FROM pg_roles WHERE rolname = current_user)
+            OR pg_has_role(current_user, v_edge.grantor_role, 'usage') THEN
+        IF v_pg_version_num >= 160000 THEN
+          EXECUTE format('REVOKE %I FROM %I GRANTED BY %I', v_edge.target_role, v_edge.member_role, v_edge.grantor_role);
+        ELSE
+          EXECUTE format('REVOKE %I FROM %I', v_edge.target_role, v_edge.member_role);
+        END IF;
+      ELSE
+        RAISE EXCEPTION 'Trust-boundary role-graph violation: executing role % lacks authority to revoke unauthorized outgoing pg_auth_members edge % -> % granted by %. Administrative remediation required under grantor %: REVOKE % FROM % GRANTED BY %;',
+          current_user, v_edge.member_role, v_edge.target_role, v_edge.grantor_role,
+          v_edge.grantor_role, v_edge.target_role, v_edge.member_role, v_edge.grantor_role;
       END IF;
     END IF;
   END LOOP;
@@ -248,7 +376,17 @@ BEGIN
         'phase6_key_registry_admin'
       ])
         AND (
-          (NOT m.rolsuper AND m.rolname NOT IN ('postgres', 'supabase_admin'))
+          (
+            NOT m.rolsuper
+            AND m.rolname <> 'supabase_admin'
+            AND NOT (
+              (m.rolname = 'postgres' OR m.rolname = current_user)
+              AND (
+                r.rolname = 'publication_security_owner'
+                OR (am.inherit_option = false AND am.set_option = false)
+              )
+            )
+          )
           OR m.rolname = ANY(ARRAY[
             'publisher_worker_login',
             'phase6_runner',
@@ -282,7 +420,7 @@ BEGIN
         'phase6_key_registry_admin'
       ])
         AND (
-          (NOT m.rolsuper AND m.rolname NOT IN ('postgres', 'supabase_admin'))
+          (NOT m.rolsuper AND m.rolname NOT IN ('postgres', 'supabase_admin') AND m.rolname <> current_user)
           OR m.rolname = ANY(ARRAY[
             'publisher_worker_login',
             'phase6_runner',
@@ -325,6 +463,27 @@ BEGIN
         v_edge.admin_option, v_edge.inherit_option, v_edge.set_option;
     END IF;
   END LOOP;
+
+  -- 4A-2. Ensure non-superuser `postgres` / `current_user` holds neither SET
+  --       nor USAGE privileges on privileged execution/key-registry roles.
+  IF v_pg_version_num >= 160000 THEN
+    FOREACH v_untrusted IN ARRAY ARRAY['postgres', current_user] LOOP
+      IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname = v_untrusted AND NOT rolsuper) THEN
+        FOREACH v_protected IN ARRAY ARRAY[
+          'publisher_worker',
+          'eic_key_registry_admin',
+          'phase6_evidence_writer',
+          'phase6_key_registry_admin'
+        ] LOOP
+          IF pg_has_role(v_untrusted, v_protected, 'SET')
+             OR pg_has_role(v_untrusted, v_protected, 'USAGE') THEN
+            RAISE EXCEPTION 'Trust-boundary role-graph violation: non-superuser migration role % holds unauthorized SET/USAGE privilege on protected role %',
+              v_untrusted, v_protected;
+          END IF;
+        END LOOP;
+      END IF;
+    END LOOP;
+  END IF;
 
   -- 4B. Mandatory outgoing pg_auth_members audit:
   --     Protected roles must have ZERO outgoing memberships; dedicated login
@@ -534,6 +693,8 @@ ALTER TABLE public.publication_audit_events ENABLE ROW LEVEL SECURITY;
 
 -- Table ownership -> publication_security_owner (so SECURITY DEFINER executor
 -- owns and updates them cleanly without superuser).
+-- Grant CREATE on public temporarily if needed for NOSUPERUSER CREATEROLE OWNER TO.
+GRANT USAGE, CREATE ON SCHEMA public TO publication_security_owner;
 ALTER TABLE public.eic_signing_keys OWNER TO publication_security_owner;
 ALTER TABLE public.publication_candidates OWNER TO publication_security_owner;
 ALTER TABLE public.verified_release_authorizations OWNER TO publication_security_owner;
@@ -543,6 +704,7 @@ ALTER TABLE public.publication_audit_events OWNER TO publication_security_owner;
 
 -- Schema USAGE for restricted roles (no CREATE).
 GRANT USAGE ON SCHEMA public TO publication_security_owner, publisher_worker, publication_broker, eic_key_registry_admin;
+GRANT USAGE ON SCHEMA extensions TO publication_security_owner;
 GRANT USAGE, SELECT ON SEQUENCE public.publication_audit_events_id_seq TO publication_security_owner;
 
 -- Revoke broad public/anon/authenticated/service_role mutation privileges on
@@ -620,7 +782,7 @@ BEGIN
     EXECUTE 'CREATE POLICY publication_security_owner_insert_gate_log ON public.publication_gate_log FOR INSERT TO publication_security_owner WITH CHECK (true)';
   END IF;
   IF to_regclass('newsroom.gsr_review_events') IS NOT NULL THEN
-    EXECUTE 'GRANT USAGE ON SCHEMA newsroom TO publication_security_owner';
+    EXECUTE 'GRANT USAGE, CREATE ON SCHEMA newsroom TO publication_security_owner';
     EXECUTE 'GRANT SELECT ON TABLE newsroom.gsr_review_events TO publication_security_owner';
     EXECUTE 'DROP POLICY IF EXISTS publication_security_owner_select_gsr_events ON newsroom.gsr_review_events';
     EXECUTE 'CREATE POLICY publication_security_owner_select_gsr_events ON newsroom.gsr_review_events FOR SELECT TO publication_security_owner USING (true)';
@@ -1367,9 +1529,14 @@ BEGIN
       USING ERRCODE = '28000';
   END IF;
 
-  IF session_user <> 'publisher_worker'
-     AND NOT pg_has_role(session_user, 'publisher_worker', 'member') THEN
-    RAISE EXCEPTION 'Publication Authorization Violation: session role % lacks publisher_worker membership.', session_user
+  IF session_user <> 'publisher_worker' AND (
+    (current_setting('server_version_num')::integer >= 160000
+      AND NOT pg_has_role(session_user, 'publisher_worker', 'SET')
+      AND NOT pg_has_role(session_user, 'publisher_worker', 'USAGE'))
+    OR (current_setting('server_version_num')::integer < 160000
+      AND NOT pg_has_role(session_user, 'publisher_worker', 'member'))
+  ) THEN
+    RAISE EXCEPTION 'Publication Authorization Violation: session role % lacks active publisher_worker privilege.', session_user
       USING ERRCODE = '28000';
   END IF;
 
@@ -2312,5 +2479,13 @@ BEGIN
       $b$;
     $f$;
     REVOKE ALL ON FUNCTION public.publish_story_atomic(uuid,uuid,integer) FROM PUBLIC, anon, authenticated, service_role, publisher_worker;
+  END IF;
+END $$;
+
+REVOKE CREATE ON SCHEMA public FROM publication_security_owner;
+DO $$
+BEGIN
+  IF to_regclass('newsroom.gsr_phase6_signing_keys') IS NOT NULL THEN
+    REVOKE CREATE ON SCHEMA newsroom FROM publication_security_owner;
   END IF;
 END $$;

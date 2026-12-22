@@ -1,6 +1,15 @@
-# Environment Provisioning Requirements (P0.4.5 Update)
+# Environment Provisioning Requirements (P0.4.6 / IR-006 Update)
 
 These prerequisites are **external** to the repository and were **NOT** modified during this task (Supabase Free-plan compatible; no paid services required):
+
+## Hosted Supabase Cloud PostgreSQL 17 Grantor & `CREATEROLE` Semantics (IR-006)
+
+Supabase Cloud executes migrations under `postgres` (`LOGIN NOSUPERUSER CREATEROLE NOCREATEDB NOREPLICATION NOBYPASSRLS`) without `supabase_admin` inheritance. Under PostgreSQL 16/17:
+- `CREATEROLE` and `ADMIN OPTION` do **not** allow revoking `pg_auth_members` grants whose `grantor` is a different role (such as `supabase_admin` or another admin) — PostgreSQL rejects `REVOKE ... GRANTED BY <other>` with SQLSTATE `42501` unless the executing role holds `USAGE` / `SET ROLE` on that grantor (or is superuser).
+- Migration `20261220160000_canonical_publication_trust_boundary.sql` therefore:
+  1. Grants `publication_security_owner TO current_user WITH INHERIT TRUE, SET TRUE, ADMIN FALSE` (non-superuser DDL ownership path) and temporarily grants `USAGE, CREATE ON SCHEMA public` (and `newsroom`) before `OWNER TO` transfers, revoking `CREATE` at migration end.
+  2. Grants `USAGE ON SCHEMA extensions TO publication_security_owner` so `SECURITY DEFINER` `fn_verify_ed25519` resolves `pgcrypto.digest`.
+  3. Revokes unauthorized edges leaf-first only when `grantor = current_user`, `current_user` is superuser, or `pg_has_role(current_user, grantor, 'usage')`, and **fails closed (`P0001`)** with the exact out-of-band `REVOKE <target> FROM <member> GRANTED BY <grantor>;` command when an uninherited grantor owns an unauthorized edge. If `postgres` accidentally receives `WITH INHERIT TRUE, SET TRUE` from `supabase_admin`, run `REVOKE INHERIT OPTION FOR <role> FROM postgres GRANTED BY supabase_admin;` and `REVOKE SET OPTION FOR <role> FROM postgres GRANTED BY supabase_admin;` out-of-band (preserving any `ADMIN OPTION` grant needed by downstream logins).
 
 ## Permitted Bidirectional `pg_auth_members` Role Graph (Strict Allowlist & Attributes)
 
