@@ -3,7 +3,11 @@
   "title": "Workflow Definition",
   "description": "Schema for The Breakdown OS workflow YAML files",
   "type": "object",
-  "required": ["name", "version", "steps"],
+  "required": [
+    "name",
+    "version",
+    "steps"
+  ],
   "properties": {
     "name": {
       "type": "string",
@@ -23,41 +27,106 @@
       "minItems": 1,
       "items": {
         "oneOf": [
-          { "type": "string", "description": "Step ID — look up defaults from agent registry" },
+          {
+            "type": "string",
+            "description": "Step ID — look up defaults from agent registry"
+          },
           {
             "type": "object",
-            "required": ["id"],
+            "required": [
+              "id"
+            ],
             "properties": {
-              "id": { "type": "string", "description": "Unique step identifier within this workflow" },
-              "agent": { "type": "string", "description": "Agent ID in the agent registry" },
-              "required": { "type": "boolean", "default": true },
-              "timeout": { "type": "integer", "minimum": 0, "description": "Max execution seconds" },
-              "retries": { "type": "integer", "minimum": 0, "description": "Retry attempts on failure" },
-              "output": { "type": "string", "description": "Output schema path relative to .opencode/" },
-              "terminal": { "type": "boolean", "default": false, "description": "No agent execution, marks completion" },
+              "id": {
+                "type": "string",
+                "description": "Unique step identifier within this workflow"
+              },
+              "agent": {
+                "type": "string",
+                "description": "Agent ID in the agent registry"
+              },
+              "required": {
+                "type": "boolean",
+                "default": true
+              },
+              "timeout": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Max execution seconds"
+              },
+              "retries": {
+                "type": "integer",
+                "minimum": 0,
+                "description": "Retry attempts on failure"
+              },
+              "output": {
+                "type": "string",
+                "description": "Output schema path relative to .opencode/"
+              },
+              "terminal": {
+                "type": "boolean",
+                "default": false,
+                "description": "No agent execution, marks completion"
+              },
               "depends_on": {
                 "type": "array",
-                "items": { "type": "string" },
+                "items": {
+                  "type": "string"
+                },
                 "description": "Steps that must complete before this one"
               },
               "condition": {
                 "type": "object",
                 "properties": {
-                  "if": { "type": "string", "description": "Expression like \"storyType == 'Investigation'\"" },
-                  "then": { "type": "string", "enum": ["include", "execute"], "default": "execute" },
-                  "else": { "type": "string", "enum": ["skip", "exclude"], "default": "skip" }
+                  "if": {
+                    "type": "string",
+                    "description": "Expression like \"storyType == 'Investigation'\""
+                  },
+                  "then": {
+                    "type": "string",
+                    "enum": [
+                      "include",
+                      "execute"
+                    ],
+                    "default": "execute"
+                  },
+                  "else": {
+                    "type": "string",
+                    "enum": [
+                      "skip",
+                      "exclude"
+                    ],
+                    "default": "skip"
+                  }
                 },
-                "required": ["if"],
+                "required": [
+                  "if"
+                ],
                 "description": "Conditional execution based on runtime context"
+              },
+              "description": {
+                "type": "string",
+                "description": "Human-readable stage description, including terminal completion semantics."
               }
             },
             "allOf": [
               {
-                "if": { "properties": { "terminal": { "const": true } } },
+                "if": {
+                  "properties": {
+                    "terminal": {
+                      "const": true
+                    }
+                  }
+                },
                 "then": {
                   "properties": {
-                    "agent": { "const": "publish" },
-                    "required": { "const": true }
+                    "id": {
+                      "const": "publish"
+                    },
+                    "terminal": {
+                      "const": true
+                    },
+                    "agent": false
                   }
                 }
               }
@@ -85,9 +154,13 @@
         "^[a-z_-]+$": {
           "type": "object",
           "properties": {
-            "goto": { "type": "string" }
+            "goto": {
+              "type": "string"
+            }
           },
-          "required": ["goto"],
+          "required": [
+            "goto"
+          ],
           "additionalProperties": false
         }
       }
@@ -96,9 +169,19 @@
       "type": "object",
       "description": "Post-completion actions",
       "properties": {
-        "memory_update": { "type": "boolean", "default": true },
-        "publish": { "type": "boolean", "default": false },
-        "notify": { "type": "string" }
+        "memory_update": {
+          "type": "boolean",
+          "default": true
+        },
+        "publish": {
+          "type": "boolean",
+          "const": false,
+          "default": false,
+          "description": "External publication is never a workflow success action; human approval and the canonical publication gate are required."
+        },
+        "notify": {
+          "type": "string"
+        }
       }
     }
   }
