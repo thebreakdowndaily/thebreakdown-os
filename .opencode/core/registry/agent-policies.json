@@ -238,5 +238,96 @@
         ".opencode/policies/editorial-constitution-inheritance.md"
       ]
     }
+  },
+  "legacyPromptBindings": {
+    ".ai/agents/editor-in-chief.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    ".ai/agents/editorial-conductor.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".ai/agents/knowledge-modeler.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".ai/agents/learning-designer.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".ai/agents/narrative-editor.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    ".ai/agents/research-director.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".ai/agents/source-verifier.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".ai/agents/story-architect.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    ".opencode/agents/editor-agent.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    ".opencode/agents/factcheck-agent.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".opencode/agents/trending-agent.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    ".opencode/agents/writer-agent.md": {
+      "status": "legacy_prompt",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    }
   }
 }
