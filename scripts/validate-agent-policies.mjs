@@ -7,13 +7,11 @@ const errors = [];
 const readJson = (file) => JSON.parse(fs.readFileSync(path.join(root, file), "utf8").replace(/^\uFEFF/, ""));
 const exists = (file) => fs.existsSync(path.join(root, file));
 const fail = (message) => errors.push(message);
+const readText = (file) => fs.readFileSync(path.join(root, file), "utf8");
 
-const registryPath = ".opencode/core/registry/agents.json";
-const policyRegistryPath = ".opencode/core/registry/agent-policies.json";
-const workflowRegistryPath = ".opencode/core/registry/workflows.json";
-const registry = readJson(registryPath);
-const policies = readJson(policyRegistryPath);
-const workflows = readJson(workflowRegistryPath);
+const registry = readJson(".opencode/core/registry/agents.json");
+const policies = readJson(".opencode/core/registry/agent-policies.json");
+const workflows = readJson(".opencode/core/registry/workflows.json");
 
 if (!Array.isArray(registry)) fail("Agent registry must be an array.");
 if (!Array.isArray(workflows)) fail("Workflow registry must be an array.");
@@ -54,15 +52,14 @@ for (const agent of registry) {
   }
   const expectedProfilePolicies = policies.profiles?.[binding.profile]?.policies ?? [];
   for (const expected of expectedProfilePolicies) {
-    if (!binding.policies.includes(expected)) {
-      fail("Agent " + agent.id + " is missing profile policy " + expected);
-    }
+    if (!binding.policies.includes(expected)) fail("Agent " + agent.id + " is missing profile policy " + expected);
   }
   for (const policyPath of binding.policies ?? []) {
     if (!exists(policyPath)) fail("Missing policy " + policyPath + " bound to " + agent.id);
   }
-  if (binding.profile === "newsroom" && binding.policies.includes(policies.profiles.newsroom.narrativeStyleGuide) === false &&
-      ["editorial-thinking-agent", "story-architecture-agent", "writer-agent", "editorial-review-agent"].includes(agent.id)) {
+  const narrativeRoles = ["editorial-thinking-agent", "story-architecture-agent", "writer-agent", "editorial-review-agent"];
+  if (binding.profile === "newsroom" && narrativeRoles.includes(agent.id) &&
+      !(binding.policies ?? []).includes(policies.profiles.newsroom.narrativeStyleGuide)) {
     fail("Creative/editorial role " + agent.id + " is missing the narrative style guide.");
   }
 
@@ -71,8 +68,7 @@ for (const agent of registry) {
     const value = agent[key];
     if (typeof value !== "string") continue;
     if (key === "prompt" || key === "system") hasPrompt = true;
-    if (value.endsWith("/")) continue;
-    if (!exists(value)) fail("Agent " + agent.id + " has missing " + key + " path: " + value);
+    if (!value.endsWith("/") && !exists(value)) fail("Agent " + agent.id + " has missing " + key + " path: " + value);
   }
   if (!hasPrompt) fail("Agent " + agent.id + " has no prompt or system path.");
   for (const [key, value] of Object.entries(agent.engine ?? {})) {
@@ -101,16 +97,30 @@ for (const workflow of workflows) {
     fail("Workflow " + workflow.id + " points to missing file: " + workflow.file);
     continue;
   }
-  const source = fs.readFileSync(path.join(root, workflow.file), "utf8");
+
+  const source = readText(workflow.file);
   const referencedAgents = [...source.matchAll(/^\s+agent:\s*([a-z0-9-]+)\s*$/gm)].map((m) => m[1]);
   for (const id of referencedAgents) {
     if (!agentIds.has(id)) fail("Workflow " + workflow.id + " references unregistered agent: " + id);
   }
-  if (!/^\s*on_success:\s*$(?:\r?\n)\s+publish:\s*false\s*$/m.test(source)) {
-    fail("Workflow " + workflow.id + " must explicitly set on_success.publish: false.");
-  }
-  if (/^\s+publish:\s*true\s*$/m.test(source)) {
-    fail("Workflow " + workflow.id + " requests automatic publication.");
+
+  const lines = source.split(/\r?\n/);
+  const onSuccessIndex = lines.findIndex((line) => /^on_success:[ \t]*$/.test(line));
+  if (onSuccessIndex < 0) {
+    fail("Workflow " + workflow.id + " must define on_success.publish: false.");
+  } else {
+    const block = [];
+    for (let index = onSuccessIndex + 1; index < lines.length; index += 1) {
+      const line = lines[index];
+      if (line.trim() && !/^[ \t]/.test(line) && !/^#/.test(line)) break;
+      block.push(line);
+    }
+    if (!block.some((line) => /^[ \t]+publish:[ \t]*false(?:[ \t]+#.*)?$/.test(line))) {
+      fail("Workflow " + workflow.id + " must explicitly set on_success.publish: false.");
+    }
+    if (block.some((line) => /^[ \t]+publish:[ \t]*true\b/.test(line))) {
+      fail("Workflow " + workflow.id + " requests automatic publication.");
+    }
   }
 
   const stepBlocks = [...source.matchAll(/^\s+- id:\s*([a-z0-9_-]+)\s*\n((?:(?!^\s+- id:)[^\n]*\n)*)/gm)];
@@ -126,12 +136,11 @@ for (const workflow of workflows) {
   }
 }
 
-const registryWorkflowFiles = new Set(workflows.map((item) => item.file));
-const onDiskWorkflowFiles = fs.readdirSync(path.join(root, ".opencode/workflows"))
-  .filter((name) => name.endsWith(".yaml"))
-  .map((name) => ".opencode/workflows/" + name);
-for (const file of onDiskWorkflowFiles) {
-  if (!registryWorkflowFiles.has(file)) fail("Workflow file is not registered: " + file);
+const workflowDir = path.join(root, ".opencode/workflows");
+const registeredWorkflowFiles = new Set(workflows.map((item) => item.file));
+for (const filename of fs.readdirSync(workflowDir).filter((name) => name.endsWith(".yaml"))) {
+  const file = ".opencode/workflows/" + filename;
+  if (!registeredWorkflowFiles.has(file)) fail("Workflow file is not registered: " + file);
 }
 
 if (errors.length) {
