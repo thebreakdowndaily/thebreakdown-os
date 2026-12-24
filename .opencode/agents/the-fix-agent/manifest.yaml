@@ -20,9 +20,9 @@ inputs:
   - timeline.json             # Key events chronology
 
 output:
-  schema: fix.schema.json
+  schema: .opencode/contracts/the-fix/fix.schema.json
   format: FixJSON
-  destination: website-builder / fix-page
+  destination: website-builder-draft / fix-page
 
 triggers:
   - step: solutions-assembly
