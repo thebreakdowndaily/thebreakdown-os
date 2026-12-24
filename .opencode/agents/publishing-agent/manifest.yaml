@@ -9,7 +9,7 @@ codename: "broadcast"
 classification:
   tier: distribution
   department: publishing
-  autonomy: high
+  autonomy: low
 
 inputs:
   - story.json          # Verified Writer output
@@ -32,8 +32,8 @@ output:
     - rss
 
 triggers:
-  - step: publish
-    condition: editorial_review approved AND memory_engine ingested
+  - step: publishing
+    condition: editorial_review approved AND required upstream assets available; preparation only
     priority: always
 
 capabilities:
@@ -71,6 +71,6 @@ performance:
 quality_gates:
   - fact_check_against_source: true
   - channel_limits_respected: true
-  - call_to_action_present: true
+  - channel_policy_compliance: true
   - canonical_url_included: true
   - evidence_score_visible: true
