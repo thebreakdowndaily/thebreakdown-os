@@ -116,7 +116,10 @@
                     "terminal": {
                       "const": true
                     }
-                  }
+                  },
+                  "required": [
+                    "terminal"
+                  ]
                 },
                 "then": {
                   "properties": {
