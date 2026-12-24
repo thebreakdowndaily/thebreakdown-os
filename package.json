@@ -51,7 +51,7 @@
     "check:type": "tsc --noEmit",
     "check:budget": "node scripts/check-deployment-budget.js",
     "check:type:frontend": "tsc --noEmit --project tsconfig.frontend.json",
-    "check:registry": "npx tsx scripts/stories-registry-check.ts",
+    "check:registry": "npx tsx scripts/stories-registry-check.ts && npm run check:agent-policies",
     "validate:schema": "npx tsx scripts/validate-schema.ts",
     "verify:aeo-geo": "npx tsx scripts/verify-aeo-geo-loopback.ts",
     "verify:production-aeo-geo": "npx tsx scripts/verify-production-aeo-geo.ts",
@@ -78,7 +78,8 @@
     "ci:verify": "run-s prepare:artifacts check:lint check:type check:test check:build check:a11y check:performance check:security",
     "test:monetization": "npx tsx tests/monetization/monetization.test.ts",
     "test:all": "npm run test && npm run test:dataset && npm run test:intel-scoring && npm run test:intel-predictions && npm run test:intel-scenarios && npm run test:intel-evidence && npm run test:intel-toolkit && npm run test:intel-editorial && npm run test:intel-trust && npm run test:intel-executive && npm run test:intel-verification && npm run test:intel-story && npm run test:intel-auth && npm run test:dataset:e2e && npm run test:compiler && npm run test:graph && npm run test:engine && npm run test:kxe && npm run test:renderer && npm run test:plugin-sdk && npm run test:timeline && npm run test:citations && npm run test:relationship-graph && npm run test:monetization && npx tsx tests/monetization/membership.test.ts && npx tsx tests/monetization/institutional.test.ts",
-    "test:seo-integrity": "npx tsx tests/sitemap-robots-consistency.test.ts && npx tsx tests/sitemap-freshness.test.ts && npx tsx tests/rss-integrity.test.ts"
+    "test:seo-integrity": "npx tsx tests/sitemap-robots-consistency.test.ts && npx tsx tests/sitemap-freshness.test.ts && npx tsx tests/rss-integrity.test.ts",
+    "check:agent-policies": "node scripts/validate-agent-policies.mjs"
   },
   "dependencies": {
     "@sentry/nextjs": "^10.78.1",

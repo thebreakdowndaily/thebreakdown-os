@@ -9,7 +9,7 @@ codename: "watchman"
 classification:
   tier: operational
   department: monitoring
-  autonomy: high
+  autonomy: low
 
 inputs:
   - source_raw.json       # Raw fetched data from watcher
@@ -27,7 +27,7 @@ triggers:
   - schedule: "0 */6 * * *"   # Every 6 hours (medium: Supreme Court, Parliament)
   - schedule: "0 0 * * *"     # Every 24 hours (slow: World Bank, IMF, OECD)
   - event: change_detected
-    action: run_update_workflow
+    action: create_update_proposal_for_human_review
 
 capabilities:
   - Fetch and parse 12+ government/global source feeds
@@ -35,8 +35,8 @@ capabilities:
   - Link change to existing stories via Memory Engine + Knowledge Graph
   - Classify change severity (critical/major/minor/informational)
   - Generate editor notification (urgency + affected stories + change summary)
-  - Trigger update workflow (minimal re-run: skip research, keep verified facts)
-  - Auto-republish if severity is critical or major
+  - Create an update proposal that re-runs research, verification, timeline and editorial review for material changes
+  - Never republish, schedule outbound assets, or increment the published version
 
 watchers:
   - parliament       # Lok Sabha / Rajya Sabha bill tracking, debates, committee reports
@@ -55,9 +55,9 @@ watchers:
 
 constraints:
   - Never modify existing fact — flag it for editor review
-  - Never publish without editor approval for severity=minor
+  - Never publish, republish, or alter the canonical public record
   - Always preserve original story ID across updates
-  - Always version-stamp the update (story v1, v2, v3...)
+  - Preserve version history; only the canonical publication system increments a published version after human approval and a verified receipt
   - Watcher must implement exponential backoff on fetch failure
 
 performance:

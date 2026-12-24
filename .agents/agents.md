@@ -1,6 +1,6 @@
 # The Breakdown OS — Agent Workforce Registry
 
-This registry is the cross-host directory of specialist role definitions. OpenCode-compatible prompts and routing live in `.opencode/agents/` and `.opencode/core/registry/`. A configured role does not mean a background agent is currently running.
+This registry is the cross-host directory of specialist role definitions. OpenCode-compatible prompts and routing live in `.opencode/agents/` and `.opencode/core/registry/`. Mandatory agent-to-policy bindings live in `.opencode/core/registry/agent-policies.json`; shared standards live in `.opencode/policies/`. A configured role does not mean a background agent is currently running.
 
 ## Control tower
 | Agent ID | Responsibility | Definition | Status |
@@ -18,8 +18,8 @@ This registry is the cross-host directory of specialist role definitions. OpenCo
 | knowledge-agent / memory-engine / knowledge-graph | Structured knowledge and relationships | Existing |
 | editorial-thinking-agent / story-architecture-agent | Editorial framing and structure | Existing |
 | writer-agent / editorial-review-agent | Drafting and editorial quality review | Existing |
-| legal-review-agent | Legal risk spotting | Registry path must be validated |
-| visual-intelligence-agent / website-agent | Visual and web presentation preparation | Website prompt path must be validated |
+| legal-review-agent | Legal risk spotting for human counsel | Configured; cannot give legal clearance |
+| visual-intelligence-agent / website-agent | Visual and web draft preparation | Configured; website prompt path corrected |
 | publishing-agent / seo-agent | Channel assets and discovery metadata | Existing; release remains human-gated |
 | monitoring-agent / analytics-agent | Source monitoring and analytics | Existing |
 
@@ -41,6 +41,14 @@ The Editor-in-Chief remains a human decision-maker.
 | product-strategy-agent | Product scope, requirements and experiments | `.opencode/agents/product-strategy-agent.md` | Configured |
 | risk-compliance-agent | Legal, privacy, contract and security risk spotting | `.opencode/agents/risk-compliance-agent.md` | Configured |
 | platform-operations-agent | CI, reliability, security and incident analysis | `.opencode/agents/platform-operations-agent.md` | Configured |
+
+## Policy inheritance
+
+- All 30 registered agents inherit `.opencode/policies/universal-agent-integrity.md`.
+- Newsroom roles also inherit `.opencode/policies/editorial-constitution-inheritance.md`, which implements (but does not amend or replace) `docs/editorial/editorial-constitution.md` v1.1.
+- Editorial-thinking, story-architecture, writer, and editorial-review inherit `.opencode/policies/narrative-style-guide.md`.
+- Cross-functional audience, revenue, partnership, product, finance, reader-support, risk, and platform roles inherit `.opencode/policies/commercial-editorial-firewall.md`.
+- The mapping is exhaustive in `.opencode/core/registry/agent-policies.json`; CI validates registry coverage and prompt paths.
 
 ## Universal rules
 1. Every role is read-only/proposal-only for consequential side effects in this phase.

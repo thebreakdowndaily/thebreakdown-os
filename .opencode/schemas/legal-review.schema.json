@@ -1,0 +1,118 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://thebreakdown.in/schemas/legal-review.schema.json",
+  "title": "Legal Risk Review",
+  "description": "Editorial legal-risk spotting output for qualified human counsel; not a legal opinion or publication clearance.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "status",
+    "jurisdiction",
+    "asOfDate",
+    "findings",
+    "missingFacts",
+    "overallRisk",
+    "humanReviewRequired"
+  ],
+  "properties": {
+    "status": {
+      "type": "string",
+      "enum": [
+        "clear_for_human_review",
+        "risk_identified",
+        "blocked_pending_counsel"
+      ]
+    },
+    "jurisdiction": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "description": "Jurisdiction assessed; null where not established."
+    },
+    "asOfDate": {
+      "type": [
+        "string",
+        "null"
+      ],
+      "format": "date",
+      "description": "Date through which supplied legal materials were assessed."
+    },
+    "overallRisk": {
+      "type": "string",
+      "enum": [
+        "low",
+        "moderate",
+        "high",
+        "unknown"
+      ]
+    },
+    "findings": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": [
+          "issue",
+          "riskLevel",
+          "affectedMaterial",
+          "basis",
+          "uncertainty",
+          "recommendedMitigation"
+        ],
+        "properties": {
+          "issue": {
+            "type": "string"
+          },
+          "riskLevel": {
+            "type": "string",
+            "enum": [
+              "low",
+              "moderate",
+              "high",
+              "critical",
+              "unknown"
+            ]
+          },
+          "affectedMaterial": {
+            "type": "string"
+          },
+          "basis": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            },
+            "description": "References to supplied authorities, exact draft passages, and source records; do not invent citations."
+          },
+          "uncertainty": {
+            "type": "string"
+          },
+          "recommendedMitigation": {
+            "type": "string"
+          }
+        }
+      }
+    },
+    "missingFacts": {
+      "type": "array",
+      "items": {
+        "type": "string"
+      }
+    },
+    "humanReviewRequired": {
+      "type": "boolean",
+      "const": true
+    },
+    "requiredHumanReviewer": {
+      "type": "string",
+      "const": "qualified_human_counsel"
+    },
+    "publicationApproval": {
+      "type": "boolean",
+      "const": false
+    },
+    "summary": {
+      "type": "string"
+    }
+  }
+}

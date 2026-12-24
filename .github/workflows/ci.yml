@@ -37,6 +37,9 @@ jobs:
       - name: Scheduled Publisher Bundle Verification
         run: npm run build:scheduled-worker
 
+      - name: Validate Agent Policy Registry
+        run: npm run check:agent-policies
+
       - name: 2. Strict Typecheck Gate
         run: npm run check:type
 
@@ -51,6 +54,9 @@ jobs:
 
       - name: 6. Unit & Domain Test Suite
         run: npm run test
+
+      - name: Newsroom Specialist Policy Binding Tests
+        run: npx vitest run tests/newsroom/agent-handoffs.test.ts
 
       - name: Scheduled Publisher Contract Tests
         run: npx vitest run tests/scheduled-publish-dispatch.test.ts

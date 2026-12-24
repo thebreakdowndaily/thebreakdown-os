@@ -9,7 +9,7 @@ codename: "solutions-architect"
 classification:
   tier: editorial
   department: publishing
-  autonomy: high
+  autonomy: low
 
 inputs:
   - story.json                # Verified story (facts, claims, evidence)
@@ -20,9 +20,9 @@ inputs:
   - timeline.json             # Key events chronology
 
 output:
-  schema: fix.schema.json
+  schema: .opencode/contracts/the-fix/fix.schema.json
   format: FixJSON
-  destination: website-builder / fix-page
+  destination: website-builder-draft / fix-page
 
 triggers:
   - step: solutions-assembly
@@ -33,7 +33,7 @@ capabilities:
   - Extract problem statement and root causes from story narrative
   - Identify affected populations and quantify impact
   - Map stakeholder positions from entity relationships
-  - Research existing solutions and global policy examples
+  - Synthesize supplied research on existing solutions and global policy examples
   - Generate actionable recommendations by priority and timeframe
   - Define measurable metrics with baselines and targets
   - Route citizen and government actions by feasibility
