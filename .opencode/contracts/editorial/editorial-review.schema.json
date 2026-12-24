@@ -2,7 +2,7 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://thebreakdown.in/schemas/editorial-review.schema.json",
   "title": "Editorial Review",
-  "description": "The Editorial Review Agent's verdict on a story — approved, rejected, or revision required — with structured feedback for the Writer Agent.",
+  "description": "An agent's independent editorial assessment with structured feedback. This does not grant human approval or publication authorisation.",
   "type": "object",
   "required": [
     "approved",
@@ -19,18 +19,25 @@
   "properties": {
     "approved": {
       "type": "boolean",
-      "description": "Whether the story is approved for publication."
+      "description": "Whether the agent review found no blocking editorial issue. This is not human editorial approval or permission to publish."
     },
     "status": {
       "type": "string",
-      "enum": ["approved", "revision_required", "rejected"],
-      "description": "Publication decision. Only three states."
+      "enum": [
+        "approved",
+        "revision_required",
+        "rejected"
+      ],
+      "description": "Agent review outcome only. Human approval and the canonical publication gate remain mandatory."
     },
     "score": {
-      "type": "integer",
+      "type": [
+        "integer",
+        "null"
+      ],
       "minimum": 0,
       "maximum": 100,
-      "description": "Overall editorial score. Stories below quality gate thresholds must be rejected."
+      "description": "Diagnostic overall score, not a mechanical publication threshold. Null when the available evidence does not support a meaningful score."
     },
     "summary": {
       "type": "string",
@@ -38,70 +45,164 @@
     },
     "qualityGates": {
       "type": "object",
-      "description": "Gate scores for the six mandatory quality gates. Any gate below its threshold fails the story.",
-      "required": ["research", "evidence", "accuracy", "readability", "trust", "context"],
+      "description": "Diagnostic dimensions for editorial review. These are not automatic publication thresholds. Use null where a dimension cannot be responsibly scored.",
+      "required": [
+        "research",
+        "evidence",
+        "accuracy",
+        "readability",
+        "trust",
+        "context"
+      ],
       "properties": {
         "research": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Research quality score. Minimum gate: 90."
+          "description": "Diagnostic research assessment; not an automatic publication threshold. Use null when insufficient information is available."
         },
         "evidence": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Evidence integrity score. Minimum gate: 90."
+          "description": "Diagnostic evidence assessment; not an automatic publication threshold. Use null when insufficient information is available."
         },
         "accuracy": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Factual accuracy score. Minimum gate: 95."
+          "description": "Diagnostic accuracy assessment; not an automatic publication threshold. Use null when insufficient information is available."
         },
         "readability": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Readability and clarity score. Minimum gate: 90."
+          "description": "Diagnostic readability assessment; not an automatic publication threshold. Use null when insufficient information is available."
         },
         "trust": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Trustworthiness score. Minimum gate: 95."
+          "description": "Diagnostic trust assessment; not an automatic publication threshold. Use null when insufficient information is available."
         },
         "context": {
-          "type": "integer",
+          "type": [
+            "integer",
+            "null"
+          ],
           "minimum": 0,
           "maximum": 100,
-          "description": "Context and background score. Minimum gate: 90."
+          "description": "Diagnostic context assessment; not an automatic publication threshold. Use null when insufficient information is available."
         }
       }
     },
     "editorialScore": {
       "type": "object",
-      "description": "Detailed editorial scoring across nine dimensions.",
+      "description": "Diagnostic editorial dimensions. These are not objective truth measurements or mechanical release gates. Use null where a dimension cannot be responsibly scored.",
       "required": [
-        "Research", "Evidence", "Accuracy", "Structure",
-        "Readability", "Context", "VisualPotential",
-        "Originality", "Trust"
+        "Research",
+        "Evidence",
+        "Accuracy",
+        "Structure",
+        "Readability",
+        "Context",
+        "VisualPotential",
+        "Originality",
+        "Trust"
       ],
       "properties": {
-        "Research": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Evidence": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Accuracy": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Structure": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Readability": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Context": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "VisualPotential": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Originality": { "type": "integer", "minimum": 0, "maximum": 100 },
-        "Trust": { "type": "integer", "minimum": 0, "maximum": 100 }
+        "Research": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Evidence": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Accuracy": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Structure": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Readability": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Context": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "VisualPotential": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Originality": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        },
+        "Trust": {
+          "type": [
+            "integer",
+            "null"
+          ],
+          "minimum": 0,
+          "maximum": 100
+        }
       }
     },
     "checklist": {
       "type": "object",
-      "description": "Pre-publication checklist — every item must be true for approval.",
+      "description": "Story-specific editorial checklist. Where visuals or related coverage add no value, use not_applicable and explain why in checklistNotes.",
       "required": [
         "headlineAccurate",
         "readerPromiseFulfilled",
@@ -114,15 +215,51 @@
         "relatedStoriesSuggested"
       ],
       "properties": {
-        "headlineAccurate": { "type": "boolean" },
-        "readerPromiseFulfilled": { "type": "boolean" },
-        "noUnsupportedClaims": { "type": "boolean" },
-        "timelineCorrect": { "type": "boolean" },
-        "dataExplained": { "type": "boolean" },
-        "sourcesLinked": { "type": "boolean" },
-        "definitionsIncluded": { "type": "boolean" },
-        "visualRecommendationsComplete": { "type": "boolean" },
-        "relatedStoriesSuggested": { "type": "boolean" }
+        "headlineAccurate": {
+          "type": "boolean"
+        },
+        "readerPromiseFulfilled": {
+          "type": "boolean"
+        },
+        "noUnsupportedClaims": {
+          "type": "boolean"
+        },
+        "timelineCorrect": {
+          "type": "boolean"
+        },
+        "dataExplained": {
+          "type": "boolean"
+        },
+        "sourcesLinked": {
+          "type": "boolean"
+        },
+        "definitionsIncluded": {
+          "type": "boolean"
+        },
+        "visualRecommendationsComplete": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "not_applicable"
+            }
+          ],
+          "description": "Use not_applicable with an explanation in checklistNotes when this item does not materially apply to the story."
+        },
+        "relatedStoriesSuggested": {
+          "oneOf": [
+            {
+              "type": "boolean"
+            },
+            {
+              "type": "string",
+              "const": "not_applicable"
+            }
+          ],
+          "description": "Use not_applicable with an explanation in checklistNotes when this item does not materially apply to the story."
+        }
       }
     },
     "issues": {
@@ -130,7 +267,12 @@
       "description": "Structured issues found during review.",
       "items": {
         "type": "object",
-        "required": ["type", "severity", "section", "description"],
+        "required": [
+          "type",
+          "severity",
+          "section",
+          "description"
+        ],
         "properties": {
           "type": {
             "type": "string",
@@ -152,7 +294,11 @@
           },
           "severity": {
             "type": "string",
-            "enum": ["critical", "major", "minor"]
+            "enum": [
+              "critical",
+              "major",
+              "minor"
+            ]
           },
           "section": {
             "type": "string",
@@ -184,15 +330,31 @@
       "description": "Actionable revision instructions — never vague, always delegate to the correct agent.",
       "items": {
         "type": "object",
-        "required": ["priority", "agent", "section", "reason"],
+        "required": [
+          "priority",
+          "agent",
+          "section",
+          "reason"
+        ],
         "properties": {
           "priority": {
             "type": "string",
-            "enum": ["high", "medium", "low"]
+            "enum": [
+              "high",
+              "medium",
+              "low"
+            ]
           },
           "agent": {
             "type": "string",
-            "enum": ["writer", "research", "verification", "timeline", "entity", "architecture"],
+            "enum": [
+              "writer",
+              "research",
+              "verification",
+              "timeline",
+              "entity",
+              "architecture"
+            ],
             "description": "Which agent needs to fix this."
           },
           "section": {
@@ -208,16 +370,32 @@
     },
     "selfCritique": {
       "type": "object",
-      "description": "The editor's own critique: would this meet Reuters standards?",
-      "required": ["wouldMeetReutersStandards", "reason"],
+      "description": "Internal standards self-assessment. Do not imply Reuters endorsement, external certification, or external review.",
+      "required": [
+        "reason",
+        "wouldMeetEditorialStandard",
+        "wouldMeetReutersStandards"
+      ],
       "properties": {
         "wouldMeetReutersStandards": {
-          "type": "boolean"
+          "type": "boolean",
+          "description": "Legacy compatibility field only. This is an internal editorial self-assessment and must not be represented as a Reuters review, endorsement, or certification."
         },
         "reason": {
           "type": "string",
           "description": "If not, why not?"
+        },
+        "wouldMeetEditorialStandard": {
+          "type": "boolean",
+          "description": "Whether the draft meets The Breakdown's own evidence-led editorial standard."
         }
+      }
+    },
+    "checklistNotes": {
+      "type": "object",
+      "description": "Explain checklist items marked not_applicable and any story-specific qualifications.",
+      "additionalProperties": {
+        "type": "string"
       }
     }
   }
