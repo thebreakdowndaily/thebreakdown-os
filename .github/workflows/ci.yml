@@ -55,6 +55,9 @@ jobs:
       - name: 6. Unit & Domain Test Suite
         run: npm run test
 
+      - name: Newsroom Specialist Policy Binding Tests
+        run: npx vitest run tests/newsroom/agent-handoffs.test.ts
+
       - name: Scheduled Publisher Contract Tests
         run: npx vitest run tests/scheduled-publish-dispatch.test.ts
 
