@@ -230,6 +230,13 @@
         ".opencode/policies/universal-agent-integrity.md",
         ".opencode/policies/commercial-editorial-firewall.md"
       ]
+    },
+    "the-fix-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
     }
   }
 }
