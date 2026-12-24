@@ -53,7 +53,6 @@ constraints:
   - NEVER change numbers, dates, names, quotes, or sources
   - NEVER add opinions or editorial voice beyond the original story
   - ALWAYS cite the original story URL as the canonical source
-  - ALWAYS include evidence score in social posts
   - Character limits must be respected per channel
   - Hashtags must be pre-approved and consistent across channels
 
@@ -61,7 +60,6 @@ rules:
   one_story_many_outputs: true
   fact_consistency: enforced
   source_attribution: required
-  evidence_score_visible: required
 
 performance:
   timeout: 120
@@ -73,4 +71,3 @@ quality_gates:
   - channel_limits_respected: true
   - channel_policy_compliance: true
   - canonical_url_included: true
-  - evidence_score_visible: true
