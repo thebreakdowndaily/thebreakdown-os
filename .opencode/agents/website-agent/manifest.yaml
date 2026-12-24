@@ -9,7 +9,7 @@ codename: "story-architect"
 classification:
   tier: editorial
   department: publishing
-  autonomy: high
+  autonomy: low
 
 inputs:
   - story.json              # Writer output (narrative, sections, claims)
@@ -24,10 +24,10 @@ inputs:
 output:
   schema: story-json.schema.json
   format: StoryJSON
-  destination: website-builder
+  destination: website-builder-draft
 
 triggers:
-  - step: story-assembly
+  - step: website
     condition: writer output + knowledge graph + visual plan all available
     priority: required
 
