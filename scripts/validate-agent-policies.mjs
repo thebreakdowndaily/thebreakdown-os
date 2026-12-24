@@ -85,6 +85,18 @@ if (agentIds.size !== Object.keys(policies.agents ?? {}).length) {
   fail("Policy coverage mismatch: " + agentIds.size + " registered agents, " + Object.keys(policies.agents ?? {}).length + " bindings.");
 }
 
+for (const [legacyPath, binding] of Object.entries(policies.legacyPromptBindings ?? {})) {
+  if (!exists(legacyPath)) fail("Missing legacy prompt: " + legacyPath);
+  if (binding.status !== "legacy_prompt") fail("Legacy prompt " + legacyPath + " must be labelled legacy_prompt.");
+  for (const policyPath of binding.policies ?? []) {
+    if (!exists(policyPath)) fail("Legacy prompt " + legacyPath + " references missing policy " + policyPath);
+  }
+  const legacyText = exists(legacyPath) ? readText(legacyPath) : "";
+  if (!legacyText.includes("Mandatory policy inheritance")) {
+    fail("Legacy prompt " + legacyPath + " does not declare mandatory policy inheritance.");
+  }
+}
+
 const workflowIds = new Set();
 for (const workflow of workflows) {
   if (!workflow?.id || !workflow?.file) {
