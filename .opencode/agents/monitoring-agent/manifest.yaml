@@ -9,7 +9,7 @@ codename: "watchman"
 classification:
   tier: operational
   department: monitoring
-  autonomy: high
+  autonomy: low
 
 inputs:
   - source_raw.json       # Raw fetched data from watcher
