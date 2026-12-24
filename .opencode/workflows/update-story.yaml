@@ -87,6 +87,7 @@ steps:
     # Prepare channel assets with a version note; no outbound execution.
 
   - id: publish
+    # Terminal completion marker only; no external publication is executed.
     timeout: 0
     retries: 0
     terminal: true
@@ -105,6 +106,7 @@ failure:
     goto: editor_alert
 
 on_success:
+  publish: false
   memory_update: true
   notify_editor: true
   version_increment: false # Increment only after a verified canonical publication receipt.
