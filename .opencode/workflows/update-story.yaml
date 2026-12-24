@@ -1,6 +1,6 @@
 name: Update Story
 version: "1.0"
-description: "Minimal update workflow triggered by Monitoring Engine — reuses verified story data, re-runs visuals, website, and publishing"
+description: "Re-verify material changes, prepare an updated story and channel assets, then await human approval."
 
 triggers:
   - event: change_detected
@@ -8,6 +8,29 @@ triggers:
     condition: severity IN [critical, major]
 
 steps:
+  - id: research
+    agent: research-agent
+    required: true
+    timeout: 180
+    retries: 2
+    output: research.schema.json
+
+  - id: verification
+    agent: verification-agent
+    required: true
+    timeout: 120
+    retries: 2
+    output: verification.schema.json
+    depends_on: [research]
+
+  - id: timeline
+    agent: timeline-agent
+    required: true
+    timeout: 90
+    retries: 2
+    output: timeline.schema.json
+    depends_on: [verification]
+
   - id: memory
     agent: memory-engine
     required: true
@@ -15,6 +38,7 @@ steps:
     retries: 2
     output: memory.schema.json
     # Retrieves existing story data + monitoring change data
+    depends_on: [verification, timeline]
     skip_if: false
 
   - id: graph
@@ -23,7 +47,7 @@ steps:
     timeout: 60
     retries: 2
     output: graph.schema.json
-    depends_on: [memory]
+    depends_on: [memory, verification]
     # Update graph with new entity relationships from change
 
   - id: visual-planning
@@ -42,9 +66,7 @@ steps:
     retries: 1
     output: editorial-review.schema.json
     depends_on: [visual-planning]
-    # Lightweight review — validate change update
-    # Skip: full fact re-verification (original facts were verified)
-    # Check: change summary accuracy, update quality, version increment
+    # Re-review changed evidence, claim status, context, and the complete update before approval.
 
   - id: website
     agent: website-agent
@@ -62,7 +84,7 @@ steps:
     retries: 2
     output: publishing.schema.json
     depends_on: [website]
-    # Republish to all channels with version note
+    # Prepare channel assets with a version note; no outbound execution.
 
   - id: publish
     timeout: 0
@@ -73,8 +95,8 @@ steps:
 quality:
   editorial: 85
   evidence: 90
-  trust: 95
-  accuracy: 95
+  trust: 90
+  accuracy: 90
 
 failure:
   editorial-review:
@@ -85,7 +107,7 @@ failure:
 on_success:
   memory_update: true
   notify_editor: true
-  version_increment: true
+  version_increment: false # Increment only after a verified canonical publication receipt.
 
 manual_review:
   description: "Flag for editor to manually review the update before publishing"
