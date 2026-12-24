@@ -47,7 +47,7 @@ Detect Input Type
 
 The orchestrator loads all plugins from `.opencode/plugins/*/manifest.yaml`. Each plugin declares `triggers` (keywords and domains). If the input URL's domain matches a plugin trigger, the plugin's `system.md` is passed to the research agent as specialized fetch instructions.
 
-Plugin trust tiers map directly to the source tier system (Tier 1 = 0.95, Tier 2 = 0.80).
+Plugin trust metadata is operational/discovery metadata only. It must never be converted into a source tier, claim confidence, or credibility score. Evaluate each fetched source and each claim independently using the exact evidence, provenance, method, date, relevance, independence, and limitations.
 
 #### Detection Rules
 
@@ -227,7 +227,7 @@ Daemon agent completes → output contains { trigger_workflow: "update-story" }
   │
   ├── Look up workflow in registry
   ├── Create execution context from daemon output
-  ├── Route to workflow (skip research/verification/entity/timeline)
+  ├── Route to the update-story workflow; do not skip research or verification for materially changed claims. Existing verified facts may be reused only when the evidence has not changed, provenance remains current, and the update workflow records why re-verification is not required.
   └── Add workflow to execution queue
 ```
 
