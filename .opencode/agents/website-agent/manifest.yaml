@@ -36,8 +36,8 @@ capabilities:
   - Map Knowledge Graph entities into relatedEntities and relatedStories
   - Embed VisualPlan specs into StoryJSON charts/geoData/visuals arrays
   - Generate hero/summary/SEO metadata from pipeline outputs
-  - Validate StoryJSON completeness before passing to website-builder
-  - Route to update workflow when story already exists
+  - Validate StoryJSON completeness and draft-only status before passing to website-builder
+  - Create an update proposal when story already exists; never increment a published version
 
 dependencies:
   - writer-agent          # Must produce story.json with narrative
@@ -47,10 +47,10 @@ dependencies:
 
 quality_gates:
   - name: story-json-completeness
-    description: All required StoryJSON fields are present and non-null
+    description: Required StoryJSON fields are present; draft status is explicit and publishedAt remains null until canonical release
     required_fields:
       - id, slug, headline, summary
-      - publishedAt, updatedAt
+      - status, updatedAt
       - author, category, tags
       - keyPoints, timeline, facts
       - claims, sources
