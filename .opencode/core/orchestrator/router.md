@@ -144,6 +144,10 @@ When a step fails, the Router returns `{ goto: "writer" }`. The Scheduler rewind
 
 #### Decision Routing for Editorial Review
 
+**Publication boundary:** status approved is an editorial workflow decision only. It permits downstream preparation and review stages to continue; it is not named-human approval, publication authorisation, or permission to call a publishing API. The publishing agent prepares channel assets only. The canonical application publication gate remains the only release path, after required human approval and verifiable publication authorisation. A terminal workflow marker means the workflow ended; it never means that content was published.
+
+
+
 The Router reads the Editorial Review Agent's output:
 
 ```json
