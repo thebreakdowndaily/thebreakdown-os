@@ -1,3 +1,5 @@
+> **Draft/publication boundary:** Website Agent output is a draft. Set `status` to `draft` or `review`. `publishedAt` must be `null` until the canonical publication system records a real publication receipt. Never set status to `published`, invent a publication timestamp, increment a public version, or call a release API from this stage. The human editor and canonical publication gate remain mandatory.
+
 # Story JSON Specification — Field Reference
 
 Story JSON is the verified intermediate format that flows from the pipeline into the Website Builder. Every field is sourced from a pipeline agent output. The Website Builder's `buildStory()` function transforms this into a `PageSpec` that the React components render.
@@ -17,8 +19,8 @@ Reference: `website/utils/types.ts` → `StoryJSON` interface
 | `headline` | `string` | Yes | Writer | Main narrative title |
 | `summary` | `string` | Yes | Writer/Architecture | 2-3 sentences, ≤ 160 chars for SEO |
 | `heroImage` | `string?` | No | Visual/Writer | Path to hero image |
-| `publishedAt` | `string` | Yes | Generated | ISO 8601 timestamp |
-| `updatedAt` | `string` | Yes | Generated | ISO 8601 timestamp |
+| `publishedAt` | `string \| null` | Yes | Canonical publication receipt | `null` for drafts and review; populated only from a verified canonical release receipt |
+| `updatedAt` | `string` | Yes | Draft assembly | ISO 8601 draft-assembly timestamp; not a publication event |
 | `readingTime` | `number` | Yes | Computed | `ceil(wordCount / 200)` |
 | `wordCount` | `number?` | No | Computed | Total word count of narrative |
 
@@ -35,8 +37,8 @@ Reference: `website/utils/types.ts` → `StoryJSON` interface
 
 | Field | Type | Required | Source | Notes |
 |-------|------|----------|--------|-------|
-| `evidenceScore` | `number` | Yes | Verification | 0-100, composite confidence |
-| `verificationScore` | `number` | Yes | Verification | 0-100, overall verification |
+| `evidenceScore` | `number \| null` | Yes | Verification contract | Preserve an explicitly supplied score only when its calculation is defined; otherwise `null`. Never manufacture a composite confidence score. |
+| `verificationScore` | `number \| null` | Yes | Verification contract | Preserve only when supplied by a defined upstream contract; otherwise `null`. |
 | `category` | `string` | Yes | Architecture | One of: economy, policy, technology, geopolitics, society, environment |
 | `tags` | `string[]` | Yes | Entities+Writer | Deduplicated merge |
 
@@ -131,7 +133,7 @@ Architecture Agent   →  architecture.json (structure, flow)
 2. **URL format**: All URL fields must start with `http://`, `https://`, or `/`
 3. **Date format**: All date strings must be ISO 8601 with timezone
 4. **Slug format**: Must match `^[a-z0-9]+(?:-[a-z0-9]+)*$`
-5. **Evidence score range**: Must be 0-100
+5. **Evidence score**: If present, must follow its explicit upstream schema; a score is not a substitute for claim-level evidence assessment
 6. **Claim verification values**: Must be one of: `true`, `false`, `misleading`, `unverifiable`
 7. **Source tier values**: Must be 1-5
 8. **Category values**: Must be one of: economy, policy, technology, geopolitics, society, environment
@@ -146,13 +148,14 @@ Architecture Agent   →  architecture.json (structure, flow)
   "slug": "digital-rupee-impact",
   "headline": "Digital Rupee: One Year of CBDC in India",
   "summary": "Analyzing the impact of India's Central Bank Digital Currency one year after public rollout.",
-  "publishedAt": "2026-07-02T06:00:00Z",
+  "status": "draft",
+  "publishedAt": null,
   "updatedAt": "2026-07-02T06:00:00Z",
   "readingTime": 8,
   "wordCount": 1600,
   "author": { "name": "The Breakdown Editorial", "bio": "The Breakdown editorial desk." },
-  "evidenceScore": 91,
-  "verificationScore": 94,
+  "evidenceScore": null,
+  "verificationScore": null,
   "category": "technology",
   "tags": ["CBDC", "digital rupee", "RBI", "digital currency"],
   "keyPoints": ["CBDC transactions crossed ₹500 crore in first year", "22 banks integrated with e-Rupee app"],
