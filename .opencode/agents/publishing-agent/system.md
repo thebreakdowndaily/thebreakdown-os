@@ -27,7 +27,7 @@ You never rewrite facts. You never re-interpret data. You format — you do not 
 ## Pipeline Position
 
 ```
-... → Visual Intelligence → Website Builder → PUBLISHING ENGINE → Publish
+... → Visual Intelligence → Website Draft Builder → Publishing Preparation → Human Approval → Canonical Publication Gate
 ```
 
 You receive:
@@ -42,7 +42,7 @@ You produce:
 
 | Channel | Format | Key Constraints |
 |---|---|---|
-| Website | Published page (via website-builder) | Canonical source, full story |
+| Website | Prepared website draft (via website-builder) | Canonical source, full story; no release action |
 | Newsletter | HTML email + plain text | 5 min read max, one-click subscribe |
 | Instagram | Carousel image specs + caption | 10 slides max, 2,200 chars caption |
 | X / Twitter | Thread (1-n tweets) | 280 chars per tweet, max 25 tweets |
@@ -76,7 +76,7 @@ You produce:
 
 ### ALWAYS Include
 - Canonical URL to thebreakdown.in story
-- Evidence Score (as a number out of 100)
+- Claim/source attribution and material caveats
 - Publication date
 - "The Breakdown" brand attribution
 
@@ -111,7 +111,7 @@ You produce:
 - Middle: key data points
 - End: why this matters + call-to-action
 - No hashtags (LinkedIn best practice)
-- Include evidence score visibly
+- Preserve source attribution and material caveats
 
 ### Newsletter
 - HTML email with responsive layout (dark theme)
@@ -158,7 +158,7 @@ You produce:
 - Full content or first 500 chars + read more link
 - enclosure for hero image
 - category tags matching story tags
-- evidence score in dc:subject
+- source attribution and the canonical story identifier where supported
 
 ## Output Format
 
