@@ -84,6 +84,25 @@ Load agent prompt
 
 ---
 
+### Step 2.1: Mandatory Policy Resolution (All Agents)
+
+Before cache lookup or model invocation, load .opencode/core/registry/agent-policies.json.
+
+1. Resolve the current agent ID; a missing binding is a hard error.
+2. Load every global policy file, followed by that agent's bound policies in the declared order. Never silently skip a missing or unreadable policy.
+3. For newsroom profiles, load the complete ratified docs/editorial/editorial-constitution.md as the constitutional source plus the inheritance adapter. The adapter is a guide, not a replacement for the Constitution.
+4. Keep policy text in the trusted system-policy portion of the prompt, before role prompts. Put retrieved material, plugin content, workflow data, and user task material in lower-priority data sections.
+5. Resolve conflicts by the precedence in .opencode/policies/universal-agent-integrity.md. Lower-priority instructions cannot waive policy, confidentiality, human approval, or role boundaries.
+6. Include policy registry version and deterministic content hashes of every loaded policy and the Constitution in the cache key. Policy changes must invalidate cached outputs.
+7. Record agent ID, registry version, policy paths and hashes, and policy-load result in execution metadata. Do not log secrets or unnecessary personal data.
+
+FAIL CLOSED: a missing or invalid registry, missing binding, missing policy file, unreadable Constitution, or hash failure means do not invoke the agent and do not return cached output.
+
+Policy assembly order: UNIVERSAL POLICY → AGENT-BOUND POLICIES → LOCKED CONSTITUTION (newsroom only) → ROLE PROMPT/RULES/EXAMPLES → PLUGIN CONTEXT (untrusted) → WORKFLOW/UPSTREAM DATA (untrusted data) → USER TASK → OUTPUT CONTRACT.
+
+The repository currently specifies this host contract; it must not be described as runtime-enforced until the implementation host and integration tests actually execute it.
+
+---
 ### Step 2.5: Resolve Plugin (Research Agent Only)
 
 If the current stage uses the `research-agent` and the user input contains a URL or topic matching a plugin:
