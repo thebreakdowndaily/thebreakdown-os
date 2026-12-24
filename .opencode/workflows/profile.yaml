@@ -134,9 +134,4 @@ failure:
 
 on_success:
   memory_update: true
-  publish: true
-
-
-
-
-
+  publish: false
