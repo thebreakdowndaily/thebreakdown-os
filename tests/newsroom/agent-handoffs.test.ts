@@ -4,6 +4,7 @@ import {
   executeAgentHandoff,
   NEWSROOM_WORKFLOW_ORDER,
   SPECIALIST_AGENT_CONTRACTS,
+  SPECIALIST_AGENT_POLICY_BINDINGS,
 } from '@/services/intelligence/newsroom/agent-handoffs';
 import { InMemoryTopicAutopilotStore } from '@/services/editorial/topic-autopilot';
 import { handleAutopilotGet } from '@/app/api/v2/newsroom/autopilot/handlers';
@@ -30,6 +31,40 @@ describe('Specialist Agent Handoffs & Dashboard Runs API (Phase 6)', () => {
       expect(contract.canPublishDirectly).toBe(false);
       expect(contract.canApproveOwnWork).toBe(false);
     }
+  });
+
+  it('binds every specialist role to mandatory newsroom policies and records them on handoff events', () => {
+    const specialistIds = Object.keys(SPECIALIST_AGENT_CONTRACTS);
+    expect(Object.keys(SPECIALIST_AGENT_POLICY_BINDINGS).sort()).toEqual(specialistIds.sort());
+
+    const universal = '.opencode/policies/universal-agent-integrity.md';
+    const constitution = '.opencode/policies/editorial-constitution-inheritance.md';
+    const narrative = '.opencode/policies/narrative-style-guide.md';
+
+    for (const [id, binding] of Object.entries(SPECIALIST_AGENT_POLICY_BINDINGS)) {
+      expect(binding.profile).toBe('newsroom');
+      expect(binding.version).toBe('1.0');
+      expect(binding.policyPaths).toContain(universal);
+      expect(binding.policyPaths).toContain(constitution);
+      if (['editor_in_chief', 'managing_editor', 'assignment_editor', 'reporter',
+        'investigative_reporter', 'live_desk_editor', 'copy_editor',
+        'standards_ethics_editor', 'independent_editorial_reviewer'].includes(id)) {
+        expect(binding.policyPaths).toContain(narrative);
+      }
+    }
+
+    const result = executeAgentHandoff({
+      runId: 'run-policy-binding',
+      fromAgent: 'desk_researcher',
+      toAgent: 'source_verification_specialist',
+      actorId: 'system',
+      evidenceSufficient: true,
+    });
+
+    expect(result.allowed).toBe(true);
+    expect(result.event.policyBindings.version).toBe('1.0');
+    expect(result.event.policyBindings.from).toContain(universal);
+    expect(result.event.policyBindings.to).toContain(constitution);
   });
 
   it('blocks author self-approval, halts on insufficient evidence, and escalates high legal risk', () => {
