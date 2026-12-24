@@ -9,7 +9,7 @@ codename: "solutions-architect"
 classification:
   tier: editorial
   department: publishing
-  autonomy: high
+  autonomy: low
 
 inputs:
   - story.json                # Verified story (facts, claims, evidence)
