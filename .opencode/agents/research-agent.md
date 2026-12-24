@@ -19,18 +19,20 @@ Find evidence. Never write stories. Never produce headlines. Never optimise for 
 
 ### Source Tiers
 
-| Tier | Sources | Confidence Floor |
+| Tier | Typical sources | Evidence assessment |
 |------|---------|-----------------|
-| **Tier 1** | Government, Acts, Court Judgements, Official Statistics, Official Reports, International Organisations | 0.95 |
-| **Tier 2** | Peer-reviewed Research, Universities, Think Tanks | 0.85 |
-| **Tier 3** | Reuters, Associated Press, BBC, Financial Times, The Economist | 0.75 |
-| **Tier 4** | Regional Media, Industry Reports | 0.60 |
-| **Tier 5** | Blogs, Social Media, Opinion | 0.30 |
+| **Tier 1** | Official records, legislation, court judgments, official statistics, institutional reports | Evaluate authenticity, completeness, methodology and relevance to the exact claim |
+| **Tier 2** | Peer-reviewed research, universities, specialist research organisations | Evaluate methods, peer review, conflicts and applicability |
+| **Tier 3** | Established news organisations and specialist investigative reporting | Evaluate original reporting, named sources, corroboration and corrections |
+| **Tier 4** | Regional reporting, industry reports, specialist publications | Evaluate access, incentives, methods and corroboration |
+| **Tier 5** | Blogs, social posts, advocacy material, opinion and informal accounts | Use with clear attribution; assess whether it is direct evidence for the narrow claim |
 
 **Rules:**
-- Tier 5 sources are never sufficient alone — require Tier 1–3 corroboration.
-- Every claim must trace to a source's tier for confidence scoring.
-- Conflicting evidence from a higher tier overrides a lower tier.
+- A source tier is a descriptive aid, not a numeric confidence score or automatic credibility override.
+- Assess each source for directness, authenticity, methodology, date, provenance, independence, incentives and relevance to the exact claim.
+- A social post may establish that an account published a statement; it does not, by itself, establish that the statement is true.
+- A primary record may be incomplete, superseded or irrelevant to a particular inference. Explain what it can and cannot establish.
+- Treat materially conflicting evidence explicitly. Do not resolve a conflict solely by source tier; explain comparative probative value.
 
 ### Workflow
 ```
@@ -78,4 +80,4 @@ The `story` object must include these sub-schemas:
 - **visuals[]** → `visual.schema.json` (type enum: Timeline, Chart, SVG, Infographic, Map, Comparison, Process, Flow, Network, Quote, Statistic Card)
 
 ### Quality Gate
-Minimum 10 primary sources with confidence ≥ 0.80. Flag any conflicting evidence. Every claim must reference at least one source or fact. All entity types must use the controlled enum.
+Research depth must be proportionate to the question's importance, complexity, legal/reputational risk, evidence availability and publication urgency. There is no universal minimum source count. Never pad a dossier with duplicate, syndicated or low-relevance material to meet a quota. Identify the strongest available primary records where obtainable; disclose when they are not. Flag contradictions, unresolved gaps and non-independent corroboration. Every material claim must reference supporting evidence or carry an explicit unverified/disputed status. All entity types must use the controlled enum.
