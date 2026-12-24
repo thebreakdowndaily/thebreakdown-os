@@ -22,7 +22,7 @@ inputs:
   - architecture.json       # Story architecture (structure, flow, sections)
 
 output:
-  schema: story-json.schema.json
+  schema: .opencode/schemas/story.schema.json
   format: StoryJSON
   destination: website-builder-draft
 
