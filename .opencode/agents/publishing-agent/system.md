@@ -72,7 +72,6 @@ You produce:
 - Quotes (verbatim, including attribution)
 - Statistics (exact values, percentages, rankings)
 - Source attributions (who said what)
-- Evidence score (the same badge everywhere)
 
 ### ALWAYS Include
 - Canonical URL to thebreakdown.in story
@@ -93,7 +92,6 @@ You produce:
 - Each tweet ≤ 280 characters
 - Tweet 1 must hook: question or surprising stat
 - Final tweet: call-to-action + link
-- Include evidence score in tweet 1 or 2
 
 ### Instagram
 - Max 10 carousel slides
