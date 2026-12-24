@@ -123,14 +123,25 @@ for (const workflow of workflows) {
     }
   }
 
-  const stepBlocks = [...source.matchAll(/^\s+- id:\s*([a-z0-9_-]+)\s*\n((?:(?!^\s+- id:)[^\n]*\n)*)/gm)];
-  for (const match of stepBlocks) {
-    if (match[1] !== "publish") continue;
-    const block = match[2];
-    if (!/^\s+terminal:\s*true\s*$/m.test(block)) {
+  const stepBlocks = [];
+  let currentStep = null;
+  for (const line of lines) {
+    const stepMatch = /^  - id:[ \t]*([a-z0-9_-]+)[ \t]*$/.exec(line);
+    if (stepMatch) {
+      if (currentStep) stepBlocks.push(currentStep);
+      currentStep = { id: stepMatch[1], lines: [] };
+    } else if (currentStep) {
+      currentStep.lines.push(line);
+    }
+  }
+  if (currentStep) stepBlocks.push(currentStep);
+  for (const step of stepBlocks) {
+    if (step.id !== "publish") continue;
+    const block = step.lines.join("\n");
+    if (!/^[ \t]+terminal:[ \t]*true[ \t]*$/m.test(block)) {
       fail("Workflow " + workflow.id + " publish step must be terminal.");
     }
-    if (/^\s+agent:\s*/m.test(block)) {
+    if (/^[ \t]+agent:[ \t]*/m.test(block)) {
       fail("Workflow " + workflow.id + " terminal publish marker must not invoke an agent.");
     }
   }
