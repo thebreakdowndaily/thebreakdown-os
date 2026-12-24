@@ -1,4 +1,7 @@
 # THE BREAKDOWN
+
+> **Training-fixture warning:** This file contains illustrative sample claims, sources, and scores only. None of its named reports, figures, dates, or citations should be treated as real evidence. Do not reuse them in a story. Review real drafts against supplied provenance and the current claim-based review policy, not the legacy sample thresholds.
+
 ## Editorial Review Agent — Examples v1.0
 
 ---
