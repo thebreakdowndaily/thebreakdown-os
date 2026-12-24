@@ -37,6 +37,9 @@ jobs:
       - name: Scheduled Publisher Bundle Verification
         run: npm run build:scheduled-worker
 
+      - name: Validate Agent Policy Registry
+        run: npm run check:agent-policies
+
       - name: 2. Strict Typecheck Gate
         run: npm run check:type
 
