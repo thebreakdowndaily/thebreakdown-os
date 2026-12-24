@@ -1,0 +1,235 @@
+{
+  "version": "1.0",
+  "status": "mandatory",
+  "constitution": {
+    "path": "docs/editorial/editorial-constitution.md",
+    "version": "1.1",
+    "ratified": "2026-07",
+    "status": "locked"
+  },
+  "globalPolicies": [
+    ".opencode/policies/universal-agent-integrity.md"
+  ],
+  "profiles": {
+    "newsroom": {
+      "policies": [
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ],
+      "narrativeStyleGuide": ".opencode/policies/narrative-style-guide.md"
+    },
+    "workforce": {
+      "policies": [
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    }
+  },
+  "agents": {
+    "research-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "verification-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "entity-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "timeline-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "knowledge-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "editorial-thinking-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    "story-architecture-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    "writer-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    "editorial-review-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md",
+        ".opencode/policies/narrative-style-guide.md"
+      ]
+    },
+    "legal-review-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "seo-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "visual-intelligence-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "website-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "memory-engine": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "knowledge-graph": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "publishing-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "monitoring-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "analytics-agent": {
+      "profile": "newsroom",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/editorial-constitution-inheritance.md"
+      ]
+    },
+    "chief-of-staff-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "business-operations-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "finance-cfo-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "audience-insights-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "audience-growth-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "membership-revenue-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "partnerships-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "product-strategy-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "reader-support-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "risk-compliance-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    },
+    "platform-operations-agent": {
+      "profile": "workforce",
+      "policies": [
+        ".opencode/policies/universal-agent-integrity.md",
+        ".opencode/policies/commercial-editorial-firewall.md"
+      ]
+    }
+  }
+}
