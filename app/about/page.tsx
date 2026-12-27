@@ -99,7 +99,7 @@ function InstitutionLink({ href, label, description }: { href: string; label: st
 
 export default function AboutPage() {
   return (
-    <main id="main-content">
+    <div>
       <div className="py-16 lg:py-20">
         <Container>
           <div className="grid grid-cols-1 lg:grid-cols-[1fr_380px] gap-16 max-w-6xl">
@@ -279,6 +279,6 @@ export default function AboutPage() {
           </div>
         </Container>
       </div>
-    </main>
+    </div>
   );
 }

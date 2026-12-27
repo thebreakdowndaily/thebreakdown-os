@@ -23,7 +23,7 @@ export default function TrackersIndexPage() {
   const trackers = getAllTrackers();
 
   return (
-    <main className="min-h-screen bg-surface-canvas text-neutral-100 px-4 sm:px-6 lg:px-8 py-10">
+    <div className="min-h-screen bg-surface-canvas text-neutral-100 px-4 sm:px-6 lg:px-8 py-10">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
@@ -122,6 +122,6 @@ export default function TrackersIndexPage() {
           />
         </div>
       </div>
-    </main>
+    </div>
   );
 }

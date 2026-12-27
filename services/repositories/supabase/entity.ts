@@ -100,9 +100,20 @@ export class SupabaseEntityRepository implements RawEntityRepository {
 function rowToEntity(row: EntityRow): Entity {
   const rawStats = row.statistics as any;
   const statistics: import('@/types/canonical').StatItem[] = Array.isArray(rawStats)
-    ? rawStats
+    ? rawStats.map((stat) => {
+        const rawValue = stat?.value;
+        if (rawValue === null || rawValue === undefined || rawValue === '') {
+          return { ...stat, label: String(stat?.label || ''), value: null, status: stat?.status || 'unavailable' };
+        }
+        return { ...stat, label: String(stat?.label || ''), value: String(rawValue), status: stat?.status || 'measured' };
+      })
     : (rawStats && typeof rawStats === 'object')
-    ? Object.entries(rawStats).map(([label, value]) => ({ label, value: String(value) }))
+    ? Object.entries(rawStats).map(([label, value]) => {
+        if (value === null || value === undefined || value === '') {
+          return { label, value: null, status: 'unavailable' as const };
+        }
+        return { label, value: String(value), status: 'measured' as const };
+      })
     : [];
 
   return {
@@ -113,8 +124,8 @@ function rowToEntity(row: EntityRow): Entity {
     type: row.type as EntityKind,
     aliases: row.aliases || [],
     image: row.image || '',
-    storyCount: row.story_count ?? 0,
-    evidenceScore: row.evidence_score ?? 0,
+    storyCount: typeof row.story_count === 'number' && Number.isFinite(row.story_count) ? row.story_count : 0,
+    evidenceScore: typeof row.evidence_score === 'number' && Number.isFinite(row.evidence_score) ? row.evidence_score : null,
     relatedEntityIds: row.related_entity_ids ?? [],
     relatedStoryIds: row.related_story_ids ?? [],
     relatedTopicIds: row.related_topic_ids ?? [],

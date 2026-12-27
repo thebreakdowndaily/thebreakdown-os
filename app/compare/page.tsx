@@ -37,7 +37,7 @@ export default async function ComparePage({ searchParams }: ComparePageProps) {
         ]} theme="dark" />
       </div>
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8" id="main-content">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Structured SEO Metadata JSON-LD (Refinement 9) */}
         <script
           type="application/ld+json"
@@ -66,7 +66,7 @@ export default async function ComparePage({ searchParams }: ComparePageProps) {
         </header>
 
         <CompareView allFixes={allFixes} initialFixes={params.fixes || null} />
-      </main>
+      </div>
     </div>
   );
 }

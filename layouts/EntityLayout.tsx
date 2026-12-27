@@ -60,9 +60,9 @@ const EntityLayout: React.FC<EntityLayoutProps> = ({ children, breadcrumbs }) =>
       </nav>
     </Container>
 
-    <main className="flex-1 w-full" role="main">
+    <div className="flex-1 w-full">
       <Container narrow className="py-8">{children}</Container>
-    </main>
+    </div>
   </>
 );
 

@@ -55,7 +55,7 @@ export default async function EvidenceProvenancePage({
   const { source, story, associatedClaims } = dossier;
 
   return (
-    <main className="min-h-screen bg-[#0A0A0A] text-neutral-100 font-sans selection:bg-emerald-500/30 selection:text-emerald-200 py-12 px-4 sm:px-6 lg:px-8">
+    <div className="min-h-screen bg-[#0A0A0A] text-neutral-100 font-sans selection:bg-emerald-500/30 selection:text-emerald-200 py-12 px-4 sm:px-6 lg:px-8">
       <div className="max-w-4xl mx-auto space-y-8">
         {/* Navigation Breadcrumb */}
         <nav aria-label="Breadcrumb" className="flex items-center gap-2 text-xs font-mono text-neutral-400">
@@ -203,6 +203,6 @@ export default async function EvidenceProvenancePage({
           </Link>
         </footer>
       </div>
-    </main>
+    </div>
   );
 }

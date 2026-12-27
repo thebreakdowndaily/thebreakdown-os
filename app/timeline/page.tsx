@@ -71,7 +71,7 @@ export default async function TimelinePage() {
         />
       </div>
 
-      <main className="flex-1 w-full" role="main">
+      <div className="flex-1 w-full">
 
         <Container className="py-8">
           <h1 className="text-3xl sm:text-4xl font-bold text-[#F5F5F5] mb-2">Timeline</h1>
@@ -81,7 +81,7 @@ export default async function TimelinePage() {
 
           <GlobalTimelineExplorer events={allEvents} />
         </Container>
-      </main>
+      </div>
     </>
   );
 }

@@ -1,5 +1,27 @@
 import React from 'react';
-import { EntityTerminalViewModel } from '@/types/canonical';
+import { EntityTerminalViewModel, StatItem } from '@/types/canonical';
+
+function formatStatValue(metric: StatItem): { text: string; isMuted: boolean } {
+  const raw = metric.value;
+  const trimmed = typeof raw === 'string' ? raw.trim() : '';
+
+  if (metric.status === 'uncomputed') {
+    return { text: 'Not computed', isMuted: true };
+  }
+
+  if (
+    metric.status === 'unavailable' ||
+    raw === null ||
+    raw === undefined ||
+    trimmed === '' ||
+    trimmed === 'null' ||
+    trimmed === 'undefined'
+  ) {
+    return { text: 'Unavailable', isMuted: true };
+  }
+
+  return { text: trimmed, isMuted: false };
+}
 
 export default function TerminalStats({ viewModel }: { viewModel: EntityTerminalViewModel }) {
   const { statistics } = viewModel;
@@ -12,20 +34,22 @@ export default function TerminalStats({ viewModel }: { viewModel: EntityTerminal
       
       <div className="grid grid-cols-2 gap-4">
         {statistics && statistics.length > 0 ? (
-          statistics.map((metric, i) => (
-            <div key={i} className="flex flex-col border border-neutral-800/50 rounded-lg p-3 bg-[#0c0c0c]">
-              <span className="text-[10px] uppercase text-neutral-500 tracking-wider mb-1">{metric.label}</span>
-              <div className="flex items-end justify-between">
-                <span className="text-sm font-mono text-white">
-                  {metric.value} <span className="text-emerald-400 ml-1">{metric.trend || ''}</span>
-                </span>
-                <span className="text-xs text-neutral-600 font-mono tracking-tighter overflow-hidden h-4 flex items-end">
-                  {/* Mock sparkline for visual density until data supports it */}
-                  {'▃▄▅▇█'}
-                </span>
+          statistics.map((metric, i) => {
+            const display = formatStatValue(metric);
+            return (
+              <div key={`${metric.label}-${i}`} className="flex flex-col border border-neutral-800/50 rounded-lg p-3 bg-[#0c0c0c]">
+                <span className="text-[10px] uppercase text-neutral-500 tracking-wider mb-1">{metric.label}</span>
+                <div className="flex items-end justify-between gap-2">
+                  <span className={`text-sm font-mono ${display.isMuted ? 'text-neutral-400' : 'text-white'}`}>
+                    {display.text}
+                    {!display.isMuted && metric.trend ? (
+                      <span className="text-emerald-400 ml-1.5">{metric.trend}</span>
+                    ) : null}
+                  </span>
+                </div>
               </div>
-            </div>
-          ))
+            );
+          })
         ) : (
           <div className="col-span-2 flex items-center justify-center p-4">
             <span className="text-xs font-mono text-neutral-500 uppercase">No Statistics Available</span>

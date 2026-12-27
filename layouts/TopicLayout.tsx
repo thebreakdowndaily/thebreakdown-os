@@ -27,9 +27,9 @@ interface TopicLayoutProps {
 const TopicLayout: React.FC<TopicLayoutProps> = ({ children, breadcrumbs }) => (
   <>
     <Breadcrumbs items={breadcrumbs} />
-    <main className="flex-1 w-full" role="main">
+    <div className="flex-1 w-full">
       <Container className="py-8">{children}</Container>
-    </main>
+    </div>
   </>
 );
 

@@ -261,7 +261,7 @@ export default async function InvestigationsPage() {
   const { data: investigations } = await services.investigations.getInvestigations();
 
   return (
-    <main id="main-content">
+    <div>
       <div
         style={{ borderBottom: '1px solid var(--color-border-default)' }}
         className="py-16 lg:py-20"
@@ -280,6 +280,6 @@ export default async function InvestigationsPage() {
           )}
         </Container>
       </div>
-    </main>
+    </div>
   );
 }

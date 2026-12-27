@@ -22,9 +22,12 @@ interface SearchLayoutProps {
 }
 
 const SearchLayout: React.FC<SearchLayoutProps> = ({ children, query }) => (
-  <main className="flex-1 w-full" role="main">
+  <div className="flex-1 w-full">
     <Container className="py-6">
       <div className="max-w-2xl mx-auto mb-8">
+        <h1 className="text-2xl sm:text-3xl font-bold text-text-primary tracking-tight break-words mb-4">
+          {query ? `Search results for “${query}”` : 'Search'}
+        </h1>
         <SearchBar initialValue={query} />
       </div>
 
@@ -52,7 +55,7 @@ const SearchLayout: React.FC<SearchLayoutProps> = ({ children, query }) => (
         </div>
       </div>
     </Container>
-  </main>
+  </div>
 );
 
 export default SearchLayout;

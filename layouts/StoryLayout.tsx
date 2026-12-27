@@ -23,7 +23,7 @@ function SidebarBlocksRenderer({ blocks }: { blocks?: StoryBlock[] }) {
 const StoryLayout: React.FC<StoryLayoutProps> = ({ children, story, tableOfContents, sidebarBlocks }) => (
   <>
     <ReadingProgress />
-    <main className="flex-1 w-full" role="main">
+    <div className="flex-1 w-full">
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 lg:py-12">
         <div className="lg:grid lg:grid-cols-[220px_1fr_240px] lg:gap-10 xl:gap-12 relative">
           {/* Left: TOC */}
@@ -46,7 +46,7 @@ const StoryLayout: React.FC<StoryLayoutProps> = ({ children, story, tableOfConte
           </aside>
         </div>
       </div>
-    </main>
+    </div>
   </>
 );
 

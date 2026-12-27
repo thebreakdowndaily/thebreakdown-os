@@ -71,7 +71,7 @@ export default async function TopicsPage() {
         </header>
 
         {/* Topics Grid */}
-        <main id="topics-grid" aria-label="Topics Directory" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
+        <section id="topics-grid" aria-label="Topics Directory" className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-6">
           {topics.map((topic) => {
             const summary = topicSummaries.get(topic.slug) ?? { storyCount: 0, stories: [] };
             const { storyCount, stories } = summary;
@@ -134,7 +134,7 @@ export default async function TopicsPage() {
               </div>
             );
           })}
-        </main>
+        </section>
       </div>
     </div>
   );

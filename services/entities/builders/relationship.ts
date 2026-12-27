@@ -19,7 +19,7 @@ export class RelationshipBuilder implements EntityBuilder {
       const sharedStories = rawContext.relatedStoryIds ? Math.min(rawContext.relatedStoryIds.length, 50) : 0;
       const sharedTopics = rawContext.relatedTopicIds ? Math.min(rawContext.relatedTopicIds.length, 20) : 0;
       const sharedOrgs = 2; // Simulated deterministic value
-      const sharedClaims = rawContext.evidenceScore > 50 ? 5 : 0; // Derived from evidence score
+      const sharedClaims = (rawContext.evidenceScore ?? 0) > 50 ? 5 : 0; // Derived from evidence score
 
       let confidence = 
         (sharedStories * 0.35) + 

@@ -198,7 +198,7 @@ export async function buildEditorialDashboard(services: Services): Promise<Edito
     knowledgeHealth: {
       brokenEntityLinks: 0,
       missingTopics: rawStories.filter(s => !s.relatedTopicIds?.length).length,
-      weakRelationships: entities.filter(e => e.evidenceScore < 50).length,
+      weakRelationships: entities.filter(e => (e.evidenceScore ?? 0) < 50).length,
       unverifiedClaims,
       missingTimelineEvents: rawStories.filter(s => !s.timeline?.length).length
     },

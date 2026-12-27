@@ -24,12 +24,16 @@ export class LegacyEntityAdapter {
       timeline: [],
       claims: [],
       faq: legacyEntity.faq || [],
-      statistics: legacyEntity.statistics || [],
-      evidenceScore: legacyEntity.evidenceScore || 0,
+      statistics: [],
+      evidenceScore: typeof legacyEntity.evidenceScore === 'number' && Number.isFinite(legacyEntity.evidenceScore)
+        ? legacyEntity.evidenceScore
+        : null,
       
       // Legacy fields to preserve compatibility while view-models are slowly migrated
       image: legacyEntity.image,
-      storyCount: legacyEntity.storyCount || 0,
+      storyCount: typeof legacyEntity.storyCount === 'number' && Number.isFinite(legacyEntity.storyCount)
+        ? legacyEntity.storyCount
+        : 0,
       relatedEntityIds: legacyEntity.relatedEntityIds || [],
       relatedStoryIds: legacyEntity.relatedStoryIds || [],
       relatedTopicIds: legacyEntity.relatedTopicIds || [],

@@ -22,7 +22,7 @@ export function CollectionLanding({ collection }: { collection: KnowledgeCollect
   const totalSources = chapters.flatMap(ch => ch.content.filter((b: { type?: string }) => b.type === 'document')).length;
 
   return (
-    <main className="min-h-screen bg-neutral-950 text-white font-sans selection:bg-emerald-500/30 pb-24">
+    <div className="min-h-screen bg-neutral-950 text-white font-sans selection:bg-emerald-500/30 pb-24">
       {/* Top Orientation Rail */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
         <SpatialNarrativeBreadcrumb
@@ -133,6 +133,6 @@ export function CollectionLanding({ collection }: { collection: KnowledgeCollect
           </div>
         </div>
       </div>
-    </main>
+    </div>
   );
 }
