@@ -153,7 +153,7 @@ export function ReferenceStoryView({ storyViewModel }: ReferenceStoryViewProps) 
       )}
 
       {/* 7 MANDATORY NARRATIVE BLOCKS (CONSTITUTION LEVEL 1) */}
-      <main style={{ display: 'flex', flexDirection: 'column', gap: '2.5rem' }}>
+      <div style={{ display: 'flex', flexDirection: 'column', gap: '2.5rem' }}>
         {/* Block 1: WHAT HAPPENED */}
         <section aria-labelledby="block-what-happened">
           <h2 id="block-what-happened" style={{ fontSize: '1.375rem', fontWeight: 700, color: '#0f172a', marginBottom: '0.75rem', borderBottom: '2px solid #0f172a', paddingBottom: '0.25rem' }}>
@@ -245,7 +245,7 @@ export function ReferenceStoryView({ storyViewModel }: ReferenceStoryViewProps) 
           verifiedClaims={evidenceDrawer.verifiedClaimsCount}
           primarySourcesCount={evidenceDrawer.primarySourcesCount}
         />
-      </main>
+      </div>
     </article>
   );
 }

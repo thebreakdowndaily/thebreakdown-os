@@ -161,7 +161,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
             {/* Entities Group */}
             {grouped.entities.length > 0 && (
               <section>
-                <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Entities</h3>
+                <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Entities</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
                   {grouped.entities.map((e: any) => (
                     <EntityCard
@@ -177,12 +177,12 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
             {/* Topics Group */}
             {grouped.topics.length > 0 && (
               <section>
-                <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Topics</h3>
+                <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Topics</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {grouped.topics.map((t: any) => (
                     <Link key={t.id} href={`/topic/${t.slug}`} className="block transition-transform hover:-translate-y-0.5 outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl">
                       <Card className="p-4 border border-neutral-800 hover:border-emerald-500/30 bg-[#151515]" hover={true} accent="green">
-                        <h4 className="font-bold text-white mb-1">{t.title}</h4>
+                        <h3 className="font-bold text-white mb-1">{t.title}</h3>
                         <p className="text-sm text-neutral-400 line-clamp-2">{t.description}</p>
                       </Card>
                     </Link>
@@ -194,7 +194,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
             {/* Stories Group */}
             {grouped.latestStories.length > 0 && (
               <section>
-                <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Intelligence & Coverage</h3>
+                <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Intelligence & Coverage</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-6">
                   {grouped.latestStories.map((s: any) => (
                     <StoryCard
@@ -210,12 +210,12 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
             {/* Problems Group */}
             {grouped.problems.length > 0 && (
               <section>
-                <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Problems</h3>
+                <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Problems</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   {grouped.problems.map((p: any) => (
                     <Link key={p.id} href={`/problems/${p.slug}`} className="block transition-transform hover:-translate-y-0.5 outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl">
                       <Card className="p-4 border border-neutral-800 hover:border-emerald-500/30 bg-[#151515]" hover={true} accent="green">
-                        <h4 className="font-bold text-white mb-1">{p.title}</h4>
+                        <h3 className="font-bold text-white mb-1">{p.title}</h3>
                         <p className="text-sm text-neutral-400 line-clamp-2">{p.description}</p>
                       </Card>
                     </Link>
@@ -230,12 +230,12 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
         {/* Canonical Collections Group */}
         {matchingCollections.length > 0 && (
           <section className="space-y-4">
-            <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Matching Collections</h3>
+            <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Matching Collections</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {matchingCollections.map((c) => (
                 <Link key={c.slug} href={`/series/${c.slug}`} className="block transition-transform hover:-translate-y-0.5 outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl">
                   <Card className="p-4 border border-neutral-800 hover:border-emerald-500/30 bg-[#151515]" hover={true} accent="green">
-                    <h4 className="font-bold text-emerald-400 mb-1">{c.title}</h4>
+                    <h3 className="font-bold text-emerald-400 mb-1">{c.title}</h3>
                     <p className="text-sm text-neutral-400 line-clamp-2">{c.summary}</p>
                   </Card>
                 </Link>
@@ -247,12 +247,12 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
         {/* Canonical Chapters Group */}
         {matchingChapters.length > 0 && (
           <section className="space-y-4">
-            <h3 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Matching Chapters</h3>
+            <h2 className="text-lg font-bold border-b border-neutral-800 pb-2 mb-4">Matching Chapters</h2>
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               {matchingChapters.map((ch) => (
                 <Link key={ch.slug} href={`/series/${ch.collectionSlug}/volume/${ch.volumeSlug}/chapter/${ch.slug}`} className="block transition-transform hover:-translate-y-0.5 outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 rounded-2xl">
                   <Card className="p-4 border border-neutral-800 hover:border-emerald-500/30 bg-[#151515]" hover={true} accent="green">
-                    <h4 className="font-bold text-emerald-400 mb-1">{ch.title}</h4>
+                    <h3 className="font-bold text-emerald-400 mb-1">{ch.title}</h3>
                     <p className="text-sm text-neutral-400 line-clamp-2">{ch.summary}</p>
                   </Card>
                 </Link>
@@ -283,7 +283,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
         {/* Suggestions */}
         {query && (suggestions.relatedSearches.length > 0 || suggestions.relatedEntities.length > 0) && (
           <section className="pt-8 border-t border-neutral-800">
-            <h3 className="text-sm font-bold text-neutral-500 mb-4 uppercase tracking-widest">Knowledge Graph Suggestions</h3>
+            <h2 className="text-sm font-bold text-neutral-500 mb-4 uppercase tracking-widest">Knowledge Graph Suggestions</h2>
             <div className="flex flex-wrap gap-2">
               {[...suggestions.relatedSearches, ...suggestions.relatedEntities, ...suggestions.relatedTopics].map((sug, i) => (
                 <Link key={i} href={`/search?q=${encodeURIComponent(sug)}`} className="px-3 py-1.5 rounded-full bg-neutral-900 border border-neutral-800 text-sm text-neutral-300 hover:bg-neutral-800 transition-colors">

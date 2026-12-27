@@ -38,9 +38,9 @@ const Sidebar: React.FC<SidebarProps> = ({ sections, sticky = false }) => (
   <aside aria-label="Sidebar" className={cn("space-y-6", sticky && "sticky top-24")}>
     {sections.map((section) => (
       <div key={section.title} className="bg-surface-secondary border border-border p-4">
-        <h3 className="text-xs font-bold text-text-primary uppercase tracking-widest mb-3">
+        <h2 className="text-xs font-bold text-text-primary uppercase tracking-widest mb-3">
           {section.title}
-        </h3>
+        </h2>
         <nav aria-label={section.title}>
           <ul className="space-y-1">
             {section.items.map((item) => (

@@ -14,13 +14,13 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
   const dataset = await services.datasets.getDatasetBySlug(slug);
   if (!dataset) {
     return (
-      <main className="min-h-screen bg-[#0A0A0A] flex items-center justify-center">
+      <div className="min-h-screen bg-[#0A0A0A] flex items-center justify-center">
         <div className="text-center">
           <h1 className="text-2xl font-bold text-[#F5F5F5] mb-2">Dataset Not Found</h1>
           <p className="text-[#A1A1AA]">No dataset found with slug &quot;{slug}&quot;</p>
           <Link href="/datasets" className="inline-block mt-4 text-[#D4A843] hover:underline">Browse all datasets</Link>
         </div>
-      </main>
+      </div>
     );
   }
   const relatedStoryPromises = dataset.relatedStoryIds.map(id => services.stories.getStory(id));
@@ -30,7 +30,7 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
   const relatedEntitiesPromises = dataset.relatedEntityIds.map(id => services.entities.getEntity(id));
   const relatedEntities = (await Promise.all(relatedEntitiesPromises)).filter(Boolean) as EntityBase[];
   return (
-    <main className="min-h-screen bg-[#0A0A0A]">
+    <div className="min-h-screen bg-[#0A0A0A]">
       <div className="max-w-5xl mx-auto px-4 py-12">
         <DatasetExplorer dataset={dataset} />
         {relatedStories.length > 0 && (
@@ -71,6 +71,6 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
           </section>
         )}
       </div>
-    </main>
+    </div>
   );
 }

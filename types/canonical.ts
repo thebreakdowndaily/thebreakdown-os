@@ -338,7 +338,7 @@ export interface Entity {
   aliases: string[];
   image?: string;
   storyCount: number;
-  evidenceScore: number;
+  evidenceScore?: number | null;
   relatedEntityIds: string[];
   relatedStoryIds: string[];
   relatedTopicIds: string[];
@@ -381,7 +381,7 @@ export interface EntityBase {
   relationships: EntityRelationship[];
   
   // Metadata & Analytics
-  evidenceScore: number;
+  evidenceScore?: number | null;
   statistics: StatItem[];
   timeline: TimelineEvent[];
   faq: FAQItem[];
@@ -809,11 +809,14 @@ export interface ChartDef {
   caption?: string;
 }
 
+export type MetricStatus = 'measured' | 'unavailable' | 'uncomputed';
+
 export interface StatItem {
   label: string;
-  value: string;
+  value: string | null;
   trend?: string;
   change?: string;
+  status?: MetricStatus;
 }
 
 
@@ -1137,10 +1140,10 @@ export interface TopicTerminalViewModel {
 }
 
 export interface EntitySignals {
-  lastMentioned: string;
-  mentionVelocity: number; // e.g. +14
-  coverageTrend: 'up' | 'down' | 'flat';
-  rank: number;
+  lastMentioned?: string | null;
+  mentionVelocity?: number | null; // e.g. +14, 0 for measured zero, null when uncomputed
+  coverageTrend?: 'up' | 'down' | 'flat' | 'unavailable' | 'uncomputed';
+  rank?: number | null;
 }
 
 export interface EntityPageViewModel {
@@ -1185,9 +1188,10 @@ export interface EntityTerminalViewModel {
   relationships: ResolvedRelationship[];
   
   // Health/Trust Metrics
-  evidenceScore: number;
+  evidenceScore: number | null;
   health: {
-    confidence: number;
+    confidence: number | null;
+    confidenceStatus?: MetricStatus;
     evidenceCount: number;
     sourceCount: number;
     relationshipCount: number;
@@ -1217,7 +1221,7 @@ export interface EntityCopilotContext {
   statistics: StatItem[];
   signals: EntitySignals;
   health: {
-    confidence: number;
+    confidence: number | null;
     evidenceCount: number;
   };
 }

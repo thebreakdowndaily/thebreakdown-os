@@ -17,7 +17,7 @@ export default function MgnregaTrackerPage() {
   const tracker = getMgnregaTracker();
 
   return (
-    <main className="min-h-screen bg-gray-950 text-gray-100 p-6 sm:p-12">
+    <div className="min-h-screen bg-gray-950 text-gray-100 p-6 sm:p-12">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
@@ -35,6 +35,6 @@ export default function MgnregaTrackerPage() {
       <div className="max-w-6xl mx-auto space-y-6">
         <MgnregaTrackerComponent tracker={tracker} />
       </div>
-    </main>
+    </div>
   );
 }

@@ -32,7 +32,7 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
         />
       </div>
 
-      <main className="flex-1 w-full" role="main">
+      <div className="flex-1 w-full">
 
         <Container className="py-8">
           <DatasetViewTabs dataset={dataset} />
@@ -51,7 +51,7 @@ export default async function DatasetPage({ params }: { params: Promise<{ slug: 
             </section>
           )}
         </Container>
-      </main>
+      </div>
     </>
   );
 }

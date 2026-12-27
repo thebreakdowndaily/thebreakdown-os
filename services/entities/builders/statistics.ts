@@ -1,39 +1,68 @@
-import { EntityBase, Entity, StatItem } from '@/types/canonical';
+import { EntityBase, Entity, StatItem, MetricStatus } from '@/types/canonical';
 import { EntityBuilder } from '../pipeline';
+
+function normalizeStatItem(stat: StatItem): StatItem | null {
+  const label = typeof stat?.label === 'string' ? stat.label.trim() : '';
+  if (!label) return null;
+
+  const explicitStatus: MetricStatus | undefined =
+    stat.status === 'measured' || stat.status === 'unavailable' || stat.status === 'uncomputed'
+      ? stat.status
+      : undefined;
+
+  const rawValue: unknown = stat.value;
+  const trimmed = typeof rawValue === 'string' ? rawValue.trim() : rawValue;
+  const isInvalidToken =
+    trimmed === null ||
+    trimmed === undefined ||
+    trimmed === '' ||
+    trimmed === 'null' ||
+    trimmed === 'undefined' ||
+    trimmed === 'NaN' ||
+    (typeof trimmed === 'number' && !Number.isFinite(trimmed));
+
+  if (isInvalidToken) {
+    return {
+      label,
+      value: null,
+      status: explicitStatus === 'uncomputed' ? 'uncomputed' : 'unavailable',
+      ...(stat.trend ? { trend: stat.trend } : {}),
+      ...(stat.change ? { change: stat.change } : {}),
+    };
+  }
+
+  return {
+    label,
+    value: typeof trimmed === 'number' ? String(trimmed) : String(trimmed),
+    status: explicitStatus ?? 'measured',
+    ...(stat.trend ? { trend: stat.trend } : {}),
+    ...(stat.change ? { change: stat.change } : {}),
+  };
+}
 
 /**
  * StatisticsBuilder
- * 
- * Aggregates statistics, exposing both Current Value and Historical Trend.
+ *
+ * Normalizes and deduplicates entity statistics without synthesizing mock values or trends.
  */
 export class StatisticsBuilder implements EntityBuilder {
   build(base: EntityBase, rawContext: Entity): EntityBase {
-    let statistics: StatItem[] = [];
+    const combined = [...(base.statistics || []), ...(rawContext.statistics || [])];
+    const seen = new Set<string>();
+    const statistics: StatItem[] = [];
 
-    // Pass through raw statistics but enrich them with trends
-    if (rawContext.statistics && rawContext.statistics.length > 0) {
-      statistics = rawContext.statistics.map(stat => ({
-        ...stat,
-        // Provide deterministic mock trends if none exist
-        trend: stat.trend || (parseInt(stat.value) > 10 ? '+5%' : 'stable')
-      }));
-    } else {
-      // Build default stats from raw entity metrics
-      statistics.push({
-        label: 'Stories',
-        value: String(rawContext.storyCount || 0),
-        trend: '+12%' // deterministic mock
-      });
-      statistics.push({
-        label: 'Evidence Score',
-        value: String(rawContext.evidenceScore || 0),
-        trend: '+2%' // deterministic mock
-      });
+    for (const rawStat of combined) {
+      const normalized = normalizeStatItem(rawStat);
+      if (!normalized) continue;
+      const dedupeKey = `${normalized.label.toLowerCase()}::${normalized.value ?? normalized.status ?? 'unavailable'}`;
+      if (seen.has(dedupeKey)) continue;
+      seen.add(dedupeKey);
+      statistics.push(normalized);
     }
 
     return {
       ...base,
-      statistics: [...(base.statistics || []), ...statistics]
+      statistics,
     };
   }
 }

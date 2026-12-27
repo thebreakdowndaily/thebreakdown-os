@@ -11,6 +11,8 @@ interface EditorialLayoutProps {
   tableOfContents?: Array<{ id: string; label: string }>;
   activeSectionId?: string;
   onSectionSelect?: (id: string) => void;
+  /** Set true only when rendered outside a parent `<main>` / `Navigation` shell. */
+  ownMain?: boolean;
 }
 
 export default function EditorialLayout({
@@ -19,14 +21,15 @@ export default function EditorialLayout({
   tableOfContents = [],
   activeSectionId = '',
   onSectionSelect,
+  ownMain = false,
 }: EditorialLayoutProps) {
   return (
     <div className="min-h-screen bg-[#0A0A0A] text-[#F5F5F5] font-sans selection:bg-[#D4A843]/30 selection:text-white">
       {/* Sticky Top-bar progress */}
       <ReadingProgress />
 
-      {/* Editorial Header */}
-      <EditorialHeader breadcrumbItems={breadcrumbItems} />
+      {/* Editorial Context Header */}
+      <EditorialHeader breadcrumbItems={breadcrumbItems} standalone={ownMain} />
 
       {/* Main Grid Viewport */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 lg:py-12">
@@ -71,9 +74,15 @@ export default function EditorialLayout({
           )}
 
           {/* Core content column */}
-          <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
-            {children}
-          </main>
+          {ownMain ? (
+            <main id="main-content" tabIndex={-1} className="min-w-0 flex-1 focus:outline-none">
+              {children}
+            </main>
+          ) : (
+            <div className="min-w-0 flex-1">
+              {children}
+            </div>
+          )}
         </div>
       </div>
     </div>

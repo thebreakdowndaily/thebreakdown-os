@@ -59,7 +59,7 @@ export default async function FixLandingPage({ searchParams }: FixPageProps) {
         { label: 'The Fix Hub', href: '/fix' },
       ]} />
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8" id="main-content">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <header className="mb-8">
           <div className="flex items-center gap-3 mb-3">
             <span className="bg-emerald-900/60 text-emerald-300 text-xs font-semibold px-3 py-1 rounded-full border border-emerald-700/60 uppercase tracking-wider">
@@ -91,7 +91,7 @@ export default async function FixLandingPage({ searchParams }: FixPageProps) {
             pageSize={PAGE_SIZE}
           />
         </Suspense>
-      </main>
+      </div>
     </div>
   );
 }

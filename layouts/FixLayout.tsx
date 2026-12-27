@@ -13,9 +13,9 @@ interface FixLayoutProps {
 const FixLayout: React.FC<FixLayoutProps> = ({ children, seo, breadcrumbs }) => (
   <>
     <Breadcrumbs items={breadcrumbs} />
-    <main className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-8" role="main">
+    <div className="flex-1 w-full max-w-[1400px] mx-auto px-4 sm:px-6 lg:px-8 py-8">
       <article aria-label={seo.title}>{children}</article>
-    </main>
+    </div>
   </>
 );
 

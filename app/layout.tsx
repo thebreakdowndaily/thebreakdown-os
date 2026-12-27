@@ -3,6 +3,7 @@ import Script from 'next/script';
 import localFont from 'next/font/local';
 import { Navigation } from '@/components/navigation';
 import Footer from '@/components/layout/Footer';
+import { RootMainBoundary } from '@/components/layout/RootMainBoundary';
 import { AuthWrapper } from '@/features/auth/components/AuthWrapper';
 import { GATracker } from '@/components/analytics/GATracker';
 import { LandingTracker } from '@/components/analytics/LandingTracker';
@@ -179,7 +180,7 @@ export default function RootLayout({ children }: { children: React.ReactNode }) 
         )}
         <AuthWrapper>
           <Navigation />
-          <main id="main-content" className="flex-1 pt-16 lg:pt-[72px]">{children}</main>
+          <RootMainBoundary>{children}</RootMainBoundary>
           <Footer />
         </AuthWrapper>
         {GA_MEASUREMENT_ID && process.env.NODE_ENV === 'production' && <Suspense><GATracker gaId={GA_MEASUREMENT_ID} /></Suspense>}

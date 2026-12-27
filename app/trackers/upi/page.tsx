@@ -17,7 +17,7 @@ export const metadata: Metadata = {
 
 export default function UpiTrackerPage() {
   return (
-    <main className="min-h-screen bg-surface-canvas text-neutral-100 p-6 sm:p-12">
+    <div className="min-h-screen bg-surface-canvas text-neutral-100 p-6 sm:p-12">
       <script
         type="application/ld+json"
         dangerouslySetInnerHTML={{
@@ -35,6 +35,6 @@ export default function UpiTrackerPage() {
       <div className="max-w-6xl mx-auto space-y-6">
         <GenericTracker tracker={upiTracker} />
       </div>
-    </main>
+    </div>
   );
 }

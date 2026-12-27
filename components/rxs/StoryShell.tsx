@@ -15,7 +15,7 @@ import NextBestUnderstanding from '@/components/story/NextBestUnderstanding';
 import { MobileStoryContext } from '@/components/story/MobileStoryContext';
 import { resolveNextBestUnderstanding, type NextBestUnderstandingPlan } from '@/lib/comprehension/next-best-understanding';
 import ExploreConnections from '@/components/story/ExploreConnections';
-import { StoryProgress, StoryProgressBar } from '@/components/rxs/StoryProgress';
+import { StoryProgressBar } from '@/components/rxs/StoryProgress';
 import { ReadingRegion } from '@/components/rxs/regions/ReadingRegion';
 import { LearningFooter } from '@/components/rxs/LearningFooter';
 import { extractTocItems } from '@/lib/toc';
@@ -186,9 +186,7 @@ export function StoryShell({
           <StoryProgressBar progress={readingProgress} />
         </div>
 
-        <StoryProgress />
-
-        <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
           <div className="flex gap-12 items-start">
             {/* Desktop Orientation Rail */}
             <StoryOrientationRail
@@ -256,6 +254,9 @@ export function StoryShell({
                   </nav>
                 </details>
               )}
+
+              {/* In-flow Mobile Context & Timeline Trigger */}
+              <MobileStoryContext timeline={timeline} keyNumbers={orientation?.keyNumbers} />
 
               {/* Quick Brief View */}
               {mode === 'quick' && quickBrief && (
@@ -480,11 +481,9 @@ export function StoryShell({
                   )}
                 </>
               )}
-              
-              <MobileStoryContext timeline={timeline} keyNumbers={orientation?.keyNumbers} />
             </article>
           </div>
-        </main>
+        </div>
       </div>
     );
   }
@@ -550,9 +549,7 @@ function ChapterShellView({
         <StoryProgressBar progress={readingProgress} />
       </div>
 
-      <StoryProgress />
-
-      <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         <div className="flex gap-12 items-start">
           {/* Desktop Orientation Rail with TOC derived from chapter heading blocks */}
           <StoryOrientationRail
@@ -634,7 +631,7 @@ function ChapterShellView({
             />
           </article>
         </div>
-      </main>
+      </div>
     </div>
   );
 }

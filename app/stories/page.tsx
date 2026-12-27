@@ -51,9 +51,9 @@ export default async function StoriesPage() {
         </header>
 
         {/* Main Stories Archive Component */}
-        <main id="stories-archive" aria-label="Stories Archive">
+        <section id="stories-archive" aria-label="Stories Archive">
           <StoriesArchive initialStories={stories} />
-        </main>
+        </section>
       </div>
     </div>
   );

@@ -57,7 +57,7 @@ export default function Chapter1FoundingPage() {
         { label: 'Chapter 1', href: `/founding-edition/${CHAPTER_1_PACKAGE.slug}` },
       ]} />
 
-      <main className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8" id="main-content">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8">
         {/* Header Hero Section */}
         <header className="mb-10 border-b border-gray-800 pb-8">
           <div className="flex items-center gap-3 mb-4 flex-wrap">
@@ -261,7 +261,7 @@ export default function Chapter1FoundingPage() {
             </div>
           </aside>
         </div>
-      </main>
+      </div>
     </div>
   );
 }

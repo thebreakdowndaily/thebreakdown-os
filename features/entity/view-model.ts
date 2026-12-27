@@ -1,6 +1,80 @@
-import type { Story, Topic, Entity, EntityPageViewModel, Dataset, EntityBase, EntityTerminalViewModel } from '@/types/canonical';
+import type { Story, Topic, Entity, EntityPageViewModel, Dataset, EntityBase, EntityTerminalViewModel, EntitySignals, StatItem, MetricStatus } from '@/types/canonical';
 import type { Services } from '@/services/registry';
 import { canPubliclyViewStory, storyPublicationContext } from '@/lib/story/publication';
+
+function isValidIsoDate(value: unknown): value is string {
+  if (typeof value !== 'string' || value.trim().length === 0) return false;
+  return !Number.isNaN(new Date(value).getTime());
+}
+
+function resolveEntitySignals(entity: EntityBase, authenticLastMentioned: string): EntitySignals {
+  const rawSignals = (entity as { signals?: Partial<EntitySignals> }).signals;
+  const lastMentioned = isValidIsoDate(authenticLastMentioned)
+    ? authenticLastMentioned
+    : isValidIsoDate(rawSignals?.lastMentioned)
+      ? rawSignals.lastMentioned
+      : null;
+
+  const mentionVelocity =
+    typeof rawSignals?.mentionVelocity === 'number' && Number.isFinite(rawSignals.mentionVelocity)
+      ? rawSignals.mentionVelocity
+      : null;
+
+  const coverageTrend =
+    rawSignals?.coverageTrend === 'up' ||
+    rawSignals?.coverageTrend === 'down' ||
+    rawSignals?.coverageTrend === 'flat' ||
+    rawSignals?.coverageTrend === 'unavailable' ||
+    rawSignals?.coverageTrend === 'uncomputed'
+      ? rawSignals.coverageTrend
+      : 'uncomputed';
+
+  const rank =
+    typeof rawSignals?.rank === 'number' && Number.isFinite(rawSignals.rank)
+      ? rawSignals.rank
+      : null;
+
+  return {
+    lastMentioned,
+    mentionVelocity,
+    coverageTrend,
+    rank,
+  };
+}
+
+function deduplicateStatistics(rawStats: StatItem[] | undefined): StatItem[] {
+  if (!Array.isArray(rawStats) || rawStats.length === 0) return [];
+  const seen = new Set<string>();
+  const result: StatItem[] = [];
+  for (const stat of rawStats) {
+    const label = typeof stat?.label === 'string' ? stat.label.trim() : '';
+    if (!label) continue;
+    const rawValue: unknown = stat.value;
+    const isUnavailable =
+      rawValue === null ||
+      rawValue === undefined ||
+      rawValue === '' ||
+      rawValue === 'null' ||
+      rawValue === 'undefined' ||
+      rawValue === 'NaN' ||
+      (typeof rawValue === 'number' && !Number.isFinite(rawValue));
+    const value = isUnavailable ? null : String(rawValue).trim();
+    const status: MetricStatus = isUnavailable
+      ? (stat.status === 'uncomputed' ? 'uncomputed' : 'unavailable')
+      : (stat.status ?? 'measured');
+    const key = `${label.toLowerCase()}::${value ?? status}`;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    result.push({
+      label,
+      value,
+      status,
+      ...(stat.trend ? { trend: stat.trend } : {}),
+      ...(stat.change ? { change: stat.change } : {}),
+    });
+  }
+  return result;
+}
 
 export async function buildEntityPage(services: Services, slug: string): Promise<EntityPageViewModel | null> {
   const entity = await services.entities.getEntityBySlug(slug);
@@ -17,13 +91,7 @@ export async function buildEntityPage(services: Services, slug: string): Promise
   const storyDates = stories.map(s => s.publishedAt).filter(Boolean).sort().reverse();
   const authenticLastMentioned = storyDates[0] || '';
 
-  // The pipeline attaches signals. If missing, provide an authentic fallback.
-  const signals = (entity as any).signals || {
-    lastMentioned: authenticLastMentioned,
-    mentionVelocity: 0,
-    coverageTrend: 'flat',
-    rank: 0,
-  };
+  const signals = resolveEntitySignals(entity, authenticLastMentioned);
 
   return {
     entity,
@@ -89,15 +157,10 @@ export async function buildEntityTerminalViewModel(services: Services, slug: str
   }).filter(Boolean) as import('@/types/canonical').ResolvedRelationship[];
 
   // Signals & Stats
-  const signals = (entity as any).signals || {
-    lastMentioned: authenticLastMentioned,
-    mentionVelocity: Math.min(stories.length * 2, 100),
-    coverageTrend: stories.length > 20 ? 'up' : 'flat',
-    rank: 1,
-  };
+  const signals = resolveEntitySignals(entity, authenticLastMentioned);
 
   const claims = entity.claims || [];
-  const statistics = entity.statistics || [];
+  const statistics = deduplicateStatistics(entity.statistics);
   const timeline = entity.timeline || [];
 
   // Query seed library for related chapters
@@ -148,14 +211,28 @@ export async function buildEntityTerminalViewModel(services: Services, slug: str
   });
   const sourceCount = sourceSet.size;
 
-  // Derive confidence authentically from claims confidence and evidenceScore
-  const claimConfidences = claims.map(c => c.confidence).filter((c): c is number => typeof c === 'number');
+  // Derive confidence authentically from claims confidence and evidenceScore without coercing missing values
+  const rawEvidenceScore =
+    typeof entity.evidenceScore === 'number' && Number.isFinite(entity.evidenceScore)
+      ? entity.evidenceScore
+      : null;
+  const claimConfidences = claims.map(c => c.confidence).filter((c): c is number => typeof c === 'number' && Number.isFinite(c));
   const avgClaimConf = claimConfidences.length > 0
     ? Math.round((claimConfidences.reduce((a, b) => a + b, 0) / claimConfidences.length) * 100)
-    : 0;
-  const derivedConfidence = entity.evidenceScore
-    ? Math.round(avgClaimConf > 0 ? (entity.evidenceScore + avgClaimConf) / 2 : entity.evidenceScore)
-    : (avgClaimConf || 0);
+    : null;
+
+  let derivedConfidence: number | null = null;
+  let confidenceStatus: MetricStatus = 'uncomputed';
+  if (rawEvidenceScore !== null && avgClaimConf !== null) {
+    derivedConfidence = Math.round((rawEvidenceScore + avgClaimConf) / 2);
+    confidenceStatus = 'measured';
+  } else if (rawEvidenceScore !== null) {
+    derivedConfidence = rawEvidenceScore;
+    confidenceStatus = 'measured';
+  } else if (avgClaimConf !== null) {
+    derivedConfidence = avgClaimConf;
+    confidenceStatus = 'measured';
+  }
 
   return {
     id: entity.id,
@@ -176,15 +253,16 @@ export async function buildEntityTerminalViewModel(services: Services, slug: str
     claims,
     relationships,
     
-    evidenceScore: entity.evidenceScore || 0,
+    evidenceScore: rawEvidenceScore,
     health: {
       confidence: derivedConfidence,
+      confidenceStatus,
       evidenceCount: stories.length,
       sourceCount: sourceCount,
       relationshipCount: relationships.length,
       mediaCount: resolvedAssets.length,
       claimCount: claims.length,
-      coverageTrend: signals.coverageTrend
+      coverageTrend: signals.coverageTrend ?? 'uncomputed'
     },
     
     relatedStories: stories,

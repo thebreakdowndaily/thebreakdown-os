@@ -111,7 +111,7 @@ function TerminalRelatedContent({ viewModel }: { viewModel: EntityTerminalExtend
 
 export default function EntityTerminal({ viewModel }: EntityTerminalProps) {
   return (
-    <div className="flex-1 w-full bg-[#0a0a0a]" role="main">
+    <div className="flex-1 w-full bg-[#0a0a0a]">
       <TerminalHeader viewModel={viewModel} />
 
       <div className="max-w-[1600px] mx-auto px-4 sm:px-6 lg:px-8 py-8">

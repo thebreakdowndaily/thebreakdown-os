@@ -81,7 +81,7 @@ function VolumeCard({ volume, collectionSlug }: { volume: Volume; collectionSlug
 
 export function KnowledgeLibraryIndex({ libraries }: { libraries: KnowledgeLibrary[] }) {
   return (
-    <main className="min-h-screen bg-neutral-950 text-white font-sans selection:bg-emerald-500/30 pb-24">
+    <div className="min-h-screen bg-neutral-950 text-white font-sans selection:bg-emerald-500/30 pb-24">
       {/* Top Orientation Rail */}
       <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pt-6">
         <SpatialNarrativeBreadcrumb
@@ -162,6 +162,6 @@ export function KnowledgeLibraryIndex({ libraries }: { libraries: KnowledgeLibra
           </div>
         ))}
       </div>
-    </main>
+    </div>
   );
 }

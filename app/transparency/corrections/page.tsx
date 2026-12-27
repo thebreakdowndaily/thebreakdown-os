@@ -24,7 +24,7 @@ export default async function CorrectionsPage() {
   const corrections = await listPublishedCorrections();
 
   return (
-    <main className="min-h-screen bg-surface-primary text-text-primary">
+    <div className="min-h-screen bg-surface-primary text-text-primary">
       {/* Header */}
       <section className="border-b border-border bg-surface-secondary/40 py-16 px-6 lg:px-8">
         <div className="max-w-4xl mx-auto">
@@ -128,6 +128,6 @@ export default async function CorrectionsPage() {
           )}
         </div>
       </section>
-    </main>
+    </div>
   );
 }

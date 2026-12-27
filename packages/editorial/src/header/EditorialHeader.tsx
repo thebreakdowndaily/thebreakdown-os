@@ -8,9 +8,10 @@ import SkipLink from '../accessibility/SkipLink';
 
 interface EditorialHeaderProps {
   breadcrumbItems: BreadcrumbItem[];
+  standalone?: boolean;
 }
 
-export default function EditorialHeader({ breadcrumbItems }: EditorialHeaderProps) {
+export default function EditorialHeader({ breadcrumbItems, standalone = false }: EditorialHeaderProps) {
   const [paletteOpen, setPaletteOpen] = useState(false);
 
   useEffect(() => {
@@ -26,11 +27,16 @@ export default function EditorialHeader({ breadcrumbItems }: EditorialHeaderProp
     };
   }, []);
 
+  const ContainerTag = standalone ? 'header' : 'div';
+
   return (
     <>
-      <header className="sticky top-0 z-[100] w-full bg-[#0A0A0A] border-b border-[#2A2A2A] px-4 py-1.5" role="banner">
-        {/* Skip link for accessibility */}
-        <SkipLink />
+      <ContainerTag
+        className="sticky top-0 z-[40] w-full bg-[#0A0A0A] border-b border-[#2A2A2A] px-4 py-1.5"
+        {...(standalone ? { role: 'banner' } : {})}
+      >
+        {/* Skip link only when rendered as a standalone banner outside root Navigation */}
+        {standalone && <SkipLink />}
 
         <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
           {/* Brand & Breadcrumbs */}
@@ -57,7 +63,7 @@ export default function EditorialHeader({ breadcrumbItems }: EditorialHeaderProp
             </button>
           </div>
         </div>
-      </header>
+      </ContainerTag>
 
       <CommandPalette isOpen={paletteOpen} onClose={() => { setPaletteOpen(false); }} />
     </>

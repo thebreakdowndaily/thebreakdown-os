@@ -282,11 +282,16 @@ export function apiEntityToCanonical(e: APIEntity): Entity {
   const entity = {
     ...e as unknown as Entity,
     aliases: e.aliases || [],
-    evidenceScore: e.evidenceScore || 85,
+    evidenceScore: typeof e.evidenceScore === 'number' && Number.isFinite(e.evidenceScore) ? e.evidenceScore : null,
     relatedEntityIds: (e.relatedEntities || []).map((re) => re.id),
     relatedStoryIds: (e.relatedStories || []).map((rs) => rs.slug),
     relatedTopicIds: (e.relatedTopics || []).map((rt) => rt.id),
-    statistics: Object.entries(e.statistics || {}).map(([label, value]) => ({ label, value: String(value) })),
+    statistics: Object.entries(e.statistics || {}).map(([label, value]) => {
+      if (value === null || value === undefined || value === '') {
+        return { label, value: null, status: 'unavailable' as const };
+      }
+      return { label, value: String(value), status: 'measured' as const };
+    }),
     createdAt: e.updatedAt,
     repo: undefined,
     _raw: e as unknown as Record<string, unknown>,

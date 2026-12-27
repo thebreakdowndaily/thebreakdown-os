@@ -11,9 +11,10 @@ interface MobileStoryContextProps {
 export function MobileStoryContext({ timeline, keyNumbers }: MobileStoryContextProps) {
   const [isOpen, setIsOpen] = useState(false);
   const triggerRef = useRef<HTMLButtonElement>(null);
+  const panelRef = useRef<HTMLDivElement>(null);
   const closeRef = useRef<HTMLButtonElement>(null);
-  const hasTimeline = timeline && timeline.events.length > 0;
-  const hasKeyNumbers = keyNumbers && keyNumbers.length > 0;
+  const hasTimeline = Boolean(timeline && timeline.events.length > 0);
+  const hasKeyNumbers = Boolean(keyNumbers && keyNumbers.length > 0);
 
   const close = useCallback(() => {
     setIsOpen(false);
@@ -24,19 +25,46 @@ export function MobileStoryContext({ timeline, keyNumbers }: MobileStoryContextP
   useEffect(() => {
     if (!isOpen) return;
 
+    const previousOverflow = document.body.style.overflow;
+    document.body.style.overflow = 'hidden';
+
     const handleKeyDown = (e: KeyboardEvent) => {
       if (e.key === 'Escape') {
+        e.preventDefault();
         close();
+        return;
+      }
+
+      if (e.key === 'Tab' && panelRef.current) {
+        const focusable = Array.from(
+          panelRef.current.querySelectorAll<HTMLElement>(
+            'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
+          )
+        );
+        if (focusable.length === 0) {
+          e.preventDefault();
+          return;
+        }
+        const first = focusable[0];
+        const last = focusable[focusable.length - 1];
+        if (e.shiftKey && (document.activeElement === first || document.activeElement === panelRef.current)) {
+          e.preventDefault();
+          last.focus();
+        } else if (!e.shiftKey && document.activeElement === last) {
+          e.preventDefault();
+          first.focus();
+        }
       }
     };
 
     window.addEventListener('keydown', handleKeyDown);
 
-    // Move focus into the panel on open
+    // Move focus into the dialog on open
     closeRef.current?.focus();
 
     return () => {
       window.removeEventListener('keydown', handleKeyDown);
+      document.body.style.overflow = previousOverflow;
     };
   }, [isOpen, close]);
 
@@ -44,23 +72,35 @@ export function MobileStoryContext({ timeline, keyNumbers }: MobileStoryContextP
     return null;
   }
 
+  const contextSummaryParts: string[] = [];
+  if (hasKeyNumbers && keyNumbers) {
+    contextSummaryParts.push(`${keyNumbers.length} key ${keyNumbers.length === 1 ? 'number' : 'numbers'}`);
+  }
+  if (hasTimeline && timeline) {
+    contextSummaryParts.push(`${timeline.events.length} ${timeline.events.length === 1 ? 'event' : 'events'}`);
+  }
+
   return (
-    <div className="lg:hidden block">
-      {/* Sticky Context Pill */}
-      <div className="fixed bottom-6 left-1/2 -translate-x-1/2 z-[100]">
-        <button
-          ref={triggerRef}
-          onClick={() => setIsOpen(true)}
-          aria-expanded={isOpen}
-          aria-controls="mobile-context-panel"
-          className="flex items-center gap-2 bg-emerald-700 hover:bg-emerald-800 backdrop-blur-md text-white px-5 py-2.5 rounded-full shadow-xl shadow-black/50 border border-emerald-400/30 transition-all focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 font-medium text-sm"
-        >
-          <svg className="w-4 h-4" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
+    <div className="lg:hidden my-4">
+      {/* In-flow Mobile Context Trigger */}
+      <button
+        ref={triggerRef}
+        type="button"
+        onClick={() => setIsOpen(true)}
+        aria-expanded={isOpen}
+        aria-controls="mobile-context-panel"
+        className="w-full flex items-center justify-between gap-3 px-4 py-3 rounded-xl bg-neutral-900/70 hover:bg-neutral-900 border border-neutral-800 hover:border-emerald-500/40 text-left transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+      >
+        <span className="flex items-center gap-2 text-xs font-mono uppercase tracking-wider font-bold text-emerald-400">
+          <svg className="w-4 h-4 shrink-0" fill="none" viewBox="0 0 24 24" stroke="currentColor" aria-hidden="true">
             <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M13 16h-1v-4h-1m1-4h-1m1-4h.01M21 12a9 9 0 11-18 0 9 9 0 0118 0z" />
           </svg>
           Context &amp; Timeline
-        </button>
-      </div>
+        </span>
+        <span className="text-xs font-mono text-neutral-400">
+          {contextSummaryParts.join(' · ')}
+        </span>
+      </button>
 
       {/* Overlay & Bottom Sheet */}
       {isOpen && (
@@ -74,17 +114,22 @@ export function MobileStoryContext({ timeline, keyNumbers }: MobileStoryContextP
 
           {/* Panel */}
           <div
+            ref={panelRef}
             id="mobile-context-panel"
             role="dialog"
-            aria-label="Story Context and Timeline"
+            aria-labelledby="mobile-context-dialog-title"
             aria-modal="true"
-            className="relative w-full max-h-[85vh] bg-slate-900 border-t border-slate-700/80 rounded-t-3xl shadow-2xl flex flex-col motion-safe:animate-slide-up motion-reduce:transform-none"
+            tabIndex={-1}
+            className="relative w-full max-h-[85vh] bg-slate-900 border-t border-slate-700/80 rounded-t-3xl shadow-2xl flex flex-col motion-safe:animate-slide-up motion-reduce:transform-none focus:outline-none"
           >
             {/* Header */}
             <div className="flex items-center justify-between px-6 py-4 border-b border-slate-800">
-              <h2 className="text-base font-bold text-white font-mono uppercase tracking-wider">Context &amp; Timeline</h2>
+              <h2 id="mobile-context-dialog-title" className="text-base font-bold text-white font-mono uppercase tracking-wider">
+                Context &amp; Timeline
+              </h2>
               <button
                 ref={closeRef}
+                type="button"
                 onClick={close}
                 aria-label="Close panel"
                 className="p-2 -mr-2 text-slate-400 hover:text-white transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 rounded-lg"
