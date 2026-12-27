@@ -13,6 +13,7 @@ A skill is a discrete, composable capability that one or more agents can invoke.
 | Skill ID | Description | Used By | Status |
 |----------|-------------|---------|--------|
 | gravitas | Reliability workflow for scoped reconnaissance, adaptive planning, verification, recovery, and evidence-backed completion. | Gemini / Google Antigravity / compatible Agent Skills hosts | pilot |
+| website-improvement | Evidence-backed website audits, planning, and one-task-at-a-time implementation/review for TheBreakdown.in. | Google Antigravity / compatible Agent Skills hosts | configured |
 | instagram-brand-voice | Apply The Breakdown's evidence-led, accessible brand voice. | Instagram editorial workflow | draft |
 | instagram-source-research | Build a claim-level source ledger and verified social angles. | Instagram editorial workflow | draft |
 | instagram-caption | Write and check searchable, platform-native Instagram captions. | Instagram editorial workflow | draft |
@@ -26,7 +27,7 @@ A skill is a discrete, composable capability that one or more agents can invoke.
 | ponytail | Lazy senior dev mode: smallest complete change, reuse existing patterns, no speculative code. | Coding agents / Antigravity | active |
 | ponytail-review | Quality review of a diff: correctness, safety, load scaling, tests, speed, and lean diff. | Code review / Antigravity | active |
 | ponytail-audit | Repository-wide quality audit: bugs, security risks, load scaling, missing tests, and bloat. | Codebase audit / Antigravity | active |
-| ponytail-debt | Harvest and track `shortcut:` and `ponytail:` comments into a debt ledger. | Technical debt tracking / Antigravity | active |
+| ponytail-debt | Harvest and track shortcut: and ponytail: comments into a debt ledger. | Technical debt tracking / Antigravity | active |
 | ponytail-gain | Display measured agentic benchmark impact scoreboard. | Antigravity / Benchmarks | active |
 | ponytail-help | Reference card for Ponytail levels, skills, and command triggers. | Antigravity / Documentation | active |
 | workforce-orchestration | Coordinate cross-functional newsroom, audience, business, membership, partnerships and platform agents with human approval gates. | Antigravity / compatible agent hosts | configured |
@@ -35,22 +36,12 @@ A skill is a discrete, composable capability that one or more agents can invoke.
 
 ## Template
 
-```yaml
+YAML template:
 id: skill-slug
 name: Human-Readable Name
-description: >
-  What this skill does in one or two sentences.
-inputs:
-  - name: param_name
-    type: string | number | object | array
-    required: true
-    description: what this param is
-outputs:
-  - name: result_name
-    type: string | object
-    description: what is returned
-implementation: path/to/implementation or inline description
-agents:
-  - agent-slug
+description: What this skill does in one or two sentences.
+inputs: required task parameters
+outputs: returned artifacts
+implementation: path/to/implementation
+agents: list of agent-slugs
 status: draft | active | deprecated
-```
