@@ -10,6 +10,7 @@ import {
 } from './lib/infrastructure/cache-policy';
 import { intelModuleFromPath } from './features/auth/intel-auth';
 import { normalizeIntelRole, canAccessIntelModule } from './features/auth/roles';
+import { workspaceSurfaceFromPath, canAccessWorkspace } from './features/auth/workspace-auth';
 import { isValidCronRequest } from './lib/security/cron-auth';
 
 const PUBLIC_API_PATHS = [
@@ -204,7 +205,8 @@ export async function middleware(request: NextRequest) {
       }
 
       const intelModule = intelModuleFromPath(pathname);
-      if (intelModule) {
+      const workspaceSurface = workspaceSurfaceFromPath(pathname);
+      if (intelModule || workspaceSurface) {
         // Mirror the principal resolver: database roles/status are authoritative when
         // present, app_metadata is only a server-controlled fallback, and user_metadata
         // is never trusted for privileges.
@@ -245,7 +247,10 @@ export async function middleware(request: NextRequest) {
               ? appMetadata.role
               : null;
         const role = normalizeIntelRole(authoritativeRole);
-        if (!canAccessIntelModule(role, intelModule)) {
+        if (
+          (intelModule && !canAccessIntelModule(role, intelModule)) ||
+          (workspaceSurface && !canAccessWorkspace(role, workspaceSurface))
+        ) {
           return new NextResponse('Forbidden', {
             status: 403,
             headers: {

@@ -3,12 +3,18 @@ import { redirect } from 'next/navigation';
 import CMSShell from '@/components/cms/CMSShell';
 import StoryEditorWrapper from './StoryEditorWrapper';
 import type { CMSStory } from '@/utils/cms-data';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
 
 export const dynamic = 'force-dynamic';
 
 export default async function StoryEditorPage({ params }: { params: Promise<{ id: string }> }) {
   const resolvedParams = await params;
   const { id } = resolvedParams;
+
+  const access = await authorizeWorkspace('cms', `/cms/story/${id}`);
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="cms" />;
+  }
 
   const services = await bootstrapServices();
   const story = await services.stories.getStory(id);

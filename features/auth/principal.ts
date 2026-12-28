@@ -123,7 +123,22 @@ export async function getCurrentPrincipal(): Promise<Principal | null> {
       };
     }
 
-    // 2. Fallback to server-verified app_metadata claim (convenience cache)
+    // 2. Fallback to server-verified app_metadata claim (convenience cache).
+    // Revocation invariant:
+    // - Required soft-revocation method:
+    //     UPDATE public.user_roles SET status = 'revoked' (or 'suspended').
+    //   Keeping a non-active row denies access on the next authorization evaluation that
+    //   observes the non-active database role status (including getCurrentPrincipal(),
+    //   middleware.ts intel/workspace checks, and SQL current_app_role()), even for
+    //   already-issued JWTs. It does not cancel in-flight requests or operations, and
+    //   paths that do not query public.user_roles on an operation will not observe it.
+    // - PROHIBITED for immediate revocation: hard deletion of an active public.user_roles
+    //   row (DELETE). Removing the row makes dbRole null so database-backed checks fall
+    //   back to app_metadata.role. Even if app_metadata is cleared and sessions are
+    //   revoked in Auth, already-issued, unexpired JWT access tokens carry stale claims
+    //   until token expiry (residual token-expiry risk) on stateless getClaims()/auth.jwt()
+    //   checks. Do not treat metadata clearing or session revocation alone as immediate
+    //   JWT invalidation.
     return resolvePrincipalFromUser(user);
   } catch {
     return null;

@@ -37,6 +37,11 @@ const path = require('path');
  * Governing document: AGENTS.md — Testing (npm run lint / typecheck / build).
  */
 module.exports = {
+  oxc: {
+    jsx: {
+      runtime: 'automatic',
+    },
+  },
   test: {
     globals: true,
     environment: 'node',
@@ -204,6 +209,7 @@ module.exports = {
       'tests/newsroom/agent-handoffs.test.ts',
       'tests/supabase-egress-optimization.test.ts',
       'tests/egress-reduction-entities-api.test.ts',
+      'tests/security/staging-auth-consistency.test.ts',
     ],
 
     exclude: ['node_modules/**', 'tests/e2e/**'],

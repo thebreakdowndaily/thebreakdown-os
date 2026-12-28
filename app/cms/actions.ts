@@ -6,12 +6,21 @@ import type { CMSStory } from '@/utils/cms-data';
 import type { Story, StoryBlock } from '@/types/canonical';
 import { getCurrentPrincipal } from '@/features/auth/principal';
 import { can } from '@/features/auth/policy';
+import { decideWorkspaceAccess } from '@/features/auth/workspace-auth';
 import { evaluatePublicationContract, evaluatePublicationContractAsync, executePostPublicationEffects } from '@/lib/editorial/canonical-publication';
 
 export async function saveStoryAction(cmsStory: CMSStory) {
   const principal = await getCurrentPrincipal();
   if (!principal) {
     return { success: false, error: 'Unauthorized: Authentication required to edit stories.' };
+  }
+
+  const workspaceAccess = decideWorkspaceAccess(principal, 'cms');
+  if (!workspaceAccess.allowed) {
+    return {
+      success: false,
+      error: `Forbidden: Principal with role '${principal.role}' cannot modify CMS stories.`,
+    };
   }
 
   const services = await bootstrapServices();
