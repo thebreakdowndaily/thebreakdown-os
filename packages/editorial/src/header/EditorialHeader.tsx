@@ -50,7 +50,7 @@ export default function EditorialHeader({ breadcrumbItems }: EditorialHeaderProp
             <button
               onClick={() => { setPaletteOpen(true); }}
               className="flex items-center gap-2 px-2.5 py-1 text-[0.7rem] font-mono text-[#A1A1AA] hover:text-[#F5F5F5] hover:bg-[#1A1A1A] border border-[#2A2A2A] rounded-sm transition-colors focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-[#D4A843]"
-              aria-label="Open command palette (press ⌘K)"
+              aria-label="Search / Actions — Open command palette (press ⌘K)"
             >
               <span>Search / Actions</span>
               <kbd className="text-[9px] text-[#737373] bg-[#0A0A0A] border border-[#2A2A2A] px-1 rounded-sm">⌘K</kbd>

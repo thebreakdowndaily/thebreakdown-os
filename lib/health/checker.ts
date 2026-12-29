@@ -46,7 +46,7 @@ export interface SubsystemStatus {
 }
 
 const KNOWN_PROD_SUPABASE_REF = 'mskyhaunnlwtwvsqcmav';
-const KNOWN_STAGING_SUPABASE_REF = 'lvfovvidtowadmnggzzf';
+const KNOWN_STAGING_SUPABASE_REFS = ['dsqlehdkyzfscrhfzfjv', 'lvfovvidtowadmnggzzf'] as const;
 
 export function isProdSupabaseHost(url?: string): boolean {
   if (!url) return false;
@@ -55,7 +55,11 @@ export function isProdSupabaseHost(url?: string): boolean {
 
 export function isStagingSupabaseHost(url?: string): boolean {
   if (!url) return false;
-  return url.includes(KNOWN_STAGING_SUPABASE_REF) || url.includes('staging') || url.includes(`db.${KNOWN_STAGING_SUPABASE_REF}.supabase.co`);
+  return (
+    KNOWN_STAGING_SUPABASE_REFS.some(
+      (ref) => url.includes(ref) || url.includes(`db.${ref}.supabase.co`)
+    ) || url.includes('staging')
+  );
 }
 
 export function isProductionHost(host?: string): boolean {

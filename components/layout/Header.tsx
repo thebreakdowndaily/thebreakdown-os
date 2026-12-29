@@ -92,7 +92,6 @@ const Header: React.FC<HeaderProps> = ({ transparent = false }) => {
           {/* Logo */}
 <Link
   href="/"
-  aria-label="The Breakdown — Home"
   style={{
     display: "flex",
     alignItems: "center",
@@ -103,7 +102,7 @@ const Header: React.FC<HeaderProps> = ({ transparent = false }) => {
 >
   <Image
     src="/b-mark.jpg"
-    alt="The Breakdown"
+    alt=""
     width={24}
     height={24}
     style={{
@@ -123,7 +122,7 @@ const Header: React.FC<HeaderProps> = ({ transparent = false }) => {
         lineHeight: 1.1,
       }}
     >
-      The Breakdown
+      The Breakdown{' '}
     </span>
 
     <span
@@ -135,6 +134,7 @@ const Header: React.FC<HeaderProps> = ({ transparent = false }) => {
     >
       India Explained
     </span>
+    <span className="sr-only"> — Home</span>
   </div>
   </Link>
           {/* Desktop nav */}

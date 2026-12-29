@@ -26,12 +26,12 @@ export function CitationExporter({ storySlug, storyTitle }: CitationExporterProp
     <button
       type="button"
       onClick={handleCopy}
-      aria-label="Copy citation to clipboard"
       className="inline-flex items-center gap-2 px-4 py-2 rounded-lg border border-neutral-700 text-sm font-medium text-neutral-300 hover:border-emerald-500/40 hover:text-emerald-400 transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
       title="Copy standard citation"
     >
       <span aria-hidden="true">{copied ? '✓' : '❝'}</span>
       {copied ? 'Citation Copied' : 'Cite'}
+      <span className="sr-only">{copied ? ' to clipboard' : ' — copy standard citation to clipboard'}</span>
     </button>
   );
 }
