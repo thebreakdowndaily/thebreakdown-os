@@ -4,13 +4,22 @@ import { bootstrapServices } from '@/lib/bootstrap';
 import { buildOperationsProjection } from '@/lib/operations/platform-observability';
 import PlatformOperationsDashboard from '@/components/operations/PlatformOperationsDashboard';
 import Breadcrumbs from '@/components/ui/Breadcrumbs';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Platform Operations — The Breakdown Knowledge Platform',
   description: 'Read-only observability dashboard for platform health, publication quality, search performance, accessibility compliance, and operational reliability.',
+  robots: { index: false, follow: false },
 };
 
 export default async function OperationsPage() {
+  const access = await authorizeWorkspace('operations', '/operations');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="operations" />;
+  }
+
   const services = bootstrapServices();
   const projection = await buildOperationsProjection(services);
 

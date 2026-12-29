@@ -10,6 +10,7 @@ import {
 export interface IntelSessionLike {
   user: {
     role?: string | null;
+    status?: string | null;
   };
 }
 
@@ -37,6 +38,9 @@ export async function guardIntel(
   const session = await loadSession();
   if (!session) {
     return { authorized: false, reason: 'unauthenticated', roleLabel: 'Guest' };
+  }
+  if (session.user.status && session.user.status !== 'active') {
+    return { authorized: false, reason: 'forbidden', role: 'guest', roleLabel: intelRoleLabel('guest') };
   }
   const decision = decideIntelAccess(module, session.user.role);
   if (decision.status === 'denied') {

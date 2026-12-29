@@ -1,12 +1,16 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
 import { getServices } from '@/services/registry';
+import { requireApiPermission } from '@/features/auth/require-role';
 import { KnowledgeStoryPipeline } from '@/services/stories/pipeline';
 import { VisualIntelligenceBuilder } from '@/services/stories/pipeline/visuals';
 import { bootstrapServices } from '@/lib/bootstrap';
 import { rateLimiter } from '@/features/rate-limiting/limiter';
 import { REMEDIATED_STORIES_MAP } from '@/lib/editorial/drafts/remediated-stories';
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  const auth = await requireApiPermission('story.update', req);
+  if ('response' in auth) return auth.response;
+
   const clientIp = req.headers.get('x-forwarded-for')?.split(',')[0]?.trim() || 'unknown';
 
   const rate = await rateLimiter.checkLimit({

@@ -10,6 +10,7 @@ import {
 } from './lib/infrastructure/cache-policy';
 import { intelModuleFromPath } from './features/auth/intel-auth';
 import { normalizeIntelRole, canAccessIntelModule } from './features/auth/roles';
+import { workspaceSurfaceFromPath, canAccessWorkspace } from './features/auth/workspace-auth';
 import { isValidCronRequest } from './lib/security/cron-auth';
 
 const PUBLIC_API_PATHS = [
@@ -39,6 +40,8 @@ const AUTHENTICATED_PAGES = [
   '/settings',
   '/editor',
   '/newsroom',
+  '/radar',
+  '/preview',
   '/intel',
 ];
 
@@ -52,7 +55,9 @@ function loginRedirect(request: NextRequest, pathname: string) {
   const loginUrl = new URL('/login', request.url);
   // Preserve pathname only; do not accept a caller-supplied absolute redirect URL.
   loginUrl.searchParams.set('redirect', pathname);
-  return NextResponse.redirect(loginUrl);
+  const res = NextResponse.redirect(loginUrl);
+  Object.entries(AUTHENTICATED_HEADER_POLICY).forEach(([k, v]) => res.headers.set(k, v));
+  return res;
 }
 
 export async function middleware(request: NextRequest) {
@@ -204,7 +209,8 @@ export async function middleware(request: NextRequest) {
       }
 
       const intelModule = intelModuleFromPath(pathname);
-      if (intelModule) {
+      const workspaceSurface = workspaceSurfaceFromPath(pathname);
+      if (intelModule || workspaceSurface) {
         // Mirror the principal resolver: database roles/status are authoritative when
         // present, app_metadata is only a server-controlled fallback, and user_metadata
         // is never trusted for privileges.
@@ -245,7 +251,10 @@ export async function middleware(request: NextRequest) {
               ? appMetadata.role
               : null;
         const role = normalizeIntelRole(authoritativeRole);
-        if (!canAccessIntelModule(role, intelModule)) {
+        if (
+          (intelModule && !canAccessIntelModule(role, intelModule)) ||
+          (workspaceSurface && !canAccessWorkspace(role, workspaceSurface))
+        ) {
           return new NextResponse('Forbidden', {
             status: 403,
             headers: {
@@ -294,6 +303,8 @@ export const config = {
     '/settings/:path*',
     '/editor/:path*',
     '/newsroom/:path*',
+    '/radar/:path*',
+    '/preview/:path*',
     '/intel/:path*',
     '/reader/:path*',
     '/problems/:path*',

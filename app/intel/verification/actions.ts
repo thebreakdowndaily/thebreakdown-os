@@ -29,6 +29,9 @@ async function requireVerificationActor(): Promise<{ ok: true; actor: { id: stri
   if (!session) {
     return { ok: false, error: 'You must be signed in to update a verification case.' };
   }
+  if (session.user.status && session.user.status !== 'active') {
+    return { ok: false, error: 'Your account access has been suspended or revoked.' };
+  }
   const role = normalizeIntelRole(session.user.role);
   if (!canAccessIntelModule(role, 'verification')) {
     return { ok: false, error: `Access denied. The ${intelRoleLabel(role)} role cannot modify verification cases.` };

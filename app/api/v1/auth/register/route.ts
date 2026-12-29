@@ -1,10 +1,18 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { createServerClient } from '@supabase/ssr';
 import { cookies } from 'next/headers';
+import { validatePassword } from '@/features/auth/password';
 
 export async function POST(request: NextRequest) {
   try {
     const body = await request.json() as { name: string; email: string; password: string };
+    const passwordCheck = validatePassword(body?.password);
+    if (!passwordCheck.valid) {
+      return NextResponse.json(
+        { error: passwordCheck.error },
+        { status: 400 }
+      );
+    }
     const cookieStore = await cookies();
     const supabase = createServerClient(
       process.env.NEXT_PUBLIC_SUPABASE_URL!,

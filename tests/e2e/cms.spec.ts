@@ -78,11 +78,11 @@ test.describe('CMS Critical Journey', () => {
     });
 
     test('should NOT have admin capabilities', async ({ page }) => {
-      // Editor role should not see admin-only routes
+      // Editor role must be denied HTTP 403 on admin-only routes and never see Admin Panel content
       const response = await page.goto('/admin');
-      // Should redirect to login or show 403
-      const url = page.url();
-      expect(url).not.toContain('/admin');
+      expect(response?.status()).toBe(403);
+      await expect(page.getByRole('heading', { name: 'Admin Panel' })).toHaveCount(0);
+      await expect(page.locator('text=/Manage user accounts and roles/i')).toHaveCount(0);
     });
 
     test('should logout successfully', async ({ page }) => {

@@ -20,6 +20,9 @@ async function requireResearchActor(): Promise<{ ok: true; actor: { id: string; 
   if (!session) {
     return { ok: false, error: 'You must be signed in to manage research projects.' };
   }
+  if (session.user.status && session.user.status !== 'active') {
+    return { ok: false, error: 'Your account access has been suspended or revoked.' };
+  }
   const role = normalizeIntelRole(session.user.role);
   if (!canAccessIntelModule(role, 'research')) {
     return { ok: false, error: `Access denied. The ${intelRoleLabel(role)} role cannot manage research projects.` };

@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseFixRepository } from '@/services/repositories/supabase/fix';
 import type { Fix, APIResponse } from '@/types/canonical';
 import { syncFix, deleteFix } from '@/lib/data-sync';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 const repo = new SupabaseFixRepository();
 
@@ -24,6 +25,9 @@ export async function PUT(
   request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
+  const auth = await requireApiPermission('story.update', request);
+  if ('response' in auth) return auth.response;
+
   const { slug } = await context.params;
   const existing = await repo.getFixBySlug(slug);
 
@@ -40,9 +44,12 @@ export async function PUT(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ slug: string }> }
 ) {
+  const auth = await requireApiPermission('story.delete', request);
+  if ('response' in auth) return auth.response;
+
   const { slug } = await context.params;
   const fix = await repo.getFixBySlug(slug);
 

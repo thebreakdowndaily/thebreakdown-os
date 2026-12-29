@@ -2,6 +2,9 @@ import React from 'react';
 import { RouteBudgetEngine } from '@/lib/performance/route-budget-engine';
 import PerformanceControlPanel from '@/components/performance/PerformanceControlPanel';
 import { Metadata } from 'next';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Operational Telemetry & Performance Dashboard | The Breakdown OS',
@@ -12,7 +15,12 @@ export const metadata: Metadata = {
   },
 };
 
-export default function PerformancePage() {
+export default async function PerformancePage() {
+  const access = await authorizeWorkspace('performance', '/performance');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="performance" />;
+  }
+
   const report = RouteBudgetEngine.generateAuditReport();
 
   return (

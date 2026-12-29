@@ -6,6 +6,9 @@ import { ResearchSupportService } from '@/services/intelligence/research-support
 import { GoldStandardAuditService } from '@/services/editorial/gold-standard-audit.service';
 import { CHAPTER_1_PACKAGE } from '@/lib/editorial/chapter-1-data';
 import { CHAPTER_1_FIX } from '@/lib/editorial/chapter-1-data';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+
+export const dynamic = 'force-dynamic';
 
 export const metadata: Metadata = {
   title: 'Editorial Mission Control — The Breakdown Knowledge Platform',
@@ -13,6 +16,11 @@ export const metadata: Metadata = {
 };
 
 export default async function EditorialDashboardPage() {
+  const access = await authorizeWorkspace('editorial', '/editorial');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="editorial" />;
+  }
+
   const fixes = [CHAPTER_1_FIX];
 
   // 1. Project Real-Time Operational Intelligence

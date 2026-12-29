@@ -1,11 +1,15 @@
-import { NextResponse } from 'next/server';
+import { NextRequest, NextResponse } from 'next/server';
+import { requireApiPermission } from '@/features/auth/require-role';
 import { KnowledgeStoryPipeline } from '@/services/stories/pipeline';
 import { EntityBuilder } from '@/services/stories/pipeline/entities';
 import { VisualIntelligenceBuilder } from '@/services/stories/pipeline/visuals';
 import { TimelineBuilder } from '@/services/stories/pipeline/timeline';
 import { QualityBuilder } from '@/services/stories/pipeline/quality';
 
-export async function POST(req: Request) {
+export async function POST(req: NextRequest) {
+  const auth = await requireApiPermission('intel.editorial', req);
+  if ('response' in auth) return auth.response;
+
   try {
     const rawStory = await req.json();
 

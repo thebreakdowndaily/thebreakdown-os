@@ -3,6 +3,7 @@
 import { useState } from 'react';
 import { supabase } from '../auth-client';
 import { safeRedirectPath } from '../redirect';
+import { MIN_PASSWORD_LENGTH, validatePassword } from '../password';
 
 export function RegisterForm({ onSuccess, onLoginClick }: { onSuccess?: () => void; onLoginClick?: () => void }) {
   const [name, setName] = useState('');
@@ -15,6 +16,11 @@ export function RegisterForm({ onSuccess, onLoginClick }: { onSuccess?: () => vo
   const handleSubmit = async (e: React.SyntheticEvent) => {
     e.preventDefault();
     setError('');
+    const passwordCheck = validatePassword(password);
+    if (!passwordCheck.valid) {
+      setError(passwordCheck.error);
+      return;
+    }
     setLoading(true);
     const requested = new URLSearchParams(window.location.search).get('redirect');
     const callbackUrl = new URL('/auth/callback', window.location.origin);
@@ -76,8 +82,8 @@ export function RegisterForm({ onSuccess, onLoginClick }: { onSuccess?: () => vo
             value={password}
             onChange={(e) => { setPassword(e.target.value); }}
             required
-            minLength={6}
-            placeholder="At least 6 characters"
+            minLength={MIN_PASSWORD_LENGTH}
+            placeholder={`At least ${MIN_PASSWORD_LENGTH} characters`}
             style={{ width: '100%', padding: 'var(--spacing-2) var(--spacing-3)', background: 'var(--color-bg-secondary)', border: '1px solid var(--color-border-default)', borderRadius: 'var(--radius-md)', color: 'var(--color-text-primary)', fontSize: 'var(--text-sm)', outline: 'none' }}
           />
         </div>

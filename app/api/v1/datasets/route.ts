@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServices } from '@/services/registry';
 import type { Dataset, APIResponse, APIListParams } from '@/types/canonical';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 export async function GET(request: NextRequest) {
   const { searchParams } = new URL(request.url);
@@ -17,6 +18,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireApiPermission('story.create', request);
+  if ('response' in auth) return auth.response;
+
   const services = getServices();
   const body = (await request.json()) as Partial<Dataset>;
 

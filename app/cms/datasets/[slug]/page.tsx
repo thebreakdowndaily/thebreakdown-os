@@ -1,9 +1,17 @@
 import { bootstrapServices } from '@/lib/bootstrap';
 import { DatasetEditor } from '@/features/cms/components/DatasetEditor';
 import type { Dataset } from '@/types/canonical';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+
+export const dynamic = 'force-dynamic';
 
 export default async function CmsDatasetEditPage({ params }: { params: Promise<{ slug: string }> }) {
   const { slug } = await params;
+  const access = await authorizeWorkspace('cms', `/cms/datasets/${slug}`);
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="cms" />;
+  }
+
   const services = bootstrapServices();
   const dataset = slug === 'new' ? null : (await services.datasets.getDatasetBySlug(slug)) as Dataset | null;
   return (

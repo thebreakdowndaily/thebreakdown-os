@@ -15,13 +15,15 @@ export interface Principal {
   permissions?: AppPermission[];
 }
 
+export type DatabaseRoleLookupResult =
+  | { ok: true; record: { role: IntelRole; status: 'active' | 'suspended'; organizationId: string | null } | null }
+  | { ok: false };
+
 /**
- * Queries the authoritative PostgreSQL user_roles table for server-side role assignment.
- * Returns null if database is unavailable or no record exists yet.
+ * Queries the authoritative PostgreSQL user_roles table for server-side role assignment,
+ * explicitly distinguishing an unavailable/failing lookup from a missing role row.
  */
-export async function fetchUserRoleFromDatabase(
-  userId: string
-): Promise<{ role: IntelRole; status: 'active' | 'suspended'; organizationId: string | null } | null> {
+export async function fetchUserRoleLookup(userId: string): Promise<DatabaseRoleLookupResult> {
   try {
     const supabase = await getSupabaseAuth();
     const { data, error } = await supabase
@@ -30,8 +32,11 @@ export async function fetchUserRoleFromDatabase(
       .eq('user_id', userId)
       .maybeSingle();
 
-    if (error || !data) {
-      return null;
+    if (error) {
+      return { ok: false };
+    }
+    if (!data) {
+      return { ok: true, record: null };
     }
 
     const row = data as { role?: string; status?: string; organization_id?: string | null };
@@ -39,13 +44,27 @@ export async function fetchUserRoleFromDatabase(
     const status = row.status === 'active' ? 'active' : 'suspended';
     const organizationId = typeof row.organization_id === 'string' ? row.organization_id : null;
     return {
-      role,
-      status,
-      organizationId,
+      ok: true,
+      record: {
+        role,
+        status,
+        organizationId,
+      },
     };
   } catch {
-    return null;
+    return { ok: false };
   }
+}
+
+/**
+ * Queries the authoritative PostgreSQL user_roles table for server-side role assignment.
+ * Returns null if database is unavailable or no record exists yet.
+ */
+export async function fetchUserRoleFromDatabase(
+  userId: string
+): Promise<{ role: IntelRole; status: 'active' | 'suspended'; organizationId: string | null } | null> {
+  const res = await fetchUserRoleLookup(userId);
+  return res.ok ? res.record : null;
 }
 
 /**
@@ -106,7 +125,22 @@ export async function getCurrentPrincipal(): Promise<Principal | null> {
     }
 
     // 1. Authoritative database lookup
-    const dbRole = await fetchUserRoleFromDatabase(user.id);
+    const dbLookup = await fetchUserRoleLookup(user.id);
+    if (!dbLookup.ok) {
+      // Fail closed if authoritative role/status lookup fails so revoked/suspended
+      // accounts never regain privileges via cached app_metadata claims.
+      return {
+        userId: user.id,
+        email: user.email ?? '',
+        name: (user.user_metadata?.name as string | undefined) || user.email?.split('@')[0] || 'User',
+        role: 'guest',
+        isSuperAdmin: false,
+        status: 'suspended',
+        organizationId: null,
+      };
+    }
+
+    const dbRole = dbLookup.record;
     if (dbRole) {
       const isSuperAdmin = isDatabaseRoleSuperAdmin(dbRole.role);
       const isBanned = Boolean(user.banned_until && new Date(user.banned_until) > new Date());
@@ -123,7 +157,22 @@ export async function getCurrentPrincipal(): Promise<Principal | null> {
       };
     }
 
-    // 2. Fallback to server-verified app_metadata claim (convenience cache)
+    // 2. Fallback to server-verified app_metadata claim (convenience cache).
+    // Revocation invariant:
+    // - Required soft-revocation method:
+    //     UPDATE public.user_roles SET status = 'revoked' (or 'suspended').
+    //   Keeping a non-active row denies access on the next authorization evaluation that
+    //   observes the non-active database role status (including getCurrentPrincipal(),
+    //   middleware.ts intel/workspace checks, and SQL current_app_role()), even for
+    //   already-issued JWTs. It does not cancel in-flight requests or operations, and
+    //   paths that do not query public.user_roles on an operation will not observe it.
+    // - PROHIBITED for immediate revocation: hard deletion of an active public.user_roles
+    //   row (DELETE). Removing the row makes dbRole null so database-backed checks fall
+    //   back to app_metadata.role. Even if app_metadata is cleared and sessions are
+    //   revoked in Auth, already-issued, unexpired JWT access tokens carry stale claims
+    //   until token expiry (residual token-expiry risk) on stateless getClaims()/auth.jwt()
+    //   checks. Do not treat metadata clearing or session revocation alone as immediate
+    //   JWT invalidation.
     return resolvePrincipalFromUser(user);
   } catch {
     return null;
