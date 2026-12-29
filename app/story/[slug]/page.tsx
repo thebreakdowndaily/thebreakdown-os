@@ -1,4 +1,4 @@
-import React, { Suspense } from 'react';
+import React from 'react';
 import type { Metadata } from 'next';
 import { notFound } from 'next/navigation';
 import { ClientStoryExperience } from '@/components/rxs/ClientStoryExperience';
@@ -141,16 +141,14 @@ export default async function StoryPage({
         />
       ))}
 
-      <Suspense fallback={null}>
-        <ClientStoryExperience
-          presentationModel={presentationModel}
-          relatedTopicLinks={topicLinks}
-          relatedEntityLinks={entityLinks}
-          publishedCorrections={publishedCorrections}
-          nextBestPlan={nextBestPlan}
-          relatedFixes={relatedFixes}
-        />
-      </Suspense>
+      <ClientStoryExperience
+        presentationModel={presentationModel}
+        relatedTopicLinks={topicLinks}
+        relatedEntityLinks={entityLinks}
+        publishedCorrections={publishedCorrections}
+        nextBestPlan={nextBestPlan}
+        relatedFixes={relatedFixes}
+      />
     </>
   );
 }

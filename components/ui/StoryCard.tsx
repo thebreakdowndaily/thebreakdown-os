@@ -79,7 +79,6 @@ const CompactStory: React.FC<StoryCardProps> = ({ story }) => (
     <a
       href={`/story/${story.slug}`}
       className="flex items-start gap-4 py-3 text-text-primary no-underline"
-      aria-label={story.headline}
     >
       <div className="flex-1 min-w-0">
         <div className="flex items-center gap-2 mb-1.5">
@@ -109,7 +108,7 @@ const DefaultStory: React.FC<StoryCardProps> = ({ story }) => (
     className="group border border-border bg-surface-secondary hover:border-border-hover transition-colors h-full flex flex-col"
     aria-label={story.headline}
   >
-    <a href={`/story/${story.slug}`} className="block text-text-primary no-underline h-full flex flex-col" aria-label={story.headline}>
+    <a href={`/story/${story.slug}`} className="block text-text-primary no-underline h-full flex flex-col">
       {story.heroImage && (
         <div className="w-full h-48 border-b border-border overflow-hidden bg-surface-tertiary">
           <StoryImage

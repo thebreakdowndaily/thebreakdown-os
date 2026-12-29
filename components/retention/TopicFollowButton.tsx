@@ -46,7 +46,6 @@ export default function TopicFollowButton({ slug, name }: TopicFollowButtonProps
       type="button"
       onClick={toggle}
       aria-pressed={following}
-      aria-label={following ? `Unfollow ${name}` : `Follow ${name}`}
       className={`inline-flex items-center gap-2 px-4 py-2 rounded-full border text-sm font-medium transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400 ${
         following
           ? 'border-emerald-500/40 bg-emerald-500/10 text-emerald-400'
@@ -55,6 +54,7 @@ export default function TopicFollowButton({ slug, name }: TopicFollowButtonProps
     >
       <span aria-hidden="true">{following ? '✓' : '＋'}</span>
       {following ? 'Following' : 'Follow topic'}
+      <span className="sr-only"> {name}</span>
     </button>
   );
 }

@@ -117,13 +117,12 @@ const Footer: React.FC = () => (
           <Link
             href="/"
             className="inline-flex flex-col leading-none group mb-4"
-            aria-label="The Breakdown — Home"
           >
             <span
               className="text-[10px] font-mono uppercase tracking-[0.22em]"
               style={{ color: 'var(--color-earth-dust)' }}
             >
-              The
+              The{' '}
             </span>
             <span
               className="text-2xl font-bold tracking-tight"
@@ -135,6 +134,7 @@ const Footer: React.FC = () => (
             >
               Breakdown
             </span>
+            <span className="sr-only"> — Home</span>
           </Link>
 
           {/* Mission statement */}
