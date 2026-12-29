@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, vi, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST, GET } from '@/app/api/v2/radar/poll/route';
@@ -5,9 +6,10 @@ import { RadarPipeline } from '@/services/radar/pipeline';
 
 describe('/api/v2/radar/poll Scheduled Endpoint', () => {
   const originalEnv = process.env.CRON_SECRET;
+  const TEST_CRON_SECRET = randomBytes(16).toString('hex');
 
   beforeEach(() => {
-    process.env.CRON_SECRET = 'test-radar-cron-secret-12345';
+    process.env.CRON_SECRET = TEST_CRON_SECRET;
     vi.spyOn(RadarPipeline.prototype, 'poll').mockResolvedValue({
       id: 'mock-run-123',
       runId: 'mock-run-123',
@@ -58,7 +60,7 @@ describe('/api/v2/radar/poll Scheduled Endpoint', () => {
   });
 
   it('rejects GET requests using query-string secret with 401 to prevent URL token leakage', async () => {
-    const req = new NextRequest('http://localhost:3000/api/v2/radar/poll?secret=test-radar-cron-secret-12345', {
+    const req = new NextRequest(`http://localhost:3000/api/v2/radar/poll?secret=${TEST_CRON_SECRET}`, {
       method: 'GET',
     });
 
@@ -72,7 +74,7 @@ describe('/api/v2/radar/poll Scheduled Endpoint', () => {
     const req = new NextRequest('http://localhost:3000/api/v2/radar/poll', {
       method: 'POST',
       headers: {
-        authorization: 'Bearer test-radar-cron-secret-12345',
+        authorization: `Bearer ${TEST_CRON_SECRET}`,
       },
     });
 
@@ -96,7 +98,7 @@ describe('/api/v2/radar/poll Scheduled Endpoint', () => {
     const req = new NextRequest('http://localhost:3000/api/v2/radar/poll', {
       method: 'GET',
       headers: {
-        authorization: 'Bearer test-radar-cron-secret-12345',
+        authorization: `Bearer ${TEST_CRON_SECRET}`,
       },
     });
 
@@ -112,7 +114,7 @@ describe('/api/v2/radar/poll Scheduled Endpoint', () => {
       method: 'GET',
       headers: {
         'x-vercel-cron': '1',
-        authorization: 'Bearer test-radar-cron-secret-12345',
+        authorization: `Bearer ${TEST_CRON_SECRET}`,
       },
     });
 
@@ -147,7 +149,7 @@ describe('/api/v2/radar/poll Scheduled Endpoint', () => {
     const req = new NextRequest('http://localhost:3000/api/v2/radar/poll', {
       method: 'POST',
       headers: {
-        authorization: 'Bearer test-radar-cron-secret-12345',
+        authorization: `Bearer ${TEST_CRON_SECRET}`,
       },
     });
 

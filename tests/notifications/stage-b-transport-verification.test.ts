@@ -8,6 +8,7 @@
  *     failure isolation, and idempotency across process restarts and separate instances.
  */
 
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, beforeEach, vi } from 'vitest';
 import {
   AlertDispatcher,
@@ -48,7 +49,7 @@ class ControlledTestListener {
   public attemptsBeforeSuccess = 0;
   private currentAttempt = 0;
 
-  constructor(public readonly signingSecret = 'non-prod-test-secret-key-108') {}
+  constructor(public readonly signingSecret = randomBytes(16).toString('hex')) {}
 
   public reset(): void {
     this.receivedRequests = [];
@@ -129,7 +130,7 @@ class ControlledTestListener {
 
 describe('Phase 4B-1 Stage B: Non-Production Outbound Transport Verification', () => {
   const TEST_DESTINATION_URL = 'https://alerts.nonprod-breakdown-test.org/webhook';
-  const TEST_SIGNING_SECRET = 'non-prod-test-secret-key-108';
+  const TEST_SIGNING_SECRET = randomBytes(16).toString('hex');
   let listener: ControlledTestListener;
   let transport: WebhookTransport;
   let dispatcher: AlertDispatcher;
