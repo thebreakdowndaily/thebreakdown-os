@@ -50,7 +50,9 @@ status: PRODUCTION DEPLOYED — PARTIAL PASS (2 REMAINING DEFECTS IDENTIFIED)
 | `/newsletter` & `/subscribe` | `200` | **PASS** *(gtag conversion CSP log on `/subscribe`)* | `mainCount: 1`, clean UI |
 | `/non-existent-prod-verify-404` | `404` | **PASS** | `mainCount: 1`, single `"Page Not Found — The Breakdown"` `<title>` |
 | `/cms` → `/login?redirect=%2Fcms` | `200` | **PASS** | Clean auth redirect |
-| `/story/madhya-pradesh-jal-jeevan-mission-tap-water-gap` (Hero CTA) | `200` | **FAIL (P0 OPEN)** | Still throws `TypeError: Cannot read properties of undefined (reading 'value')` — crash originates outside `KeyNumbersBlock.tsx` (needs targeted fix against the live story payload) |
+| `/story/madhya-pradesh-jal-jeevan-mission-tap-water-gap` (Hero CTA) | `200` | **FAIL (P0 OPEN at PR #221 — subsequently resolved)** | Still threw `TypeError: Cannot read properties of undefined (reading 'value')` immediately after PR #221 *(historical status: subsequently resolved by PR #222, merged as `3e1f5fec0215b3d9460f6787c35f581d41990fc9`, and verified in production on December 30, 2026)* |
+
+> **Historical status:** The P0 defect was open immediately following PR #221. It was subsequently resolved by PR #222, merged as `3e1f5fec0215b3d9460f6787c35f581d41990fc9`, and verified in production on December 30, 2026. See [`PR-222-PRODUCTION-RELEASE-RECORD.md`](./PR-222-PRODUCTION-RELEASE-RECORD.md).
 
 ## 4. Follow-Up Hotfix Required (Next PR)
 1. **P0:** Fetch/inspect the exact `madhya-pradesh-jal-jeevan-mission-tap-water-gap` payload in production and fix the actual unguarded `.value` read (not `KeyNumbersBlock.tsx`).
