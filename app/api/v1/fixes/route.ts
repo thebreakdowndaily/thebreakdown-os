@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseFixRepository } from '@/services/repositories/supabase/fix';
 import type { Fix, APIResponse, APIListParams } from '@/types/canonical';
 import { syncFix } from '@/lib/data-sync';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 const repo = new SupabaseFixRepository();
 
@@ -18,6 +19,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireApiPermission('story.create', request);
+  if ('response' in auth) return auth.response;
+
   const body = (await request.json()) as Partial<Fix>;
 
   const now = new Date().toISOString();

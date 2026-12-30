@@ -1,6 +1,7 @@
 import type { Metadata } from 'next';
 import EosShell from '@/components/editorial/eos/EosShell';
 import EosDashboardView from '@/components/editorial/eos/EosDashboardView';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
 import {
   ensureEosSeed,
   getEosStories,
@@ -12,6 +13,8 @@ import {
   getEosGovernanceGap,
 } from '@/lib/editorial/eos/eos-store';
 
+export const dynamic = 'force-dynamic';
+
 export const metadata: Metadata = {
   title: 'Editorial Operating System — The Breakdown Intelligence Platform',
   description:
@@ -19,6 +22,11 @@ export const metadata: Metadata = {
 };
 
 export default async function EditorDashboardPage() {
+  const access = await authorizeWorkspace('editor', '/editor');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="editor" />;
+  }
+
   await ensureEosSeed();
   const metrics = getEosMetrics();
   const stories = getEosStories();

@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseMediaRepository } from '@/services/repositories/supabase/media';
 import type { MediaItem, APIResponse } from '@/types/canonical';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 const repo = new SupabaseMediaRepository();
 
@@ -21,6 +22,9 @@ export async function PUT(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireApiPermission('story.update', request);
+  if ('response' in auth) return auth.response;
+
   const { id } = await context.params;
   const existing = await repo.getMediaItem(id);
   if (!existing) {
@@ -34,9 +38,12 @@ export async function PUT(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireApiPermission('story.delete', request);
+  if ('response' in auth) return auth.response;
+
   const { id } = await context.params;
   const item = await repo.getMediaItem(id);
   if (!item) {

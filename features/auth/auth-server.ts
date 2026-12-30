@@ -43,6 +43,7 @@ export interface AuthSession {
     name: string;
     image?: string | null;
     role?: string;
+    status?: 'active' | 'suspended';
   };
   session: {
     id: string;
@@ -81,18 +82,37 @@ export async function getSession(): Promise<AuthSession | null> {
     const { data: { session: s } } = await supabase.auth.getSession();
 
     // Sourced strictly from database user_roles, falling back to server-controlled app_metadata
+    // when no database row exists. Database errors, banned accounts, or non-active statuses fail closed.
+    const isBanned = Boolean(user.banned_until && new Date(user.banned_until) > new Date());
+    const metaSuspended = user.app_metadata.status === 'suspended' || user.app_metadata.status === 'revoked';
     let authoritativeRole = (user.app_metadata.role as string | undefined) ?? 'reader';
+    let authoritativeStatus: 'active' | 'suspended' = (isBanned || metaSuspended) ? 'suspended' : 'active';
+
     try {
-      const { data: dbRole } = (await supabase
+      const { data: dbRole, error: roleError } = (await supabase
         .from('user_roles')
-        .select('role')
+        .select('role, status')
         .eq('user_id', user.id)
-        .maybeSingle()) as { data: { role?: string } | null };
-      if (typeof dbRole?.role === 'string') {
-        authoritativeRole = dbRole.role;
+        .maybeSingle()) as { data: { role?: string; status?: string } | null; error: unknown };
+
+      if (roleError) {
+        authoritativeRole = 'guest';
+        authoritativeStatus = 'suspended';
+      } else if (dbRole) {
+        if (dbRole.status && dbRole.status !== 'active') {
+          authoritativeRole = 'guest';
+          authoritativeStatus = 'suspended';
+        } else if (typeof dbRole.role === 'string') {
+          authoritativeRole = dbRole.role;
+        }
       }
     } catch {
-      // Keep app_metadata fallback
+      authoritativeRole = 'guest';
+      authoritativeStatus = 'suspended';
+    }
+
+    if (authoritativeStatus !== 'active') {
+      authoritativeRole = 'guest';
     }
 
     return {
@@ -102,6 +122,7 @@ export async function getSession(): Promise<AuthSession | null> {
         name: (user.user_metadata.name as string | undefined) || user.email?.split('@')[0] || '',
         image: (user.user_metadata.avatar_url as string | undefined) || null,
         role: authoritativeRole,
+        status: authoritativeStatus,
       },
       session: {
         id: user.id,

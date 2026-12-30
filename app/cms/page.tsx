@@ -1,10 +1,16 @@
 import { buildCMSDashboard } from '@/features/cms/view-model';
 import { bootstrapServices } from '@/services/bootstrap';
 import CMSShell from '@/components/cms/CMSShell';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
 
 export const dynamic = 'force-dynamic';
 
 export default async function CMSPage() {
+  const access = await authorizeWorkspace('cms', '/cms');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="cms" />;
+  }
+
   const services = await bootstrapServices();
   const stats = await buildCMSDashboard(services);
   

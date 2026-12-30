@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseMediaRepository } from '@/services/repositories/supabase/media';
 import type { MediaItem, APIResponse, APIListParams } from '@/types/canonical';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 const repo = new SupabaseMediaRepository();
 
@@ -29,6 +30,9 @@ export async function GET(request: NextRequest) {
 }
 
 export async function POST(request: NextRequest) {
+  const auth = await requireApiPermission('story.create', request);
+  if ('response' in auth) return auth.response;
+
   const body = (await request.json()) as Partial<MediaItem>;
 
   const now = new Date().toISOString();

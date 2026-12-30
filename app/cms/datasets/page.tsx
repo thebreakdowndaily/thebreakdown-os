@@ -1,6 +1,14 @@
 import { bootstrapServices } from '@/lib/bootstrap';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+
+export const dynamic = 'force-dynamic';
 
 export default async function CmsDatasetsPage() {
+  const access = await authorizeWorkspace('cms', '/cms/datasets');
+  if (!access.authorized) {
+    return <WorkspaceAccessDenied surface="cms" />;
+  }
+
   const services = bootstrapServices();
   const result = await services.datasets.getDatasets({ pageSize: 100 });
   return (

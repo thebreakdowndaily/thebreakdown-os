@@ -1,4 +1,19 @@
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
+
+vi.mock('@/features/auth/api-keys/service', () => ({
+  createApiKey: vi.fn(),
+  verifyApiKey: async (rawKey: string) =>
+    rawKey === 'tb_live_editor_test_key'
+      ? {
+          valid: true,
+          key: { id: 'key-ed-1', owner_id: 'editor-1', name: 'Editor Test', role: 'editor', revoked_at: null },
+        }
+      : { valid: false },
+  revokeApiKey: vi.fn(),
+  deleteApiKey: vi.fn(),
+  listApiKeys: vi.fn(),
+  maskKey: (k: string) => k,
+}));
 import {
   REMEDIATED_AI_LITERACY_STORY,
   REMEDIATED_SEMICONDUCTOR_STORY,
@@ -114,10 +129,20 @@ describe('Editorial Remediation & Quality Audit Suite', () => {
   });
 
   describe('2. Image Intelligence API Contract (/api/intelligence/resolve-image)', () => {
-    it('should successfully resolve an image when supplied with slug alone', async () => {
+    it('should reject unauthenticated requests with 401', async () => {
       const req = new NextRequest('http://localhost:3000/api/intelligence/resolve-image', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ slug: 'ai-literacy-india-students-verify-ai' }),
+      });
+      const res = await resolveImagePOST(req);
+      expect(res.status).toBe(401);
+    });
+
+    it('should successfully resolve an image when supplied with slug alone', async () => {
+      const req = new NextRequest('http://localhost:3000/api/intelligence/resolve-image', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'tb_live_editor_test_key' },
         body: JSON.stringify({
           slug: 'ai-literacy-india-students-verify-ai',
         }),
@@ -136,7 +161,7 @@ describe('Editorial Remediation & Quality Audit Suite', () => {
     it('should successfully resolve an image when supplied with both slug and storyId', async () => {
       const req = new NextRequest('http://localhost:3000/api/intelligence/resolve-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'tb_live_editor_test_key' },
         body: JSON.stringify({
           storyId: 's2222222-2222-4222-8222-222222222222',
           slug: 'india-semiconductor-mission-fab-reality',
@@ -154,7 +179,7 @@ describe('Editorial Remediation & Quality Audit Suite', () => {
     it('should return 400 bad request if neither storyId nor slug is provided', async () => {
       const req = new NextRequest('http://localhost:3000/api/intelligence/resolve-image', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
+        headers: { 'Content-Type': 'application/json', 'x-api-key': 'tb_live_editor_test_key' },
         body: JSON.stringify({}),
       });
 

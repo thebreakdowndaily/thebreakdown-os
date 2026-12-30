@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { SupabaseTimelineRepository } from '@/services/repositories/supabase/timeline';
 import type { Timeline, APIResponse } from '@/types/canonical';
 import { syncTimeline, deleteTimeline } from '@/lib/data-sync';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 const repo = new SupabaseTimelineRepository();
 
@@ -22,6 +23,9 @@ export async function PUT(
   request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireApiPermission('story.update', request);
+  if ('response' in auth) return auth.response;
+
   const { id } = await context.params;
   const existing = await repo.getTimeline(id);
   if (!existing) {
@@ -36,9 +40,12 @@ export async function PUT(
 }
 
 export async function DELETE(
-  _request: NextRequest,
+  request: NextRequest,
   context: { params: Promise<{ id: string }> }
 ) {
+  const auth = await requireApiPermission('story.delete', request);
+  if ('response' in auth) return auth.response;
+
   const { id } = await context.params;
   const timeline = await repo.getTimeline(id);
   if (!timeline) {

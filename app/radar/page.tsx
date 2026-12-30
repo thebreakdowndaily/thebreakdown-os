@@ -1,4 +1,5 @@
 import React from 'react';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
 import { newsroomIntelligenceCore } from '@/services/intelligence/newsroom';
 import { MP_RADAR_SOURCES } from '@/data/radar/sources-mp';
 import type { NewsroomSignal } from '@/types/newsroom-intelligence';
@@ -20,9 +21,15 @@ export const dynamic = 'force-dynamic';
 export const metadata = {
   title: 'News Radar | The Breakdown',
   description: 'Newsroom early event detection dashboard — persistent operational telemetry',
+  robots: { index: false, follow: false },
 };
 
 export default async function RadarPage() {
+  const auth = await authorizeWorkspace('radar', '/radar');
+  if (!auth.authorized) {
+    return <WorkspaceAccessDenied surface="radar" />;
+  }
+
   let signals: NewsroomSignal[] = [];
   let healthMap = new Map<string, RadarSourceHealth>();
   let latestRun: RadarPipelineRunRecord | null = null;

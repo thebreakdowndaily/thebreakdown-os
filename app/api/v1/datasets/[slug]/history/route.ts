@@ -1,6 +1,7 @@
 import { NextRequest, NextResponse } from 'next/server';
 import { getServices } from '@/services/registry';
 import type { Series } from '@/types/canonical';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 export async function GET(_request: NextRequest, { params }: { params: Promise<{ slug: string }> }) {
   const services = getServices();
@@ -11,10 +12,13 @@ export async function GET(_request: NextRequest, { params }: { params: Promise<{
   return NextResponse.json({ data: history, total: history.length });
 }
 
-export async function POST(_request: NextRequest, { params }: { params: Promise<{ slug: string }> }) {
+export async function POST(request: NextRequest, { params }: { params: Promise<{ slug: string }> }) {
+  const auth = await requireApiPermission('story.update', request);
+  if ('response' in auth) return auth.response;
+
   const services = getServices();
   const slug = (await params).slug;
-  const body = await _request.json().catch(() => ({}));
+  const body = await request.json().catch(() => ({}));
   const { notes, version: versionStr, series } = body as { notes?: string; version?: string; series?: Series[] };
   const version = await services.datasets.createVersion(slug, {
     id: '',

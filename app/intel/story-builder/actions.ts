@@ -32,6 +32,9 @@ async function requireStoryActor(): Promise<{ ok: true; actor: { id: string; nam
   if (!session) {
     return { ok: false, error: 'You must be signed in to update a story draft.' };
   }
+  if (session.user.status && session.user.status !== 'active') {
+    return { ok: false, error: 'Your account access has been suspended or revoked.' };
+  }
   const role = normalizeIntelRole(session.user.role);
   if (!canAccessIntelModule(role, 'story-builder')) {
     return { ok: false, error: `Access denied. The ${intelRoleLabel(role)} role cannot modify story drafts.` };
