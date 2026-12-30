@@ -1,0 +1,1 @@
+-- Editorial approvals schema and publication authorization
