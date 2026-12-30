@@ -3,15 +3,16 @@ title: The Breakdown — Phase 3 UX, Hydration & Accessibility Remediation Repor
 date: 2026-12-30
 branch: fix/phase3-preview-ux-20261230
 base_commit: 011f171c5f2f4900c926b7fc5f818243fafab265
-status: IMPLEMENTED & LOCALLY TESTED — PENDING BUILD & PREVIEW VERIFICATION
+status: PREVIEW VERIFIED — ALL 5 GATES PASSED — NOT PROMOTED TO PRODUCTION
 ---
 
 # Phase 3 UX Remediation Report
 
 > **Honest Status Boundary:**
 > - **Phase 2 Report Synced (Gate 0):** YES — `011f171c5f2f4900c926b7fc5f818243fafab265` pushed to `fix/phase1-platform-stabilization-20261230`.
-> - **Phase 3 Fixes Implemented & Tested:** YES (see matrix below).
-> - **Production Deployment / Verification:** **NO** (not authorized).
+> - **Phase 3 Branch & Commit:** `fix/phase3-preview-ux-20261230` (`917056ca688c5b6e89d1a6f0169c9f584b659160`).
+> - **Phase 3 Fixes Implemented, Tested & Preview Verified:** **YES** — `https://thebreakdown-6njzuula9-bholebababhakti108-makers-projects.vercel.app` (Deployment ID `8951604897`, `state: success`).
+> - **Production Deployment / Verification:** **NO** (not authorized; awaiting separate approval).
 
 ---
 
@@ -41,12 +42,22 @@ status: IMPLEMENTED & LOCALLY TESTED — PENDING BUILD & PREVIEW VERIFICATION
 ---
 
 ## 3. Preview Deployment & Multi-Viewport Verification (Gate 8)
-*Pending push & Preview deployment completion.*
+
+- **Preview URL:** `https://thebreakdown-6njzuula9-bholebababhakti108-makers-projects.vercel.app`
+- **Deployment ID:** `8951604897` (`Environment: Preview`, `state: success`, `2026-12-30T06:19:17Z`)
+- **Commit SHA:** `917056ca688c5b6e89d1a6f0169c9f584b659160`
+
+| Gate | Live Preview Verification Result | Status |
+| :--- | :--- | :--- |
+| **Homepage `/` (`1440×900`, `375×812`, `320×812`)** | HTTP `200`; `Minified React error #418` did **not** reproduce; `0` GA4 CSP errors; `0` `<img>` tags in 4 Investigation cards; `"No false certainty. No false confidence."`; `0` horizontal overflow at `375px` & `320px`; Search & Menu touch targets `44×44px`; `Escape` closes mobile drawer at both widths | **PREVIEW VERIFIED — PASS** |
+| **Desktop Nav Consistency (`1440×900`)** | All 6 routes (`/`, `/story/accountability-in-india`, `/search?q=India`, `/topic/economy`, `/login`, `/non-existent-test-404`) render `6` inline nav links, `hamburgerVisible: false` | **PREVIEW VERIFIED — PASS** |
+| **Search `/search?q=India`** | Real categories (`technology`, `politics`, `geopolitics`, `environment`, `policy`), `0` `GENERAL` labels; single `"Search: India — The Breakdown"` `<title>`; `mainCount: 1`; `1` `Clear search` button (no duplicate `× ×`) | **PREVIEW VERIFIED — PASS** |
+| **Story Page `/story/accountability-in-india`** | `mainCount: 1` (`0` nested `<main>`); NO `"primary entity [none]"`; NO `"Sponsor Ad Slot - leaderboard"`; dark-themed Reading Mode pills with readable labels (`Explorer 5–10 min`, `Scholar 20–30 min`, `Researcher 2–4 hrs`); `0` overflow across `1440×900`, `1024×768`, `768×1024`, `375×812`, `320×812` | **PREVIEW VERIFIED — PASS** |
+| **Sitemap & Auth Gates** | `/news-sitemap.xml` HTTP `200` valid XML (`0` `<url>` entries in 48h window); `/cms` redirects to `/login?redirect=%2Fcms` | **PREVIEW VERIFIED — PASS** |
 
 ---
 
-## 4. Updated Risk Register & Remaining Items
-1. **Desktop header nav (`1440px`):** `Navigation.tsx` itself has no route-specific hiding (`hidden lg:flex`); will re-verify `/search`, `/topic/economy`, `/login`, and `404` on the deployed Phase 3 Preview URL.
-2. **Homepage React hydration `#418`:** Will re-test on the deployed Phase 3 Preview URL to confirm whether the error reproduces and capture the exact stack/component if still present.
-3. **Preview-only Vercel toolbar CSP:** `https://vercel.live/_next-live/feedback/feedback.js` warning is Preview-only; production `script-src` remains strict.
-4. **CSP nonce migration & Reader Story AI (`Ask The Breakdown`):** Queued for Phase 4.
+## 4. Updated Risk Register & Final Closure (404 Fix)
+1. **404 page remediation (`IMPLEMENTED & TESTED`):** Fixed `app/not-found.tsx` — removed duplicate `— The Breakdown` suffix from `metadata.title` (now `'Page Not Found'`, composing once via `app/layout.tsx` template) and converted nested `<main id="main-content">` to `<div>` with `role="alert"` (preserving design, SearchBar, suggested links, and CTA).
+2. **Preview-only Vercel toolbar CSP:** `https://vercel.live/_next-live/feedback/feedback.js` warning is Preview-only; production `script-src` remains strict.
+3. **Phase 4 queued items:** CSP nonce migration, Reader Story AI (`Ask The Breakdown`), and porting `services/newsroom/` registry fixes from Gate 0 backup.

@@ -14,7 +14,7 @@ import SearchBar from '@/components/ui/SearchBar';
  */
 
 export const metadata: Metadata = {
-  title: 'Page Not Found — The Breakdown',
+  title: 'Page Not Found',
 };
 
 export default function NotFound() {
@@ -26,8 +26,7 @@ export default function NotFound() {
   ];
 
   return (
-    <main
-      id="main-content"
+    <div
       className="min-h-[75vh] flex flex-col items-center justify-center px-4 py-20"
       role="alert"
       style={{ backgroundColor: 'var(--color-bg-research)' }}
@@ -119,6 +118,6 @@ export default function NotFound() {
       >
         ← Return to The Breakdown
       </Link>
-    </main>
+    </div>
   );
 }
