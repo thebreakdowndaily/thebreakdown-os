@@ -37,12 +37,23 @@ export interface KeyNumbersData {
   items: KeyNumberItem[];
 }
 
-export interface ComparisonData {
+export type ComparisonCellValue = string | number;
+
+export interface BeforeAfterComparisonData {
   metric: string;
-  before: { label: string; value: string };
-  after: { label: string; value: string };
+  before: { label: string; value: ComparisonCellValue };
+  after: { label: string; value: ComparisonCellValue };
   description?: string;
 }
+
+export interface TabularComparisonData {
+  title?: string;
+  headers: string[];
+  rows: Array<{ label: string; values: ComparisonCellValue[] }>;
+  description?: string;
+}
+
+export type ComparisonData = BeforeAfterComparisonData | TabularComparisonData;
 
 export interface TimelineData {
   events: Array<{ date: string; title: string; description: string; source?: string }>;
