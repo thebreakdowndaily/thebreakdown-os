@@ -937,6 +937,7 @@ export interface SearchIndexEntry {
   content: string; // indexable text
   score: number;
   updatedAt: string;
+  category?: string;
 }
 
 // ─── Events ─────────────────────────────────────────────────────────────────

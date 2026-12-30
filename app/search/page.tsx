@@ -21,8 +21,9 @@ interface SearchPageProps {
 export async function generateMetadata({ searchParams }: SearchPageProps): Promise<Metadata> {
   const { q: query = '' } = await searchParams;
   return {
-    title: query ? `Search: ${query} — The Breakdown` : 'Search — The Breakdown',
+    title: query ? `Search: ${query}` : 'Search',
     description: query ? `Search results for "${query}" on The Breakdown` : 'Search stories, topics, entities on The Breakdown.',
+    robots: { index: false, follow: true },
   };
 }
 
@@ -199,7 +200,7 @@ export default async function SearchPage({ searchParams }: SearchPageProps) {
                   {grouped.latestStories.map((s: any) => (
                     <StoryCard
                       key={s.id}
-                      story={{ slug: s.slug, headline: s.title, summary: s.description, publishedAt: s.updatedAt, readingTime: 0, evidenceScore: s.score, category: 'general' }}
+                      story={{ slug: s.slug, headline: s.title, summary: s.description, publishedAt: s.updatedAt, readingTime: 0, evidenceScore: s.score, category: s.category || 'general' }}
                       variant="compact"
                     />
                   ))}

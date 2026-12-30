@@ -188,7 +188,7 @@ export function StoryShell({
 
         <StoryProgress />
 
-        <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
           <div className="flex gap-12 items-start">
             {/* Desktop Orientation Rail */}
             <StoryOrientationRail
@@ -484,7 +484,7 @@ export function StoryShell({
               <MobileStoryContext timeline={timeline} keyNumbers={orientation?.keyNumbers} />
             </article>
           </div>
-        </main>
+        </div>
       </div>
     );
   }
@@ -552,7 +552,7 @@ function ChapterShellView({
 
       <StoryProgress />
 
-      <main id="main-content" tabIndex={-1} className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
+      <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-8 focus:outline-none">
         <div className="flex gap-12 items-start">
           {/* Desktop Orientation Rail with TOC derived from chapter heading blocks */}
           <StoryOrientationRail
@@ -634,7 +634,7 @@ function ChapterShellView({
             />
           </article>
         </div>
-      </main>
+      </div>
     </div>
   );
 }

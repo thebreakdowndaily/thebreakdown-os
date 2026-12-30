@@ -9,7 +9,7 @@ export interface SearchService {
   rebuild(stories: Story[], topics: Topic[], entities: Entity[], timelines: Timeline[], fixes: Fix[], datasets?: Dataset[], problems?: Problem[]): void;
 }
 
-function toEntry(id: string, type: SearchIndexEntry['type'], title: string, slug: string, description: string, tags: string[] | undefined, content: string, updatedAt: string): SearchIndexEntry {
+function toEntry(id: string, type: SearchIndexEntry['type'], title: string, slug: string, description: string, tags: string[] | undefined, content: string, updatedAt: string, category?: string): SearchIndexEntry {
   return {
     id,
     type,
@@ -20,6 +20,7 @@ function toEntry(id: string, type: SearchIndexEntry['type'], title: string, slug
     content: content || '',
     score: 0,
     updatedAt: updatedAt || '',
+    ...(category ? { category } : {}),
   };
 }
 
@@ -102,7 +103,8 @@ export class MemorySearchService implements SearchService {
         s.summary,
         Array.isArray(s.tags) ? s.tags : [],
         Array.isArray(s.blocks) ? s.blocks.map(b => JSON.stringify(b?.data || '')).join(' ') : '',
-        s.updatedAt
+        s.updatedAt,
+        s.category
       )),
       ...topics.map(t => toEntry(
         t.id,
