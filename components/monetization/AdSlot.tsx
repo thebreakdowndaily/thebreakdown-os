@@ -20,21 +20,21 @@ export function AdSlot({ placement, storySlug }: AdSlotProps) {
     setIsSupporter(supporterStatus);
   }, []);
 
+  const clientId = process.env.NEXT_PUBLIC_ADSENSE_CLIENT;
+
   useEffect(() => {
-    if (!isSupporter && !initialized.current) {
+    if (!isSupporter && clientId && !initialized.current) {
       initialized.current = true;
       captureEvent('ad_slot_rendered', { placement });
-      
-      if (process.env.NEXT_PUBLIC_ADSENSE_CLIENT) {
-        try {
-          // @ts-ignore
-          (window.adsbygoogle = window.adsbygoogle || []).push({});
-        } catch (e) {
-          console.error('AdSense error', e);
-        }
+
+      try {
+        // @ts-ignore
+        (window.adsbygoogle = window.adsbygoogle || []).push({});
+      } catch (e) {
+        console.error('AdSense error', e);
       }
     }
-  }, [isSupporter, placement]);
+  }, [isSupporter, clientId, placement]);
 
   if (isSupporter) {
     return null;
@@ -47,7 +47,6 @@ export function AdSlot({ placement, storySlug }: AdSlotProps) {
   };
 
   const { width, height } = dimensions[placement];
-  const clientId = process.env.NEXT_PUBLIC_ADSENSE_CLIENT;
 
   if (clientId) {
     return (
@@ -70,17 +69,5 @@ export function AdSlot({ placement, storySlug }: AdSlotProps) {
     );
   }
 
-  return (
-    <div
-      onClick={() => {
-        captureEvent('ad_clicked', { placement });
-        window.open('https://thebreakdown.in/membership', '_blank');
-      }}
-      className="flex items-center justify-center border border-dashed border-neutral-800 bg-emerald-900/10 hover:bg-emerald-900/20 cursor-pointer text-neutral-500 text-sm mx-auto my-4 transition-colors"
-      style={{ width: '100%', maxWidth: width, height }}
-      data-testid={`ad-slot-${placement}`}
-    >
-      Sponsor Ad Slot - {placement} {storySlug ? `(${storySlug})` : ''}
-    </div>
-  );
+  return null;
 }

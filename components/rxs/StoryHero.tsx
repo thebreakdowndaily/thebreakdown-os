@@ -45,7 +45,7 @@ export function StoryHero({
         <span className="text-xs text-gray-400 font-mono">v{versionStr}</span>
         {chapter.lastVerifiedAt && (
           <span className="text-xs text-gray-500">
-            Verified {new Date(chapter.lastVerifiedAt).toLocaleDateString('en-IN')}
+            Verified {new Date(chapter.lastVerifiedAt).toLocaleDateString('en-IN', { timeZone: 'UTC', year: 'numeric', month: 'short', day: 'numeric' })}
           </span>
         )}
       </div>

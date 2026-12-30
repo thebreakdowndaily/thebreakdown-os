@@ -22,7 +22,7 @@ interface SearchLayoutProps {
 }
 
 const SearchLayout: React.FC<SearchLayoutProps> = ({ children, query }) => (
-  <main className="flex-1 w-full" role="main">
+  <div className="flex-1 w-full">
     <Container className="py-6">
       <div className="max-w-2xl mx-auto mb-8">
         <SearchBar initialValue={query} />
@@ -52,7 +52,7 @@ const SearchLayout: React.FC<SearchLayoutProps> = ({ children, query }) => (
         </div>
       </div>
     </Container>
-  </main>
+  </div>
 );
 
 export default SearchLayout;

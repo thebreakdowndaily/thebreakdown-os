@@ -20,6 +20,12 @@ This changelog records every significant change to frozen artifacts of The Break
 
 ## Entries
 
+### 2026-12-30 — Phase 2 Stabilization Selective Integration (`fix/phase1-platform-stabilization-20261230`)
+
+- **Author:** Antigravity Engineering Agent (approved under Phase 2 Integration Directive)
+- **Change:** Cleanly integrated verified P0/P1 fixes onto `origin/main` (`3d92c345`) without merging the dirty feature branch: (1) `components/home/MissionBar.tsx` copy fix (`"No editorial courage."` → `"No false confidence."`); (2) `components/story/blocks/KeyNumbersBlock.tsx` defensive null/array guards preventing lead story client crash; (3) `components/home/DeepDivesGrid.tsx` conditional image rendering preventing empty `src=""` & placeholder images; (4) `components/monetization/AdSlot.tsx` return `null` when `NEXT_PUBLIC_ADSENSE_CLIENT` is unset (no stub sponsor box); (5) `lib/comprehension/next-best-understanding.ts` removed exposed debug template string (`primary entity [none]`); (6) `app/news-sitemap.xml/route.ts` switched to async `@/services/bootstrap` while preserving `origin/main`'s `getPublicStorySummaries` egress optimization + explicit `503` error handling; (7) `lib/newsletter/provider.ts` require both `BEEHIIV_API_KEY` and `BEEHIIV_PUB_ID`; (8) `next.config.js` added `analytics.google.com` & `*.google-analytics.com` to `connect-src`. Added Phase 0/1 audit, agent matrix, roadmap, and architecture specification docs.
+- **Note on Newsroom Registry:** `services/newsroom/agents/registry.ts` and `skills/registry.ts` do not exist on `origin/main` (they remain preserved in the Gate 0 backup of `feature/ce-live-001-acceptance`).
+
 ### 2026-08-14 — Newsroom Intelligence OS — Live Production Convergence Deliverables
 
 - **Author:** Architecture Execution Agent (approved by Lead Systems Architect & Editor-in-Chief Joint Council)

@@ -1,3 +1,5 @@
+import * as fs from 'node:fs';
+import * as path from 'node:path';
 import { CORE_EVENTS, ALLOWED_PARAMS } from '../../lib/analytics/capture';
 import { AdSlot } from '../../components/monetization/AdSlot';
 
@@ -43,6 +45,25 @@ async function runTests() {
 
   runTest('AdSlot is exported as a function component', () => {
     assert(typeof AdSlot === 'function', 'AdSlot is a function component');
+  });
+
+  runTest('AdSlot guards ad_slot_rendered behind NEXT_PUBLIC_ADSENSE_CLIENT and never renders placeholder', () => {
+    const src = fs.readFileSync(
+      path.resolve(__dirname, '../../components/monetization/AdSlot.tsx'),
+      'utf8'
+    );
+    assert(
+      src.includes('!isSupporter && clientId && !initialized.current'),
+      'ad_slot_rendered effect requires both !isSupporter and configured clientId'
+    );
+    assert(
+      !src.includes('Sponsor Ad Slot'),
+      'AdSlot must not render stub Sponsor Ad Slot placeholder when unconfigured'
+    );
+    assert(
+      /return null;\s*}\s*$/.test(src),
+      'AdSlot returns null when NEXT_PUBLIC_ADSENSE_CLIENT is unset'
+    );
   });
 
   await new Promise(resolve => setTimeout(resolve, 100));

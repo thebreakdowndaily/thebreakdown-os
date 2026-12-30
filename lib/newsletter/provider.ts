@@ -112,7 +112,8 @@ export class BeehiivProvider implements NewsletterProvider {
 /** Resolve the active provider from environment secrets. Never fabricates success. */
 export function getNewsletterProvider(): NewsletterProvider {
   const beehiivKey = process.env.BEEHIIV_API_KEY;
-  if (beehiivKey) {
+  const pubId = process.env.BEEHIIV_PUB_ID;
+  if (beehiivKey && pubId) {
     return new BeehiivProvider(beehiivKey);
   }
   return new StubProvider();

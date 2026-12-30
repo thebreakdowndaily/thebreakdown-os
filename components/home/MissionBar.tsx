@@ -24,7 +24,7 @@ const pillars = [
     id:       'uncertainty-visible',
     number:   '02',
     headline: 'Uncertainty Always Visible',
-    body:     'Where historians disagree, we say so. Where evidence is incomplete, we mark it. Where we are uncertain, we tell you. No false certainty. No editorial courage.',
+    body:     'Where historians disagree, we say so. Where evidence is incomplete, we mark it. Where we are uncertain, we tell you. No false certainty. No false confidence.',
   },
   {
     id:       'reasoning-shown',

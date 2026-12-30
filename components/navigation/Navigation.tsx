@@ -112,15 +112,25 @@ function MobileMenu({
   links: NavLink[];
   onClose: () => void;
 }) {
-  // Prevent body scroll when open
+  // Prevent body scroll & close on Escape when open
   useEffect(() => {
-    if (open) {
-      document.body.style.overflow = 'hidden';
-    } else {
+    if (!open) {
       document.body.style.overflow = '';
+      return;
     }
-    return () => { document.body.style.overflow = ''; };
-  }, [open]);
+    document.body.style.overflow = 'hidden';
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener('keydown', onKeyDown);
+    return () => {
+      document.body.style.overflow = '';
+      window.removeEventListener('keydown', onKeyDown);
+    };
+  }, [open, onClose]);
 
   if (!open) return null;
 
@@ -208,7 +218,7 @@ function SearchButton({ onClick }: { onClick: () => void }) {
   return (
     <button
       onClick={onClick}
-      className="flex items-center gap-2 px-2.5 md:px-3 py-1.5 text-sm transition-colors duration-150 rounded"
+      className="flex items-center justify-center gap-2 min-h-[44px] min-w-[44px] px-2.5 md:px-3 py-2 text-sm transition-colors duration-150 rounded"
       style={{
         color: 'var(--color-text-muted)',
         border: '1px solid var(--color-border-default)',
@@ -320,7 +330,7 @@ export default function Navigation({ currentPath = '', transparent = false }: Na
               {/* Mobile hamburger */}
               <button
                 onClick={() => setMobileOpen(!mobileOpen)}
-                className="lg:hidden p-2 rounded transition-colors duration-150"
+                className="lg:hidden flex items-center justify-center min-h-[44px] min-w-[44px] p-2 rounded transition-colors duration-150"
                 style={{ color: 'var(--color-text-muted)' }}
                 aria-label={mobileOpen ? 'Close navigation menu' : 'Open navigation menu'}
                 aria-expanded={mobileOpen}
