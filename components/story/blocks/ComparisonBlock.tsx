@@ -1,5 +1,5 @@
 import React from 'react';
-import type { ComparisonData, BeforeAfterComparisonData, TabularComparisonData } from './types';
+import type { ComparisonCellValue, ComparisonData, BeforeAfterComparisonData, TabularComparisonData } from './types';
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === 'object' && value !== null && !Array.isArray(value);
@@ -9,7 +9,7 @@ function isNonEmptyString(value: unknown): value is string {
   return typeof value === 'string' && value.trim().length > 0;
 }
 
-function isRenderableCellValue(value: unknown): value is string | number {
+function isRenderableCellValue(value: unknown): value is ComparisonCellValue {
   return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
 }
 

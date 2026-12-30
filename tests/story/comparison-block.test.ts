@@ -184,5 +184,172 @@ test('12. omits invalid optional title and description types while rendering val
   assert(!html.includes('999'), 'omits invalid numeric description');
 });
 
+// 13. Valid tabular comparison with finite numeric cell values
+test('13. renders tabular comparison with finite numeric cell values', () => {
+  const numericTable: ComparisonData = {
+    title: 'Scheme Completion Counts',
+    headers: ['Scheme', 'Sanctioned', 'Completed'],
+    rows: [
+      { label: 'SVS', values: [30000, 17400] },
+      { label: 'MVS', values: [120, 32] },
+    ],
+  };
+
+  const html = renderRaw(numericTable);
+  assert(html.includes('<table'), 'renders numeric table');
+  assert(html.includes('30000') && html.includes('17400'), 'renders SVS numeric values');
+  assert(html.includes('120') && html.includes('32'), 'renders MVS numeric values');
+});
+
+// 14. Valid before/after comparison with finite numeric values
+test('14. renders before/after comparison with finite numeric values', () => {
+  const numericBA: ComparisonData = {
+    metric: 'Verified Villages',
+    before: { label: '2019', value: 1200 },
+    after: { label: '2024', value: 4500 },
+  };
+
+  const html = renderRaw(numericBA);
+  assert(html.includes('Verified Villages'), 'renders metric');
+  assert(html.includes('1200') && html.includes('4500'), 'renders numeric before/after values');
+});
+
+// 15. Mixed string and numeric table cells
+test('15. renders mixed string and numeric table cells accurately', () => {
+  const mixedTable: ComparisonData = {
+    headers: ['Scheme', 'Count', 'Rate', 'Status'],
+    rows: [
+      { label: 'SVS', values: [30000, '58%', 'Partial'] },
+    ],
+  };
+
+  const html = renderRaw(mixedTable);
+  assert(html.includes('30000') && html.includes('58%') && html.includes('Partial'), 'renders mixed string and numeric cells');
+});
+
+// 16. Numeric zero
+test('16. renders numeric zero without treating it as falsy/missing', () => {
+  const zeroTable: ComparisonData = {
+    headers: ['Metric', 'Value'],
+    rows: [{ label: 'Pending Audit Items', values: [0] }],
+  };
+  const zeroBA: ComparisonData = {
+    metric: 'Unresolved Defects',
+    before: { label: 'Before', value: 5 },
+    after: { label: 'After', value: 0 },
+  };
+
+  const tableHtml = renderRaw(zeroTable);
+  const baHtml = renderRaw(zeroBA);
+  assert(tableHtml.includes('>0<'), 'renders numeric 0 in tabular cell');
+  assert(baHtml.includes('>0<'), 'renders numeric 0 in before/after block');
+});
+
+// 17. Negative finite numeric values
+test('17. renders negative finite numeric values accurately', () => {
+  const negTable: ComparisonData = {
+    headers: ['Region', 'Delta'],
+    rows: [{ label: 'Zone A', values: [-12.5] }],
+  };
+  const negBA: ComparisonData = {
+    metric: 'Groundwater Change (m)',
+    before: { label: '2019', value: -2.5 },
+    after: { label: '2024', value: -8.1 },
+  };
+
+  assert(renderRaw(negTable).includes('-12.5'), 'renders negative tabular value');
+  const baHtml = renderRaw(negBA);
+  assert(baHtml.includes('-2.5') && baHtml.includes('-8.1'), 'renders negative before/after values');
+});
+
+// 18. Malformed before/after: before: null
+test('18. returns null for before: null', () => {
+  assert(
+    renderRaw({ metric: 'M', before: null, after: { label: 'After', value: '10%' } }) === '',
+    'before: null returns empty markup'
+  );
+});
+
+// 19. Malformed before/after: after: null
+test('19. returns null for after: null', () => {
+  assert(
+    renderRaw({ metric: 'M', before: { label: 'Before', value: '5%' }, after: null }) === '',
+    'after: null returns empty markup'
+  );
+});
+
+// 20. Malformed before/after: missing before.value
+test('20. returns null for missing before.value', () => {
+  assert(
+    renderRaw({ metric: 'M', before: { label: 'Before' }, after: { label: 'After', value: '10%' } }) === '',
+    'missing before.value returns empty markup'
+  );
+});
+
+// 21. Malformed before/after: missing after.value
+test('21. returns null for missing after.value', () => {
+  assert(
+    renderRaw({ metric: 'M', before: { label: 'Before', value: '5%' }, after: { label: 'After' } }) === '',
+    'missing after.value returns empty markup'
+  );
+});
+
+// 22. Malformed before/after: invalid before label
+test('22. returns null for invalid before.label', () => {
+  assert(
+    renderRaw({ metric: 'M', before: { label: '', value: '5%' }, after: { label: 'After', value: '10%' } }) === '',
+    'empty before.label returns empty markup'
+  );
+});
+
+// 23. Malformed before/after: invalid after label
+test('23. returns null for invalid after.label', () => {
+  assert(
+    renderRaw({ metric: 'M', before: { label: 'Before', value: '5%' }, after: { label: 42, value: '10%' } }) === '',
+    'non-string after.label returns empty markup'
+  );
+});
+
+// 24. Malformed before/after: invalid metric type
+test('24. returns null for invalid metric type', () => {
+  assert(
+    renderRaw({ metric: 123, before: { label: 'Before', value: '5%' }, after: { label: 'After', value: '10%' } }) === '',
+    'non-string metric returns empty markup'
+  );
+});
+
+// 25. Malformed before/after: object or array used as value
+test('25. returns null for object or array as before/after value', () => {
+  const objHtml = renderRaw({
+    metric: 'M',
+    before: { label: 'Before', value: { raw: 5 } },
+    after: { label: 'After', value: '10%' },
+  });
+  const arrHtml = renderRaw({
+    metric: 'M',
+    before: { label: 'Before', value: '5%' },
+    after: { label: 'After', value: [10] },
+  });
+  assert(objHtml === '' && !objHtml.includes('[object Object]'), 'object value rejected without leak');
+  assert(arrHtml === '', 'array value rejected');
+});
+
+// 26. Malformed NaN, Infinity, -Infinity
+test('26. rejects NaN, Infinity, and -Infinity in both tabular and before/after payloads', () => {
+  for (const bad of [Number.NaN, Number.POSITIVE_INFINITY, Number.NEGATIVE_INFINITY]) {
+    const tHtml = renderRaw({
+      headers: ['Scheme', 'Rate'],
+      rows: [{ label: 'SVS', values: [bad] }],
+    });
+    const baHtml = renderRaw({
+      metric: 'M',
+      before: { label: 'Before', value: bad },
+      after: { label: 'After', value: 10 },
+    });
+    assert(tHtml === '' && !tHtml.includes('NaN') && !tHtml.includes('Infinity'), `tabular rejects ${String(bad)}`);
+    assert(baHtml === '' && !baHtml.includes('NaN') && !baHtml.includes('Infinity'), `before/after rejects ${String(bad)}`);
+  }
+});
+
 console.log(`\nComparisonBlock Regression Tests: ${passed} passed, ${failed} failed`);
 process.exit(failed > 0 ? 1 : 0);
