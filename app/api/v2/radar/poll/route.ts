@@ -2,6 +2,7 @@ import { NextRequest, NextResponse } from 'next/server';
 import { RadarPipeline } from '@/services/radar/pipeline';
 import { MP_RADAR_SOURCES } from '@/data/radar/sources-mp';
 import { isValidCronRequest } from '@/lib/security/cron-auth';
+import { requireApiPermission } from '@/features/auth/require-role';
 
 export const maxDuration = 60;
 export const dynamic = 'force-dynamic';
@@ -36,15 +37,19 @@ export async function GET(req: NextRequest): Promise<NextResponse> {
 }
 
 async function handlePoll(req: NextRequest): Promise<NextResponse> {
-  const isCronAuthorized = isValidCronRequest(req);
-  const hasApiKey = Boolean(req.headers.get('x-api-key'));
-  const isAuthorized = isCronAuthorized || hasApiKey;
+  if (!isValidCronRequest(req)) {
+    const hasApiKey = Boolean(req.headers.get('x-api-key'));
+    if (!hasApiKey) {
+      return NextResponse.json(
+        { error: 'unauthorized: invalid or missing cron secret' },
+        { status: 401 }
+      );
+    }
 
-  if (!isAuthorized) {
-    return NextResponse.json(
-      { error: 'unauthorized: invalid or missing cron secret' },
-      { status: 401 }
-    );
+    const auth = await requireApiPermission('intel.newsroom', req);
+    if ('response' in auth) {
+      return auth.response;
+    }
   }
 
   try {

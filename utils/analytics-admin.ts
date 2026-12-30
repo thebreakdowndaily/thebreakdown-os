@@ -1,6 +1,8 @@
 import { NextRequest, NextResponse } from 'next/server';
 import type { AnalyticsEvent } from '@/utils/analytics';
 import { validateApiKeyAsync } from '@/utils/api-auth';
+import { getCurrentPrincipal } from '@/features/auth/principal';
+import { isAdminRole } from '@/features/auth/workspace-auth';
 
 interface EventStore {
   events: AnalyticsEvent[];
@@ -22,6 +24,16 @@ export function getAnalyticsStore(): EventStore {
 }
 
 export async function requireAnalyticsAdmin(request: NextRequest): Promise<NextResponse | null> {
+  // 1. Check authoritative session principal (owner / managing_editor, active status).
+  const sessionPrincipal = await getCurrentPrincipal();
+  if (sessionPrincipal) {
+    if (sessionPrincipal.status !== 'active' || !isAdminRole(sessionPrincipal.role)) {
+      return NextResponse.json({ error: 'Admin access required' }, { status: 403 });
+    }
+    return null;
+  }
+
+  // 2. Fallback to programmatic x-api-key authentication (admin/owner only).
   const key = request.headers.get('x-api-key');
   if (!key) return NextResponse.json({ error: 'Authentication required' }, { status: 401 });
 
