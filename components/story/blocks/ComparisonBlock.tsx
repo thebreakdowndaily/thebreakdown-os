@@ -1,31 +1,65 @@
 import React from 'react';
 import type { ComparisonData, BeforeAfterComparisonData, TabularComparisonData } from './types';
 
-function isTabularComparison(props: ComparisonData): props is TabularComparisonData {
-  const candidate = props as Partial<TabularComparisonData>;
-  return (
-    Array.isArray(candidate.headers) &&
-    candidate.headers.length > 0 &&
-    Array.isArray(candidate.rows) &&
-    candidate.rows.length > 0
-  );
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
 }
 
-function isBeforeAfterComparison(props: ComparisonData): props is BeforeAfterComparisonData {
-  const candidate = props as Partial<BeforeAfterComparisonData>;
-  return Boolean(
-    candidate.before &&
-      candidate.before.value !== undefined &&
-      candidate.before.value !== null &&
-      candidate.after &&
-      candidate.after.value !== undefined &&
-      candidate.after.value !== null
-  );
+function isNonEmptyString(value: unknown): value is string {
+  return typeof value === 'string' && value.trim().length > 0;
+}
+
+function isRenderableCellValue(value: unknown): value is string | number {
+  return typeof value === 'string' || (typeof value === 'number' && Number.isFinite(value));
+}
+
+function isTabularComparison(props: unknown): props is TabularComparisonData {
+  if (!isRecord(props)) return false;
+
+  const { headers, rows } = props;
+  if (!Array.isArray(headers) || headers.length < 2 || !headers.every(isNonEmptyString)) {
+    return false;
+  }
+
+  if (!Array.isArray(rows) || rows.length === 0) {
+    return false;
+  }
+
+  const expectedValueCount = headers.length - 1;
+
+  return rows.every((row) => {
+    if (!isRecord(row)) return false;
+    if (!isNonEmptyString(row.label)) return false;
+    if (!Array.isArray(row.values)) return false;
+    if (row.values.length !== expectedValueCount) return false;
+    return row.values.every(isRenderableCellValue);
+  });
+}
+
+function isBeforeAfterComparison(props: unknown): props is BeforeAfterComparisonData {
+  if (!isRecord(props)) return false;
+
+  const { metric, before, after } = props;
+  if (!isNonEmptyString(metric)) return false;
+  if (!isRecord(before) || !isRecord(after)) return false;
+
+  if (!isNonEmptyString(before.label) || !isRenderableCellValue(before.value)) {
+    return false;
+  }
+
+  if (!isNonEmptyString(after.label) || !isRenderableCellValue(after.value)) {
+    return false;
+  }
+
+  return true;
 }
 
 export default function ComparisonBlock(props: ComparisonData) {
   if (isTabularComparison(props)) {
-    const { title, headers, rows, description } = props;
+    const { headers, rows } = props;
+    const title = isNonEmptyString(props.title) ? props.title : undefined;
+    const description = isNonEmptyString(props.description) ? props.description : undefined;
+
     return (
       <section id="comparison" aria-label={title || 'Comparison'} className="py-8 sm:py-10">
         {title && (
@@ -59,7 +93,7 @@ export default function ComparisonBlock(props: ComparisonData) {
                     >
                       {row.label}
                     </th>
-                    {(Array.isArray(row.values) ? row.values : []).map((val, colIdx) => (
+                    {row.values.map((val, colIdx) => (
                       <td
                         key={`${rowIdx}-${colIdx}`}
                         className="px-4 py-3.5 text-[#D4D4D8] align-top"
@@ -84,7 +118,8 @@ export default function ComparisonBlock(props: ComparisonData) {
     return null;
   }
 
-  const { metric, before, after, description } = props;
+  const { metric, before, after } = props;
+  const description = isNonEmptyString(props.description) ? props.description : undefined;
 
   return (
     <section id="comparison" aria-label="Comparison" className="py-8 sm:py-10">
