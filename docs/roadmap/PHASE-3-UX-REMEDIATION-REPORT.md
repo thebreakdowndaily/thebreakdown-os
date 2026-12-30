@@ -99,5 +99,5 @@ status: PREVIEW VERIFIED — ALL 5 GATES PASSED — NOT PROMOTED TO PRODUCTION
 ### Public-Release Suitability Audit (11 Added/Updated Docs)
 - **Secrets / Credentials / DB URIs / Private IPs:** **`0` hits** across all 11 docs.
 - **Repository Visibility:** `thebreakdowndaily/thebreakdown-os` is **`PUBLIC`** (`isPrivate: false`, unchanged).
-- **Hygiene Note:** `docs/audits/THEBREAKDOWN_PLATFORM_BASELINE.md:51` contains one non-secret local Windows screenshot path (`C:/Users/...`) — safe to scrub in a follow-up cleanup if desired.
+- **Hygiene Note:** Local Windows screenshot path in `docs/audits/THEBREAKDOWN_PLATFORM_BASELINE.md:51` has been scrubbed and replaced with a repository-relative report reference (`0` local user-path hits remain across all 11 PR docs).
 - **Preview-only Vercel toolbar CSP:** `https://vercel.live/_next-live/feedback/feedback.js` warning is Preview-only; production `script-src` remains strict.

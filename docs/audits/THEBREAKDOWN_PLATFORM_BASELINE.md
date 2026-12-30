@@ -48,7 +48,7 @@ status: PHASE 0 BASELINE COMPLETE — NO APPLICATION CODE MODIFIED
 - **CSP vs. GA4 (P0/P1):** Every page on `https://thebreakdown.in` logs CSP blocks on `connect-src` (`analytics.google.com`, `www.google.com`, `stats.g.doubleclick.net`) and `img-src` (`www.google.co.in/ads/ga-audiences`). Note: the checked-out [`next.config.js`](../../next.config.js) already adds `analytics.google.com` and `*.analytics.google.com` to `connect-src`, but retains `'unsafe-inline' 'unsafe-eval'` in `script-src`.
 - **Archived Screenshots:**
   - Existing baseline archive (33 PNGs, 2026-12-26): [`docs/baseline-screenshots/`](../baseline-screenshots/) (covers homepage desktop/mobile, story crash & working story, topic, search, about, contact, newsletter, stories, 404, local dev 500).
-  - Fresh 2026-12-30 host-verified browser audit screenshot: `C:/Users/nitin/.gemini/antigravity/brain/400b563c-0699-4f34-9550-9c1f95dea297/browser_evidence/70357d57-1767-46ef-a985-fd8b542562d9/final_step_29.png`.
+  - Fresh 2026-12-30 host-verified browser audit screenshot: archived externally during the local browser-verification session (not committed to the repository; live verification evidence recorded in [`PHASE-2-STAGING-VALIDATION-REPORT.md`](../roadmap/PHASE-2-STAGING-VALIDATION-REPORT.md) and [`PHASE-3-UX-REMEDIATION-REPORT.md`](../roadmap/PHASE-3-UX-REMEDIATION-REPORT.md)).
 
 ---
 
