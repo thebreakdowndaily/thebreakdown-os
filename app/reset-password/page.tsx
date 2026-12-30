@@ -3,6 +3,7 @@
 import { FormEvent, useState } from 'react';
 import Link from 'next/link';
 import { supabase } from '@/features/auth/auth-client';
+import { MIN_PASSWORD_LENGTH, validatePassword } from '@/features/auth/password';
 
 export default function ResetPasswordPage() {
   const [password, setPassword] = useState('');
@@ -16,7 +17,8 @@ export default function ResetPasswordPage() {
     setError('');
     setSuccess(false);
 
-    if (password.length < 8) {
+    const passwordCheck = validatePassword(password);
+    if (!passwordCheck.valid) {
       setError('Choose a password with at least 8 characters.');
       return;
     }
@@ -66,7 +68,7 @@ export default function ResetPasswordPage() {
               <input
                 type="password"
                 autoComplete="new-password"
-                minLength={8}
+                minLength={MIN_PASSWORD_LENGTH}
                 required
                 value={password}
                 onChange={(event) => setPassword(event.target.value)}
@@ -78,7 +80,7 @@ export default function ResetPasswordPage() {
               <input
                 type="password"
                 autoComplete="new-password"
-                minLength={8}
+                minLength={MIN_PASSWORD_LENGTH}
                 required
                 value={confirmPassword}
                 onChange={(event) => setConfirmPassword(event.target.value)}

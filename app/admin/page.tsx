@@ -1,36 +1,27 @@
-'use client';
+import { authorizeWorkspace, WorkspaceAccessDenied } from '@/features/auth/workspace-server';
+import { intelRoleLabel } from '@/features/auth/roles';
 
-import { useAuth } from '@/features/auth/components/SessionProvider';
-import { AuthGuard } from '@/features/auth/components/AuthGuard';
-import { useRouter } from 'next/navigation';
+export const dynamic = 'force-dynamic';
 
-export default function AdminPage() {
-  return (
-    <AuthGuard>
-      <AdminContent />
-    </AuthGuard>
-  );
-}
-
-function AdminContent() {
-  const { user } = useAuth();
-  const router = useRouter();
-
-  if (user?.role !== 'admin') {
+export default async function AdminPage() {
+  const access = await authorizeWorkspace('admin', '/admin');
+  if (!access.authorized) {
     return (
-      <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'center', minHeight: '60vh', flexDirection: 'column', gap: 'var(--spacing-4)' }}>
-        <h1 style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, color: 'var(--color-text-primary)' }}>Access Denied</h1>
-        <p style={{ color: 'var(--color-text-secondary)', fontSize: 'var(--text-sm)' }}>You need admin privileges to access this page.</p>
-        <button onClick={() => { router.push('/newsroom'); }} style={{ padding: 'var(--spacing-2) var(--spacing-4)', background: 'var(--color-brand-400)', color: '#000', border: 'none', borderRadius: 'var(--radius-md)', cursor: 'pointer', fontSize: 'var(--text-sm)', fontWeight: 500 }}>
-          Go to Newsroom
-        </button>
-      </div>
+      <WorkspaceAccessDenied
+        surface="admin"
+        message="You need owner or managing editor privileges to access this page."
+      />
     );
   }
 
   return (
     <div style={{ maxWidth: 960, margin: '0 auto', padding: 'var(--spacing-8)' }}>
-      <h1 style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, marginBottom: 'var(--spacing-2)', color: 'var(--color-text-primary)' }}>Admin Panel</h1>
+      <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', marginBottom: 'var(--spacing-2)' }}>
+        <h1 style={{ fontSize: 'var(--text-2xl)', fontWeight: 700, color: 'var(--color-text-primary)' }}>Admin Panel</h1>
+        <span style={{ fontSize: 'var(--text-xs)', color: 'var(--color-text-secondary)' }}>
+          {intelRoleLabel(access.principal.role)}
+        </span>
+      </div>
       <p style={{ color: 'var(--color-text-secondary)', fontSize: 'var(--text-sm)', marginBottom: 'var(--spacing-8)' }}>System administration and configuration.</p>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(3, 1fr)', gap: 'var(--spacing-4)' }}>
         <div style={{ padding: 'var(--spacing-4)', background: 'var(--color-bg-secondary)', borderRadius: 'var(--radius-lg)', border: '1px solid var(--color-border-default)' }}>
