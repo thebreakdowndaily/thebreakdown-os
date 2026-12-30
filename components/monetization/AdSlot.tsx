@@ -20,21 +20,21 @@ export function AdSlot({ placement, storySlug }: AdSlotProps) {
     setIsSupporter(supporterStatus);
   }, []);
 
+  const clientId = process.env.NEXT_PUBLIC_ADSENSE_CLIENT;
+
   useEffect(() => {
-    if (!isSupporter && !initialized.current) {
+    if (!isSupporter && clientId && !initialized.current) {
       initialized.current = true;
       captureEvent('ad_slot_rendered', { placement });
-      
-      if (process.env.NEXT_PUBLIC_ADSENSE_CLIENT) {
-        try {
-          // @ts-ignore
-          (window.adsbygoogle = window.adsbygoogle || []).push({});
-        } catch (e) {
-          console.error('AdSense error', e);
-        }
+
+      try {
+        // @ts-ignore
+        (window.adsbygoogle = window.adsbygoogle || []).push({});
+      } catch (e) {
+        console.error('AdSense error', e);
       }
     }
-  }, [isSupporter, placement]);
+  }, [isSupporter, clientId, placement]);
 
   if (isSupporter) {
     return null;
@@ -47,7 +47,6 @@ export function AdSlot({ placement, storySlug }: AdSlotProps) {
   };
 
   const { width, height } = dimensions[placement];
-  const clientId = process.env.NEXT_PUBLIC_ADSENSE_CLIENT;
 
   if (clientId) {
     return (

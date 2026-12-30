@@ -1,13 +1,16 @@
 ---
 title: The Breakdown — Story-Agent Capability Matrix (Phase 0)
 date: 2026-12-30
-source_of_truth: services/newsroom/agents/registry.ts & services/newsroom/skills/registry.ts
-status: VERIFIED AGAINST CHECKED-OUT SOURCE
+source_of_truth: feature/ce-live-001-acceptance (NOT yet on main)
+status: WORKING-TREE INVENTORY ONLY — NOT INTEGRATED INTO MAIN IN PR #221
 ---
 
 # Story-Agent Capability Matrix
 
-> **Key Forensic Finding — Registry Drift:**
+> **Branch Scope Warning (`PR #221`):**
+> The source files inventoried below (`services/newsroom/agents/registry.ts` and `services/newsroom/skills/registry.ts`) exist on the separate working tree `feature/ce-live-001-acceptance` and were **excluded from PR #221** because they are not present on `origin/main`. This matrix documents those working-tree findings as context for a future, separately verified integration PR — it does **not** describe runtime code integrated into `main` by PR #221.
+
+> **Key Forensic Finding — Registry Drift (Observed on `feature/ce-live-001-acceptance`):**
 > 1. [`services/newsroom/agents/registry.ts`](../../services/newsroom/agents/registry.ts) registers **23 agents** (**10 legacy `agent-*` + 13 specialized v2 TB-NOS agents**). [`.agents/AGENTS.md`](../../.agents/AGENTS.md) only documents the 10 legacy agents.
 > 2. **Skill-ID Drift:** `agents/registry.ts` assigns `requiredSkills` IDs that **do not match** [`services/newsroom/skills/registry.ts`](../../services/newsroom/skills/registry.ts) starting around `SK-15`–`SK-24` (e.g., `AdversarialReviewerAgent` references `SK-21`, which in `skills/registry.ts` is `untrusted-text-inspection` for `InvestigativeResearcherAgent`; `PublicationAgent` references `SK-23`, which in `skills/registry.ts` is `editorial-quality-evaluation` for `SeniorEditorAgent`).
 > 3. **Universal Forbidden Operations (Enforced by `NewsroomPermissionGuard`):** Every agent is blocked from `direct_db_write`, `claim_self_approval`, `human_verification_creation`, `audit_record_forgery`, `source_snapshot_mutation`, `direct_story_publish`, `bypass_gate_evaluation`, `unbounded_network_crawl`, `secret_access`, `arbitrary_http_fetch`, and `mint_eic_authorization`.
