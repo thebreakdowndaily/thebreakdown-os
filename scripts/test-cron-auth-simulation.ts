@@ -1,3 +1,4 @@
+import { randomBytes } from 'node:crypto';
 import { NextRequest } from 'next/server';
 import { middleware } from '../middleware';
 
@@ -6,7 +7,7 @@ async function runAuthSimulation() {
   console.log('THE BREAKDOWN — CRON EDGE AUTHENTICATION SIMULATION');
   console.log('================================================================');
 
-  process.env.CRON_SECRET = 'test_cron_secret_abc123';
+  process.env.CRON_SECRET = randomBytes(16).toString('hex');
 
   // Case 1: Missing credentials
   const req1 = new NextRequest(new URL('http://localhost:3000/api/v2/newsroom/observations/pull'), {

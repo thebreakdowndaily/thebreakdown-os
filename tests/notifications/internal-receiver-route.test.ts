@@ -1,10 +1,11 @@
+import { randomBytes } from 'node:crypto';
 import { describe, it, expect, beforeEach, afterEach } from 'vitest';
 import { NextRequest } from 'next/server';
 import { POST, GET, PUT, DELETE, PATCH } from '@/app/api/v2/newsroom/alerts/webhook/route';
 import { signWebhookPayload } from '@/services/notifications';
 
 describe('Internal Newsroom Alert Webhook Receiver Route (/api/v2/newsroom/alerts/webhook)', () => {
-  const TEST_SECRET = 'internal-test-receiver-secret-2026';
+  const TEST_SECRET = randomBytes(16).toString('hex');
   const originalEnv = process.env.RADAR_ALERT_WEBHOOK_SECRET;
 
   beforeEach(() => {
