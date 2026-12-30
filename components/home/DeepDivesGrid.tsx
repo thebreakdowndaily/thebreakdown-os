@@ -40,32 +40,40 @@ export default function DeepDivesGrid({ deepDives }: DeepDivesGridProps) {
         </div>
 
         <div className="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-8">
-          {deepDives.map((item) => (
-            <article
-              key={item.slug}
-              className="flex flex-col rounded-xl bg-neutral-900 border border-neutral-800 overflow-hidden group hover:border-neutral-700 transition-colors"
-            >
-              <Link
-                href={`/story/${item.slug}`}
-                className="block aspect-[16/10] bg-neutral-950 relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
-                tabIndex={-1}
-                aria-hidden="true"
+          {deepDives.map((item) => {
+            const imagePresentation = getStoryImagePresentation(item);
+            const hasApprovedImage =
+              Boolean(imagePresentation.src) &&
+              !imagePresentation.isFallback &&
+              !imagePresentation.src.startsWith('/images/placeholders/');
+            return (
+              <article
+                key={item.slug}
+                className="flex flex-col rounded-xl bg-neutral-900 border border-neutral-800 overflow-hidden group hover:border-neutral-700 transition-colors"
               >
-                {item.heroImage ? (
-                  <img
-                    src={getStoryImagePresentation(item).src}
-                    alt=""
-                    className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
-                  />
+                {hasApprovedImage ? (
+                  <Link
+                    href={`/story/${item.slug}`}
+                    className="block aspect-[16/10] bg-neutral-950 relative overflow-hidden focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-400"
+                    tabIndex={-1}
+                    aria-hidden="true"
+                  >
+                    <img
+                      src={imagePresentation.src}
+                      alt=""
+                      className="w-full h-full object-cover group-hover:scale-105 transition-transform duration-700"
+                    />
+                    <div className="absolute top-3 left-3 bg-neutral-950/90 backdrop-blur border border-neutral-800 text-[10px] uppercase font-mono tracking-widest text-emerald-400 px-2.5 py-1 rounded">
+                      {item.category}
+                    </div>
+                  </Link>
                 ) : (
-                  <div className="w-full h-full flex items-center justify-center bg-neutral-900 text-neutral-600 font-serif text-lg font-bold">
-                    INVESTIGATION
+                  <div className="px-6 pt-5">
+                    <span className="inline-block bg-neutral-950 border border-neutral-800 text-[10px] uppercase font-mono tracking-widest text-emerald-400 px-2.5 py-1 rounded">
+                      {item.category}
+                    </span>
                   </div>
                 )}
-                <div className="absolute top-3 left-3 bg-neutral-950/90 backdrop-blur border border-neutral-800 text-[10px] uppercase font-mono tracking-widest text-emerald-400 px-2.5 py-1 rounded">
-                  {item.category}
-                </div>
-              </Link>
 
               <div className="p-6 flex-1 flex flex-col justify-between space-y-4">
                 <div className="space-y-3">
@@ -103,7 +111,8 @@ export default function DeepDivesGrid({ deepDives }: DeepDivesGridProps) {
                 </div>
               </div>
             </article>
-          ))}
+            );
+          })}
         </div>
       </div>
     </section>

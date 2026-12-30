@@ -572,7 +572,7 @@ export function resolveNextBestUnderstanding(
   return {
     storySlug,
     storyTitle,
-    rationale: override?.customRationale || `Cognitive roadmap dynamically generated based on primary entity [${story?.primaryEntityId || 'none'}], policy category [${story?.category || 'general'}], and verified policy interventions.`,
+    rationale: override?.customRationale || `Recommended reading path based on this story's topic and related coverage.`,
     suppressPrerequisite: override?.suppressPrerequisite ?? false,
     steps: finalSteps.slice(0, 4),
   };

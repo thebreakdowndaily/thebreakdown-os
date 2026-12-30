@@ -18,7 +18,7 @@
  * Google News XML namespace. This route returns raw XML.
  */
 
-import { bootstrapServices } from '@/lib/bootstrap';
+import { bootstrapServices } from '@/services/bootstrap';
 
 const SITE_URL = 'https://thebreakdown.in';
 const PUBLICATION_NAME = 'The Breakdown';
@@ -31,15 +31,30 @@ export async function GET(): Promise<Response> {
   const now = Date.now();
   const cutoff = new Date(now - NEWS_WINDOW_MS);
 
-  // Fetch published stories from the service layer
-  const services = bootstrapServices({ publicOnly: true });
-  const firstPage = await services.stories.getPublicStorySummaries({ page: 1, pageSize: 100 });
-  const allStories = [...firstPage.data];
-  const totalStories = Math.min(firstPage.meta?.total ?? firstPage.data.length, 200);
-  const totalPages = Math.ceil(totalStories / 100);
-  if (totalPages > 1) {
-    const secondPage = await services.stories.getPublicStorySummaries({ page: 2, pageSize: 100 });
-    allStories.push(...secondPage.data);
+  // Fetch published stories from the canonical async service layer (preserving summary projection)
+  let allStories;
+  try {
+    const services = await bootstrapServices();
+    const firstPage = await services.stories.getPublicStorySummaries({ page: 1, pageSize: 100 });
+    allStories = [...firstPage.data];
+    const totalStories = Math.min(firstPage.meta?.total ?? firstPage.data.length, 200);
+    const totalPages = Math.ceil(totalStories / 100);
+    if (totalPages > 1) {
+      const secondPage = await services.stories.getPublicStorySummaries({ page: 2, pageSize: 100 });
+      allStories.push(...secondPage.data);
+    }
+  } catch (error) {
+    console.error('[news-sitemap.xml] Failed to load public stories:', error);
+    return new Response(
+      '<?xml version="1.0" encoding="UTF-8"?><error>News sitemap temporarily unavailable</error>',
+      {
+        status: 503,
+        headers: {
+          'Content-Type': 'application/xml; charset=utf-8',
+          'Cache-Control': 'no-store',
+        },
+      }
+    );
   }
 
   // Filter to only stories published within the news window
