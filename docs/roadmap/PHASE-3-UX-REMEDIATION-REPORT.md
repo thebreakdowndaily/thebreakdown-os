@@ -57,7 +57,47 @@ status: PREVIEW VERIFIED — ALL 5 GATES PASSED — NOT PROMOTED TO PRODUCTION
 
 ---
 
-## 4. Updated Risk Register & Final Closure (404 Fix)
-1. **404 page remediation (`IMPLEMENTED & TESTED`):** Fixed `app/not-found.tsx` — removed duplicate `— The Breakdown` suffix from `metadata.title` (now `'Page Not Found'`, composing once via `app/layout.tsx` template) and converted nested `<main id="main-content">` to `<div>` with `role="alert"` (preserving design, SearchBar, suggested links, and CTA).
-2. **Preview-only Vercel toolbar CSP:** `https://vercel.live/_next-live/feedback/feedback.js` warning is Preview-only; production `script-src` remains strict.
-3. **Phase 4 queued items:** CSP nonce migration, Reader Story AI (`Ask The Breakdown`), and porting `services/newsroom/` registry fixes from Gate 0 backup.
+## 4. Final-Head Verification (`08af0dda`), Review Checklist & Public-Release Audit
+
+### Final-Head Browser Verification (`08af0dda5b9ae87a436a6e89f41a453f83214bbe`) — **7/7 Checks Across 6 Unique Routes**
+- **Preview URL:** `https://thebreakdown-p88rg6q2h-bholebababhakti108-makers-projects.vercel.app` (Deployment ID `8951743981`)
+- **Checks:**
+  1. `/non-existent-final-gate-404` (`1440×900`): HTTP `404`, `mainCount: 1`, `"Page Not Found — The Breakdown"`, `0` app/hydration errors.
+  2. `/non-existent-final-gate-404` (`375×812`): HTTP `404`, `mainCount: 1`, `"Page Not Found — The Breakdown"`, `0` overflow, `0` app/hydration errors.
+  3. `/` (`1440×900`): HTTP `200`, `mainCount: 1`, `0` `#418` hydration errors, `0` Investigation `<img>`s, `"No false confidence."`.
+  4. `/story/accountability-in-india` (`1440×900`): HTTP `200`, `mainCount: 1`, dark Reading Mode pills, no debug/ad slots.
+  5. `/search?q=India` (`1440×900`): HTTP `200`, `mainCount: 1`, real categories (`0` `GENERAL`), single `<title>`, `1` clear button.
+  6. `/topic/economy` (`1440×900`): HTTP `200`, `mainCount: 1`, inline desktop nav visible.
+  7. `/login` (`1440×900`): HTTP `200`, `mainCount: 1`, inline desktop nav visible.
+
+### CI & Security Gates on `08af0dda`
+- `1. Validate & Test (CI)` (POP-1.0): **`success`**
+- `Continuous Integration & Release Gates` (both runs): **`success`**
+- `Audit Framework (verify)`: **`success`**
+- `OSV` dependency scan: **`success`**
+- `Gitleaks` secret scan: **`success`**
+- `Vercel Preview` (`8951743981`) & `Vercel Preview Comments`: **`success`**
+
+### Technical Review Checklist (All 30 Changed Files / 4 Feature Commits)
+- [x] `components/story/blocks/KeyNumbersBlock.tsx` — null/array filtering only; no data mutation.
+- [x] `components/home/DeepDivesGrid.tsx` — omits empty/placeholder `<img>` safely.
+- [x] `components/monetization/AdSlot.tsx` — returns `null` when unprovisioned (no stub sponsor box).
+- [x] `components/home/MissionBar.tsx` — copy fix (`"No false confidence."`).
+- [x] `lib/comprehension/next-best-understanding.ts` — removed internal debug template string.
+- [x] `app/news-sitemap.xml/route.ts` — async `@/services/bootstrap` (0-arg), preserves `getPublicStorySummaries`, returns HTTP `503` on error.
+- [x] `lib/newsletter/provider.ts` — checks both `BEEHIIV_API_KEY` and `BEEHIIV_PUB_ID`.
+- [x] `next.config.js` — adds GA4 hosts to `connect-src` only; no `script-src` weakening.
+- [x] `components/navigation/Navigation.tsx` — `Escape` closes mobile drawer; `44×44px` touch targets.
+- [x] `types/canonical.ts`, `services/search/service.ts`, `app/search/page.tsx`, `components/ui/SearchBar.tsx` — indexes/renders real story categories, single `<title>`, `noindex, follow`, single clear icon.
+- [x] `layouts/SearchLayout.tsx`, `components/rxs/StoryShell.tsx`, `app/not-found.tsx` — eliminates nested `<main>` landmarks and 404 double `<title>`.
+- [x] `components/knowledge-library/reader/ReadingModeToggle.tsx` — dark theme, readable labels, `44px` mobile targets.
+- [x] `components/rxs/StoryHero.tsx` — `timeZone: 'UTC'` date formatting.
+- [x] `CHANGELOG.md` + 10 docs under `docs/{architecture,audits,newsroom,roadmap,security}/`.
+- [x] **Zero changes** to `supabase/migrations`, `middleware`, `.env`, `release-broker`, `authority-model`, `publication-gate`, or `.github/workflows/`.
+- [ ] **Independent human code review:** Required (`reviewDecision: REVIEW_REQUIRED`, `reviews: []`).
+
+### Public-Release Suitability Audit (11 Added/Updated Docs)
+- **Secrets / Credentials / DB URIs / Private IPs:** **`0` hits** across all 11 docs.
+- **Repository Visibility:** `thebreakdowndaily/thebreakdown-os` is **`PUBLIC`** (`isPrivate: false`, unchanged).
+- **Hygiene Note:** `docs/audits/THEBREAKDOWN_PLATFORM_BASELINE.md:51` contains one non-secret local Windows screenshot path (`C:/Users/...`) — safe to scrub in a follow-up cleanup if desired.
+- **Preview-only Vercel toolbar CSP:** `https://vercel.live/_next-live/feedback/feedback.js` warning is Preview-only; production `script-src` remains strict.
