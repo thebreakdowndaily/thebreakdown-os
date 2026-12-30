@@ -115,6 +115,7 @@ steps:
     depends_on: [website]
 
   - id: publish
+    # Terminal completion marker only; no external publication is executed.
     timeout: 0
     retries: 0
     terminal: true
@@ -134,9 +135,4 @@ failure:
 
 on_success:
   memory_update: true
-  publish: true
-
-
-
-
-
+  publish: false

@@ -345,6 +345,51 @@ export const SPECIALIST_AGENT_CONTRACTS: Record<SpecialistAgentId, SpecialistAge
   },
 };
 
+export type SpecialistPolicyBinding = {
+  profile: 'newsroom';
+  version: '1.0';
+  policyPaths: readonly string[];
+};
+
+/**
+ * Exhaustive policy map for the independent 21-role newsroom handoff system.
+ * A model host must load these files before specialist model work. This map
+ * does not, by itself, prove prompt injection in an external host.
+ */
+const NEWSROOM_BASE_POLICY_PATHS = [
+  '.opencode/policies/universal-agent-integrity.md',
+  '.opencode/policies/editorial-constitution-inheritance.md',
+] as const;
+
+const NEWSROOM_NARRATIVE_POLICY_PATHS = [
+  ...NEWSROOM_BASE_POLICY_PATHS,
+  '.opencode/policies/narrative-style-guide.md',
+] as const;
+
+export const SPECIALIST_AGENT_POLICY_BINDINGS = {
+  editor_in_chief: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  managing_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  assignment_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  desk_researcher: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  reporter: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  investigative_reporter: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  data_journalist: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  live_desk_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  independent_fact_checker: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  evidence_researcher: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  claim_verification_specialist: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  source_verification_specialist: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  copy_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  standards_ethics_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  legal_risk_reviewer: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  independent_editorial_reviewer: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_NARRATIVE_POLICY_PATHS },
+  publishing_producer: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  multimedia_producer: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  seo_geo_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  audience_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+  corrections_editor: { profile: 'newsroom', version: '1.0', policyPaths: NEWSROOM_BASE_POLICY_PATHS },
+} satisfies Record<SpecialistAgentId, SpecialistPolicyBinding>;
+
 export interface AgentHandoffEvent {
   id: string;
   runId: string;
@@ -354,6 +399,7 @@ export interface AgentHandoffEvent {
   toStage: ProductionWorkflowStage;
   actorId: string;
   authorId?: string;
+  policyBindings: { version: '1.0'; from: readonly string[]; to: readonly string[] };
   status: 'accepted' | 'blocked' | 'escalated';
   reason?: string;
   timestamp: string;
@@ -376,6 +422,17 @@ export function executeAgentHandoff(params: {
     throw new Error('Unknown specialist agent in handoff.');
   }
 
+  const fromPolicy = SPECIALIST_AGENT_POLICY_BINDINGS[params.fromAgent];
+  const toPolicy = SPECIALIST_AGENT_POLICY_BINDINGS[params.toAgent];
+  if (!fromPolicy || !toPolicy) {
+    throw new Error('Missing mandatory newsroom policy binding; handoff blocked.');
+  }
+  const policyBindings = {
+    version: '1.0' as const,
+    from: fromPolicy.policyPaths,
+    to: toPolicy.policyPaths,
+  };
+
   // Prevent author self-approval on independent verification/review/approval stages
   if (
     toContract.requiresHumanIdentity &&
@@ -390,6 +447,7 @@ export function executeAgentHandoff(params: {
       toAgent: params.toAgent,
       fromStage: fromContract.stage,
       toStage: toContract.stage,
+      policyBindings,
       actorId: params.actorId,
       authorId: params.authorId,
       status: 'blocked',
@@ -407,6 +465,7 @@ export function executeAgentHandoff(params: {
       toAgent: params.toAgent,
       fromStage: fromContract.stage,
       toStage: toContract.stage,
+      policyBindings,
       actorId: params.actorId,
       authorId: params.authorId,
       status: 'blocked',
@@ -424,6 +483,7 @@ export function executeAgentHandoff(params: {
       toAgent: params.toAgent,
       fromStage: fromContract.stage,
       toStage: toContract.stage,
+      policyBindings,
       actorId: params.actorId,
       authorId: params.authorId,
       status: 'escalated',
@@ -440,6 +500,7 @@ export function executeAgentHandoff(params: {
     toAgent: params.toAgent,
     fromStage: fromContract.stage,
     toStage: toContract.stage,
+    policyBindings,
     actorId: params.actorId,
     authorId: params.authorId,
     status: 'accepted',

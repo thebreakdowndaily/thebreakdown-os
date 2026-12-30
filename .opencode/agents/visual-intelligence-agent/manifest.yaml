@@ -9,7 +9,7 @@ codename: "graphics-editor"
 classification:
   tier: editorial
   department: visuals
-  autonomy: high
+  autonomy: low
 
 inputs:
   - story.json          # Writer output

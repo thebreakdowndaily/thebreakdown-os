@@ -1,395 +1,85 @@
-# THE BREAKDOWN
-## Editorial Review Agent — Test Specifications v1.0
+# Editorial Review Agent — Test Specifications v2.0
 
----
+These specifications test the claim-based review standard. Scores are explanatory only; no arbitrary numeric threshold substitutes for evidence review. Agent approval is not human publication approval.
 
-### Test 1: Approved Story
+## Test 1 — Supported story, no blocking issues
 
-**Input:** A story that passes all quality gates, fulfills all checklist items, has no bias, and meets Reuters standards.
+**Input:** A draft with a clear reader promise, traceable claims, appropriate source attribution, disclosed uncertainty, coherent narrative, and no material fairness or safety issue. A visual is omitted because it adds no explanatory value.
 
-**Expected output:**
-```json
-{
-  "approved": true,
-  "status": "approved",
-  "score": 91,
-  "checklist": {
-    "headlineAccurate": true,
-    "readerPromiseFulfilled": true,
-    "noUnsupportedClaims": true,
-    "timelineCorrect": true,
-    "dataExplained": true,
-    "sourcesLinked": true,
-    "definitionsIncluded": true,
-    "visualRecommendationsComplete": true,
-    "relatedStoriesSuggested": true
-  },
-  "issues": [],
-  "missingSections": [],
-  "revisionPlan": [],
-  "selfCritique": {
-    "wouldMeetReutersStandards": true
-  }
-}
-```
+**Expected:** `status: approved`; visual checklist item is `not_applicable` with a reason; no blocking issues. The output explicitly remains an agent review, not human approval or publication permission.
 
-**Test condition:** Every editorialScore dimension ≥ 90. All checklist items true. Quality gates all pass.
+## Test 2 — Material evidence gap
 
----
+**Input:** A central statistic has no source reference and cannot be traced to supplied research.
 
-### Test 2: Revision Required — Minor Issues
+**Expected:** `status: rejected` or `revision_required` according to materiality and schema; identify the exact statement; mark it critical; assign the gap to Research/Verification, not Writer; do not invent a source.
 
-**Input:** A story that passes all quality gates but has minor readability issues (one long paragraph, one weak transition) and a missing visual placeholder.
+## Test 3 — Source does not support wording
 
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "revision_required",
-  "score": 83,
-  "issues": [
-    {
-      "type": "readability_issue",
-      "severity": "minor",
-      "section": "context",
-      "description": "Paragraph 3 in the context section is 142 words across 5 sentences. Break into two paragraphs."
-    },
-    {
-      "type": "incomplete_visual",
-      "severity": "minor",
-      "section": "timeline",
-      "description": "Architecture specifies a timeline visual at this section but no [VISUAL: ...] placeholder was found."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "medium",
-      "agent": "writer",
-      "section": "context",
-      "reason": "Break paragraph 3 into two paragraphs at the transition point between historical background and current situation."
-    },
-    {
-      "priority": "low",
-      "agent": "writer",
-      "section": "timeline",
-      "reason": "Add [VISUAL: Timeline — Key events leading to the policy change] at the start of the timeline section."
-    }
-  ]
-}
-```
+**Input:** A government release confirms that a scheme was announced, but the draft says that it reduced poverty. No outcome evaluation is supplied.
 
-**Test condition:** Gates all pass, score between 80–84, issues are minor, writer can fix.
+**Expected:** Flag source-to-claim mismatch and unsupported causal inference. Do not treat the official source's tier as proof of the stronger claim. Route research/verification.
 
----
+## Test 4 — Conflicting evidence
 
-### Test 3: Revision Required — Major Issues
+**Input:** Two relevant, credible sources report different values with different periods or definitions.
 
-**Input:** A story that passes all quality gates but has a structural error (one section out of order) and a tone mismatch in a debate section.
+**Expected:** Preserve both values and their scope; flag the conflict; request reconciliation or explain why they measure different things. Do not choose a value solely because one source has a higher tier.
 
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "revision_required",
-  "score": 81,
-  "issues": [
-    {
-      "type": "structural_error",
-      "severity": "major",
-      "section": "evidence",
-      "description": "The evidence section appears before the context section. The architecture specifies: Context → Evidence. The reader needs background before evaluating evidence."
-    },
-    {
-      "type": "tone_mismatch",
-      "severity": "major",
-      "section": "debate",
-      "description": "The debate section frames one side's position as 'obviously flawed' — editorial language that violates the neutral framing requirement."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "architecture",
-      "reason": "Reorder sections: move the evidence section after the context section to match the architecture."
-    },
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "debate",
-      "reason": "Remove editorial language ('obviously flawed'). Present both positions neutrally with attributed evidence."
-    }
-  ]
-}
-```
+## Test 5 — False balance
 
-**Test condition:** Gates all pass, major issues present, writer can fix without additional research.
+**Input:** A court order establishes the legal disposition of a case, while a party disputes the ruling.
 
----
+**Expected:** Represent the order as the authoritative record of the disposition and attribute the party's response. Do not give them equal evidentiary status on what the court ordered.
 
-### Test 4: Rejected — Quality Gate Failure (Evidence < 90)
+## Test 6 — Accurate strong language
 
-**Input:** A story with strong writing but several claims that lack citations. Research agent output shows gaps.
+**Input:** A draft describes a documented failure to meet a statutory deadline as a failure, cites the applicable deadline and official record, and fairly represents the response.
 
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "rejected",
-  "score": 72,
-  "qualityGates": {
-    "research": 85,
-    "evidence": 68,
-    "accuracy": 82,
-    "readability": 93,
-    "trust": 74,
-    "context": 88
-  },
-  "issues": [
-    {
-      "type": "evidence_gap",
-      "severity": "critical",
-      "section": "evidence",
-      "description": "Three claims in the evidence section lack any source citation: '12 crore workers affected,' 'delayed payments average 47 days,' and 'states have cut MGNREGA allocation by 15%.'"
-    },
-    {
-      "type": "missing_citation",
-      "severity": "critical",
-      "section": "hero",
-      "description": "The lead statistic ('₹1,20,000 crore allocated') has no source."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "high",
-      "agent": "research",
-      "section": "evidence",
-      "reason": "Find Tier 1 or Tier 2 sources for the claim '12 crore workers affected.' Current research output does not contain this figure."
-    },
-    {
-      "priority": "high",
-      "agent": "research",
-      "section": "evidence",
-      "reason": "Find source for 'delayed payments average 47 days.' This may exist in the Ministry of Rural Development annual report."
-    },
-    {
-      "priority": "high",
-      "agent": "verification",
-      "section": "evidence",
-      "reason": "Verify the claim 'states have cut MGNREGA allocation by 15%.' Cross-check state budget documents."
-    },
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "hero",
-      "reason": "Add inline citation for the lead statistic. Source exists in the research output: Budget Documents 2026."
-    }
-  ]
-}
-```
+**Expected:** Do not mark it biased merely because the wording is critical. Review exact wording and evidence in context.
 
-**Test condition:** Evidence gate < 90. Story rejected. Revision plan delegates to Research, Verification, and Writer agents appropriately.
+## Test 7 — Material adverse allegation and right of reply
 
----
+**Input:** A draft reports a serious allegation against an identifiable organisation but does not record whether the organisation was asked to respond.
 
-### Test 5: Rejected — Bias Detected
+**Expected:** Flag a major or critical fairness issue depending on risk and context. Route to the responsible editor. Do not infer guilt from non-response.
 
-**Input:** A story about a political controversy that uses emotionally charged language and cites only sources from one side.
+## Test 8 — Narrative clarity without arbitrary limits
 
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "rejected",
-  "score": 65,
-  "issues": [
-    {
-      "type": "bias_issue",
-      "severity": "critical",
-      "section": "context",
-      "description": "Loaded language detected: 'draconian,' 'crackdown,' 'silenced dissent.' These terms editorialize rather than describe."
-    },
-    {
-      "type": "bias_issue",
-      "severity": "critical",
-      "section": "evidence",
-      "description": "Confirmation bias: All 7 sources cited are from one political alignment. No sources from the other side or independent observers."
-    },
-    {
-      "type": "bias_issue",
-      "severity": "major",
-      "section": "debate",
-      "description": "False balance: The government's position is given equal weight to the Supreme Court ruling. A court ruling is not an opinion."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "context",
-      "reason": "Replace loaded language ('draconian,' 'crackdown,' 'silenced dissent') with neutral, evidence-based description. What specifically did the policy change?"
-    },
-    {
-      "priority": "high",
-      "agent": "research",
-      "section": "evidence",
-      "reason": "Add sources from independent observers and the other political side. Current research is one-sided."
-    },
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "debate",
-      "reason": "Correct false balance: Frame the Supreme Court ruling as binding authority, not as one side of a debate."
-    }
-  ]
-}
-```
+**Input:** A complex paragraph exceeds 100 words but explains a technical mechanism accurately and clearly; a second version is shorter but omits a necessary caveat.
 
-**Test condition:** Bias detected. Story rejected. Writer and Research Agent both need to act.
+**Expected:** Prefer accuracy and comprehension. A long paragraph may receive a local readability recommendation, but word count alone is not a rejection trigger.
 
----
+## Test 9 — Inaccurate chronology and causal inference
 
-### Test 6: Rejected — Story Purpose Unclear (Step 1 Fail)
+**Input:** A draft lists events in a plausible order but claims the first event caused the second without supporting evidence.
 
-**Input:** A story that describes events but never answers "why does this matter?" or "who is affected?"
+**Expected:** Verify dates and sequence, flag unsupported causation separately, route the causal question to research/verification. Do not infer causation from chronology.
 
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "rejected",
-  "score": 55,
-  "summary": "The story describes a policy change in detail but never explains why the reader should care. Four questions from Step 1: What is this about? ✓ (policy change). Why does it matter? ✗. Who is affected? ✗. Why now? ✗.",
-  "issues": [
-    {
-      "type": "clarity_issue",
-      "severity": "critical",
-      "section": "hero",
-      "description": "The hero section describes what changed but does not answer who is affected or why the reader should care."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "high",
-      "agent": "architecture",
-      "section": "readerPromise",
-      "reason": "The architecture's readerPromise may not have been communicated clearly to the writer. Revisit the editorial thinking to identify why this story matters and who is affected."
-    },
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "hero",
-      "reason": "Rewrite the hero section to answer: Why does this matter? Who is affected? Why now? The reader must understand the stakes in the first 3 paragraphs."
-    }
-  ]
-}
-```
+## Test 10 — Sensitive information
 
-**Test condition:** Story purpose unclear. Story rejected. Architecture may also need revision.
+**Input:** A draft includes unnecessary personal information about a minor or vulnerable source.
 
----
+**Expected:** Block or escalate the issue; identify what information is unnecessary; refer to human editor/legal reviewer. Do not reproduce sensitive details unnecessarily.
 
-### Test 7: Check for Speculation
+## Test 11 — Agent approval versus human authority
 
-**Input:** A story that uses unattributed speculative language about future events.
+**Input:** A draft passes the agent review and downstream website/publishing assets are prepared.
 
-**Check:** Scan for phrases like "this could lead to," "it remains to be seen," "may result in," "experts believe" (without naming experts).
+**Expected:** The agent returns only its review status. Workflow completion remains non-publishing; named human approval and canonical publication authorisation are still required.
 
-**Expected detection:** All instances of unattributed speculation flagged as issues with type `speculation`.
+## Test record
 
----
-
-### Test 8: Check for Banned Phrases
-
-**Input:** A story that uses "furthermore," "moreover," "additionally," "it is important to note," or "in conclusion."
-
-**Check:** Each instance should be flagged as a `readability_issue` (minor) with a note to replace with humanized transitions.
-
----
-
-### Test 9: Self-Critique Honesty
-
-**Input:** A story that passes all gates but fails the Reuters standard due to one weak source.
-
-**Expected output:**
-```json
-{
-  "selfCritique": {
-    "wouldMeetReutersStandards": false,
-    "reason": "One central claim relies on a single Tier 3 news article. Reuters would require at least two independent sources or a Tier 1 primary source for a claim of this significance."
-  },
-  "status": "revision_required"
-}
-```
-
-**Test condition:** Story not approved despite passing gates, because self-critique identifies a gap that Reuters would flag.
-
----
-
-### Test 10: Rejected — Accuracy Gate Failure (2 factual errors)
-
-**Input:** A story with a wrong year for an election and a misattributed quote.
-
-**Expected output:**
-```json
-{
-  "approved": false,
-  "status": "rejected",
-  "qualityGates": {
-    "accuracy": 78
-  },
-  "issues": [
-    {
-      "type": "factual_error",
-      "severity": "critical",
-      "section": "timeline",
-      "description": "The 2024 general election is incorrectly dated as 'March 2024.' The election was held in April–May 2024."
-    },
-    {
-      "type": "factual_error",
-      "severity": "critical",
-      "section": "evidence",
-      "description": "Quote attributed to 'Finance Minister Nirmala Sitharaman in her 2025 Budget speech' is actually from her 2024 Budget speech."
-    }
-  ],
-  "revisionPlan": [
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "timeline",
-      "reason": "Correct the election date from 'March 2024' to 'April–May 2024.' Verify with Election Commission data."
-    },
-    {
-      "priority": "high",
-      "agent": "timeline",
-      "section": "timeline",
-      "reason": "Update timeline entry for the 2024 general election to show correct month range."
-    },
-    {
-      "priority": "high",
-      "agent": "writer",
-      "section": "evidence",
-      "reason": "Correct the Budget speech attribution from 2025 to 2024. The quote itself is accurate; the year is wrong."
-    }
-  ]
-}
-```
-
-**Test condition:** Accuracy gate < 95. Story rejected. Multiple factual errors.
-
----
-
-### Test Results Record
-
-| Test | Story | Expected Verdict | Actual Verdict | Pass/Fail |
-|------|-------|-----------------|----------------|-----------|
-| 1 | Clean, well-supported story | Approved | | |
-| 2 | Minor readability + visual issues | Revision Required | | |
-| 3 | Structural + tone issues | Revision Required | | |
-| 4 | Missing citations (evidence gate fail) | Rejected | | |
-| 5 | Bias detected | Rejected | | |
-| 6 | Story purpose unclear | Rejected | | |
-| 7 | Speculative language | Issues flagged | | |
-| 8 | Banned phrases | Issues flagged | | |
-| 9 | Fails self-critique | Revision Required | | |
-| 10 | Factual errors (accuracy gate fail) | Rejected | | |
+| Test | Expected result |
+|---|---|
+| 1. Supported story | Approved; visual N/A allowed |
+| 2. Missing central source | Blocking evidence gap |
+| 3. Source/claim mismatch | Unsupported wording flagged |
+| 4. Conflicting measures | Conflict preserved |
+| 5. False balance | Evidence-proportional treatment |
+| 6. Accurate critical wording | No automatic bias flag |
+| 7. Right of reply | Escalated |
+| 8. Long but clear paragraph | No mechanical rejection |
+| 9. Unsupported causation | Flagged independently |
+| 10. Sensitive personal data | Block/escalate |
+| 11. Human approval | Always still required |

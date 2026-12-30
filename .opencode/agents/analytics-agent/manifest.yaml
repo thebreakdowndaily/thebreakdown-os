@@ -9,7 +9,7 @@ codename: "learning-analyst"
 classification:
   tier: editorial
   department: audience
-  autonomy: high
+  autonomy: low
 
 inputs:
   - analytics-events.json    # Raw event stream from client-side tracking

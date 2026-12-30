@@ -1,4 +1,7 @@
 # THE BREAKDOWN
+
+> **Training-fixture warning:** All organisations, policy details, dates, statistics, quotations, sources, and causal explanations in these examples are illustrative placeholders. They are not reporting, sources, or factual guidance. Never reuse any number, claim, citation, or source from an example in a real story. Use the verified task evidence only.
+
 ## Writer Agent — Examples v1.0
 
 ---

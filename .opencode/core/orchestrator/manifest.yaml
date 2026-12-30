@@ -19,7 +19,7 @@
 #   Research → Verification → Entity → Timeline → Knowledge →
 #   Editorial Thinking → Story Architecture → Writer →
 #   Editorial Review → MEMORY ENGINE → Knowledge Graph →
-#   SEO → Visual Planning → Website → Publish
+#   SEO → Visual Planning → Website Draft → Publishing Preparation → Human Approval → Canonical Publication Gate
 #
 # Editors change workflows by editing YAML — no programming required.
 # =============================================================================
@@ -34,6 +34,7 @@ purpose: "Coordinate all newsroom agents. Never write. Never research. Never cre
 # ───────────────────────────────────────────────────────────────────────────
 registries:
   agents: .opencode/core/registry/agents.json
+  agent_policies: .opencode/core/registry/agent-policies.json
   workflows: .opencode/core/registry/workflows.json
   plugins: .opencode/plugins/
   memory:
