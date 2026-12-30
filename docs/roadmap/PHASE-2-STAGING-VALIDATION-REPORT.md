@@ -5,15 +5,16 @@ source_branch: feature/ce-live-001-acceptance (ebec5249)
 target_base: origin/main (3d92c345e1aa26fa056bfb9e96c8a37a976425c4)
 integration_branch: fix/phase1-platform-stabilization-20261230
 worktree_path: C:\newsjack-content\thebreakdown-os-phase2
-status: IMPLEMENTED, TESTED & BUILT LOCALLY — PREVIEW DEPLOY BLOCKED BY INVALID VERCEL_TOKEN
+status: VERIFIED IN VERCEL PREVIEW — NOT PROMOTED TO PRODUCTION
 ---
 
 # Phase 2 Staging Validation Report
 
 > **Honest Status Boundary:**
-> - **Implemented & Locally Tested:** YES (`npm ci`, `check:type`, `eslint`, `test:security`, `test:seo-integrity`, `next build` all passed).
-> - **Vercel Preview Deployed:** **NO — BLOCKED at Gate 5** (`VERCEL_TOKEN` environment variable is invalid).
-> - **Production Deployed / Verified:** **NO** (not authorized).
+> - **Implemented & Locally Tested:** YES (`npm ci`, `check:type`, `eslint`, `test:security`, `test:seo-integrity`, `homepage/story/seo` tests, `next build` all passed).
+> - **Committed & Pushed:** YES — `fix/phase1-platform-stabilization-20261230` at `79934202a0dacde7957027ad1ff81c65c529fa36`
+> - **Vercel Preview Deployed:** **YES** — `https://thebreakdown-mslnhfxkk-bholebababhakti108-makers-projects.vercel.app` (Deployment ID `8951271118`, `state: success`)
+> - **Production Deployed / Verified:** **NO** (not authorized; awaiting separate approval).
 
 ---
 
@@ -97,10 +98,31 @@ All 9 commits (`ebec5249`..`3460d6e4`) belong to the research-engine Pass-4 / Ho
 
 ---
 
-## 5. Gate 5 Blocker — Vercel Preview Deployment
+## 5. Gate 5 & Gate 6 — Vercel Preview Deployment & Browser Verification
 
-- `vercel` CLI `54.20.1` is installed.
-- `vercel.json` is present (`ignoreCommand: node scripts/vercel-ignore-build.js` — note our branch modifies production files under `app/`, `components/`, `lib/`, and `next.config.js`, so preview builds will proceed automatically).
-- **Exact Blocker:** Running `vercel whoami` returned:
-  `Error: The token provided via VERCEL_TOKEN environment variable is not valid. Please provide a valid token.`
-- **Action Taken:** Stopped without attempting credential workarounds or copying production secrets. Once a valid Preview/Staging `VERCEL_TOKEN` (or GitHub push triggering Vercel Preview) is provided, deploy `fix/phase1-platform-stabilization-20261230` to Preview and complete Gate 6 desktop/mobile browser verification & before/after screenshots.
+- **GitHub Branch:** `https://github.com/thebreakdowndaily/thebreakdown-os/tree/fix/phase1-platform-stabilization-20261230`
+- **Commit SHA:** `79934202a0dacde7957027ad1ff81c65c529fa36` (`19 files changed, 747 insertions(+), 53 deletions(-)`)
+- **Preview URL:** `https://thebreakdown-mslnhfxkk-bholebababhakti108-makers-projects.vercel.app`
+- **Vercel Inspector:** `https://vercel.com/bholebababhakti108-makers-projects/thebreakdown-os/6LeRGW3z4o5xMn3QiMMffBsqGPGp`
+- **Deployment ID:** `8951271118` (`vercel[bot]`, `Environment: Preview`, `2026-12-30T05:58:38Z`)
+- **CLI Token Note:** Local `VERCEL_TOKEN` env var was invalid for CLI commands, so Preview was triggered automatically via GitHub integration upon push.
+
+### Live Preview Browser Verification (`1440×900` & `375×812`)
+
+| Check | Result | Evidence |
+| :--- | :--- | :--- |
+| Homepage (`/`) Desktop & Mobile | **PASS** | HTTP `200`; zero mobile overflow (`360px` body width); `"Our Standard"` reads `"No false certainty. No false confidence."` |
+| 4 Investigation Cards (`<img src="">`) | **PASS** | `0` `<img>` tags inside the 4 Investigation cards (only 1 valid `/_next/image` hero spotlight on `/`) |
+| GA4 / `connect-src` CSP | **PASS** | Zero GA4 / `connect-src` CSP violations (only Vercel Preview's own `vercel.live/_next-live/feedback/feedback.js` blocked by `script-src`) |
+| Hero `"Read Story"` CTA (`/story/accountability-in-india`) | **PASS** | HTTP `200`, zero crash, NO `"primary entity [none]"`, NO `"Sponsor Ad Slot - leaderboard"`, zero mobile overflow |
+| `/story/madhya-pradesh-jal-jeevan-mission-tap-water-gap` & `/story/bcci-domestic-mandate-ranji-economics` | **404 on Preview** | Expected Preview vs. Production DB isolation — those slugs are absent from Preview's dataset |
+| `/news-sitemap.xml` | **PASS** | HTTP `200`, valid XML `<urlset>` (`0` `<url>` entries in Preview's 48h window) |
+| `/cms` & `/newsroom` Auth Gates | **PASS** | Redirect cleanly to `/login?redirect=%2Fcms` and `/login?redirect=%2Fnewsroom` |
+| `/topic/economy` & `/search?q=India` | **PASS (with open UI issues)** | HTTP `200`; `/topic/economy` loads 11 investigations, 10 valid images, tracker & Knowledge Graph; `/search?q=India` returns 14 stories (still labeled `GENERAL`) |
+
+### New / Remaining Issues to Address in Phase 3
+1. React hydration error `#418` on initial desktop homepage load.
+2. Inconsistent desktop header nav at `1440px` (`/` and `/story/*` show inline links; `/search`, `/topic/economy`, `/login`, `404` show collapsed mobile hamburger).
+3. `/search?q=India` still labels all stories `GENERAL`.
+4. Nested `<main>` landmarks on `/story/*` and `/search`; mobile reading-depth labels truncate to `E / S / R`.
+5. `vercel.live` feedback toolbar CSP block on Preview only (do **not** weaken production `script-src`).
